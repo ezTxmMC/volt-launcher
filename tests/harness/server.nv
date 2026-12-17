@@ -110,12 +110,19 @@ define class TestServer {
         for (arg in args) {
             psArgs.append(psSingleQuote(arg))
         }
-        var script = "$p = Start-Process -FilePath " + psSingleQuote(binary) +
-            " -ArgumentList @(" + psArgs.join(",") + ") -PassThru -WindowStyle Hidden"
-        if (logPath != "") {
-            script = script + " -RedirectStandardError " + psSingleQuote(logPath)
+        var inPath = path.join(dataDir, "server.in")
+        var outPath = path.join(dataDir, "server.out")
+        var errPath = logPath
+        if (errPath == "") {
+            errPath = path.join(dataDir, "server.err")
         }
-        script = script + "; Write-Output $p.Id"
+        os.writeFile(inPath, "")
+        var script = "$p = Start-Process -FilePath " + psSingleQuote(binary) +
+            " -ArgumentList @(" + psArgs.join(",") + ") -PassThru -WindowStyle Hidden" +
+            " -RedirectStandardInput " + psSingleQuote(inPath) +
+            " -RedirectStandardOutput " + psSingleQuote(outPath) +
+            " -RedirectStandardError " + psSingleQuote(errPath) +
+            "; Write-Output $p.Id"
         var opts = {}
         if (extraEnv.length() > 0) {
             opts["env"] = extraEnv
@@ -220,7 +227,7 @@ define class TestServer {
         }
         if (winPid > 0) {
             os.spawn("taskkill", ["/F", "/T", "/PID", "" + winPid])
-            os.sleep(150)
+            os.sleep(300)
             winPid = -1
         }
         started = false
