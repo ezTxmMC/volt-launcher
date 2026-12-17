@@ -1,0 +1,135 @@
+package main
+
+import json
+import os
+import path
+import test
+import src/core
+import src/logo
+import tests/harness
+
+// Unit tests of src/logo (pure Novus, builds PNG and JAR fixtures in-process).
+
+define class AnswerTask {
+    private string id: get, set
+
+    method run(): object {
+        return logo.logoAnswer(id)
+    }
+}
+
+method answerOf(string name, string id): map<string, object> {
+    var outcome = core.runTrapped(AnswerTask{id = id})
+    if (outcome.failed()) {
+        test.fail(name + " raised unexpectedly: " + outcome.error())
+        return {}
+    }
+    return outcome.result()
+}
+
+method makeProfile(string id, string name, string mc, string loader, object iconUrl, object source): map<string, object> {
+    return {
+        "id": id,
+        "name": name,
+        "minecraftVersion": mc,
+        "loader": loader,
+        "loaderVersion": core.none(),
+        "iconUrl": iconUrl,
+        "source": source,
+        "createdAt": "2026-10-10T12:00:00Z"
+    }
+}
+
+method testVersionClassification() {
+    var cases = [
+        ["1.21.1", true], ["26.1", true], ["26.1.2", true], ["1.20", true],
+        ["26w14a", false], ["1.21.4-pre1", false], ["1.20-rc1", false], ["24w14a", false],
+        ["1..2", false], ["1.", false], ["", false], ["1.21.1.4", false]
+    ]
+    for (pair in cases) {
+        test.assertEqual(logo.logoIsRelease(pair[0]), pair[1], "classify '" + pair[0] + "'")
+    }
+}
+
+method testLogoPriorityAndVanillaCache() {
+    var dataDir = test.tempDir("volt-logo-unit")
+
+    var grass = harness.makePngRgb(95, 160, 60)
+    var dirt = harness.makePngRgb(134, 96, 67)
+    var pack = harness.makePngRgb(0, 128, 255)
+    var custom = harness.makePngRgb(255, 0, 0)
+    var marker = harness.makePngRgb(1, 2, 3)
+
+    var customUrl = harness.pngDataUrl(custom)
+    var packUrl = harness.pngDataUrl(pack)
+    var grassUrl = harness.pngDataUrl(grass)
+    var dirtUrl = harness.pngDataUrl(dirt)
+    var markerUrl = harness.pngDataUrl(marker)
+
+    var modpackSource = {"provider": "modrinth", "projectId": "fixturepack", "versionId": "v1", "name": "Fixture Pack", "kind": "modpack"}
+    var deletedSource = {"provider": "modrinth", "projectId": "deletedpack0000", "versionId": "v1", "name": "Gone", "kind": "modpack"}
+
+    var profiles = [
+        makeProfile("aaaaaaaaaaa1", "Custom", "1.21.1", "vanilla", customUrl, core.none()),
+        makeProfile("aaaaaaaaaaa2", "Linked", "1.21.1", "fabric", core.none(), modpackSource),
+        makeProfile("aaaaaaaaaaa3", "Vanilla release", "1.21.1", "vanilla", core.none(), core.none()),
+        makeProfile("aaaaaaaaaaa4", "Vanilla snapshot", "24w14a", "vanilla", core.none(), core.none()),
+        makeProfile("aaaaaaaaaaa5", "Vanilla no jar", "1.20.4", "vanilla", core.none(), core.none()),
+        makeProfile("aaaaaaaaaaa6", "Fabric no jar", "1.20.4", "fabric", core.none(), core.none()),
+        makeProfile("aaaaaaaaaaa7", "Forge with jar", "1.21.1", "forge", core.none(), core.none()),
+        makeProfile("aaaaaaaaaaa8", "Deleted pack", "1.21.1", "fabric", core.none(), deletedSource)
+    ]
+    harness.writeJsonFile(path.join(dataDir, "profiles.json"), profiles)
+
+    // Client jars for 1.21.1 and 24w14a (1.20.4 gets no jar)
+    for (mc in ["1.21.1", "24w14a"]) {
+        var jarPath = path.join(dataDir, "shared", "versions", mc, mc + ".jar")
+        harness.writeZip(jarPath, [
+            harness.zipEntry("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\n"),
+            harness.zipEntry("assets/minecraft/textures/block/grass_block_side.png", grass),
+            harness.zipEntry("assets/minecraft/textures/block/dirt.png", dirt)
+        ])
+    }
+
+    // Cached modpack icon
+    harness.writeTextFile(path.join(dataDir, "cache", "logos", "modrinth-fixturepack.png"), pack)
+
+    core.init(dataDir, false)
+
+    test.assertEqual(json.stringify(answerOf("custom", "aaaaaaaaaaa1")),
+        json.stringify({"kind": "custom", "loader": "vanilla", "dataUrl": customUrl}),
+        "custom profile returns its own icon")
+    test.assertEqual(json.stringify(answerOf("modpack", "aaaaaaaaaaa2")),
+        json.stringify({"kind": "modpack", "loader": "fabric", "dataUrl": packUrl}),
+        "linked profile with cached pack icon returns modpack")
+    test.assertEqual(json.stringify(answerOf("vanilla no jar", "aaaaaaaaaaa5")),
+        json.stringify({"kind": "vanilla", "loader": "vanilla", "dataUrl": core.none()}),
+        "vanilla profile without client jar returns vanilla with null dataUrl")
+    test.assertEqual(json.stringify(answerOf("vanilla release", "aaaaaaaaaaa3")),
+        json.stringify({"kind": "vanilla", "loader": "vanilla", "dataUrl": grassUrl}),
+        "vanilla release profile returns grass texture")
+    test.assertEqual(json.stringify(answerOf("vanilla snapshot", "aaaaaaaaaaa4")),
+        json.stringify({"kind": "vanilla", "loader": "vanilla", "dataUrl": dirtUrl}),
+        "vanilla snapshot profile returns dirt texture")
+    test.assertEqual(json.stringify(answerOf("loader no jar", "aaaaaaaaaaa6")),
+        json.stringify({"kind": "loader", "loader": "fabric", "dataUrl": core.none()}),
+        "loader profile without jar returns loader")
+    test.assertEqual(json.stringify(answerOf("loader with jar", "aaaaaaaaaaa7")),
+        json.stringify({"kind": "loader", "loader": "forge", "dataUrl": core.none()}),
+        "loader profile with jar still returns loader")
+    test.assertEqual(json.stringify(answerOf("deleted pack", "aaaaaaaaaaa8")),
+        json.stringify({"kind": "loader", "loader": "fabric", "dataUrl": core.none()}),
+        "deleted pack falls through to loader without error")
+
+    var grassCache = path.join(dataDir, "cache", "logos", "vanilla-release-icon.png")
+    test.assertTrue(os.isFile(grassCache), "vanilla grass texture cached after first read")
+    os.writeFile(grassCache, marker)
+    test.assertEqual(json.stringify(answerOf("vanilla release again", "aaaaaaaaaaa3")),
+        json.stringify({"kind": "vanilla", "loader": "vanilla", "dataUrl": markerUrl}),
+        "vanilla texture comes from cache on second read")
+
+    var missing = core.runTrapped(AnswerTask{id = "000000000000"})
+    test.assertTrue(missing.failed() && core.decodeFailure(missing.error())["status"] == 404, "unknown profile is 404")
+
+    os.removeAll(dataDir)
+}

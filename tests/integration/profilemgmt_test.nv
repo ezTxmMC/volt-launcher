@@ -1,0 +1,87 @@
+package main
+
+import json
+import os
+import path
+import test
+import tests/harness
+
+// Profile management HTTP checks (replaces tests/profilemgmt/profile-test.sh).
+
+method testProfileManagementEndpoints() {
+    var work = test.tempDir("volt-profilemgmt")
+    var dataDir = path.join(work, "data")
+    var srv = harness.startServer(dataDir, path.join(work, "backend.log"))
+    test.assertTrue(srv.started(), "backend started: " + srv.logText())
+
+    var createResp = srv.post("/api/profiles", {
+        "name": "Alpha",
+        "minecraftVersion": "1.21.1",
+        "loader": "fabric",
+        "loaderVersion": "0.16.5",
+        "group": "Modpacks",
+        "favourite": true,
+        "envVars": {"FOO": "bar"},
+        "wrapperCommand": "gamemoderun",
+        "fullscreen": true,
+        "postExitCommand": "echo done"
+    })
+    test.assertEqual(createResp["status"], 201, "create with new fields -> 201")
+    test.assertEqual(createResp["body"]["group"], "Modpacks", "group returned")
+    test.assertEqual(createResp["body"]["favourite"], true, "favourite returned")
+    var id = "" + createResp["body"]["id"]
+
+    var groups = srv.get("/api/profiles/groups")
+    test.assertEqual(json.stringify(groups["body"]), "[\"Modpacks\"]", "groups lists Modpacks")
+
+    test.assertEqual(srv.patch("/api/profiles/" + id, {"envVars": {"1BAD": "x"}})["status"], 400, "invalid env name -> 400")
+    test.assertEqual(srv.patch("/api/profiles/" + id, {"gameDirectory": "relative/dir"})["status"], 400, "relative game dir -> 400")
+    test.assertEqual(srv.patch("/api/profiles/" + id, {"fullscreen": "yes"})["status"], 400, "non-bool fullscreen -> 400")
+    test.assertEqual(srv.patch("/api/profiles/" + id, {"iconUrl": "data:image/svg+xml;base64,PHN2Zz4="})["status"], 400, "svg icon -> 400")
+    test.assertEqual(srv.patch("/api/profiles/" + id, {"totalPlaytimeMs": 5})["status"], 400, "playtime read-only -> 400")
+
+    var customDir = path.join(work, "custom-game")
+    var setCustom = srv.patch("/api/profiles/" + id, {
+        "gameDirectory": customDir,
+        "hideLauncher": true,
+        "group": "Solo",
+        "favourite": false
+    })
+    test.assertTrue(setCustom["status"] == 200 && setCustom["body"]["gameDirectory"] == customDir, "custom gameDirectory set")
+    test.assertEqual(setCustom["body"]["gameDir"], customDir, "gameDir follows custom dir")
+
+    var cleared = srv.patch("/api/profiles/" + id, {"gameDirectory": null, "group": null})
+    test.assertTrue(cleared["body"]["gameDirectory"] == null, "gameDirectory cleared")
+    test.assertTrue(cleared["body"]["group"] == null, "group cleared")
+
+    test.assertEqual(srv.del("/api/profiles/" + id)["status"], 200, "delete profile -> 200")
+    test.assertFalse(os.exists(path.join(dataDir, "profiles", id)), "delete removes managed dir")
+
+    var betaResp = srv.post("/api/profiles", {"name": "Beta", "minecraftVersion": "1.6.4", "loader": "vanilla"})
+    var betaId = "" + betaResp["body"]["id"]
+    var pngUrl = harness.pngDataUrl(harness.makePngRgb(12, 34, 56))
+    var iconOk = srv.post("/api/profiles/" + betaId + "/icon", {"dataUrl": pngUrl})
+    test.assertTrue(iconOk["status"] == 200 && ("" + iconOk["body"]["iconUrl"]).startsWith("data:image/png;base64,"), "png icon accepted")
+
+    var iconBad = srv.post("/api/profiles/" + betaId + "/icon", {"dataUrl": "data:image/png;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"})
+    test.assertEqual(iconBad["status"], 400, "png header mismatch -> 400")
+
+    harness.writeTextFile(path.join(dataDir, "profiles", betaId, "mods", "sub", "a.jar"), "jar\n")
+    var dupResp = srv.post("/api/profiles/" + betaId + "/duplicate", {"name": "Beta copy"})
+    test.assertEqual(dupResp["status"], 202, "duplicate -> 202")
+    var dupJob = srv.waitJob("" + dupResp["body"]["id"], 20000)
+    test.assertEqual(dupJob["state"], "done", "duplicate job done")
+    var newId = "" + dupJob["result"]["profileId"]
+    test.assertTrue(os.isFile(path.join(dataDir, "profiles", newId, "mods", "sub", "a.jar")), "copied file present in new profile")
+    var dupProfile = srv.get("/api/profiles/" + newId)
+    test.assertTrue(("" + dupProfile["body"]["iconUrl"]).startsWith("data:image/png;base64,"), "copy keeps icon")
+
+    test.assertContains("" + srv.get("/api/profiles")["raw"], "\"phase\":\"idle\"", "list has phase idle")
+    test.assertContains("" + srv.get("/api/profiles/" + betaId + "/game")["raw"], "\"phase\":\"idle\"", "game status has phase idle")
+
+    var verify = srv.get("/api/profiles/" + betaId + "/verify")
+    test.assertTrue(verify["status"] == 200 && verify["body"]["report"] == null, "verify report null before check")
+
+    srv.stop()
+    os.removeAll(work)
+}

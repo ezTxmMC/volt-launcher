@@ -20,7 +20,7 @@ private final PV_CONNECT_TIMEOUT = 20
 
 // Modrinth asks API users for a descriptive User-Agent.
 method pvUserAgent(): string {
-    return "VoltLauncher-next/" + core.version() + " (https://github.com/ezTxmMC/VoltLauncher)"
+    return "VoltLauncher/" + core.version() + " (https://github.com/ezTxmMC/volt-launcher)"
 }
 
 // A file name in the system temp directory that no other request uses.

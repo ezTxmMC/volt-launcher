@@ -1,0 +1,349 @@
+package main
+
+import json
+import os
+import path
+import test
+import tests/harness
+
+// Sync-Packs & new-version auto-profiles integration tests (replaces tests/syncpacks/run.sh).
+// Uses VOLT_AUTOPROFILES_FIXTURES & VOLT_SYNCPACKS_FIXTURES + --enable-test-routes (zero network).
+
+method writeManifest(string fixDir, array<string> pairs) {
+    var versions = []
+    for (pair in pairs) {
+        var idx = pair.indexOf(":")
+        var vid = pair.substring(0, idx)
+        var kind = pair.substring(idx + 1, pair.length())
+        versions.append({
+            "id": vid,
+            "type": kind,
+            "url": "http://127.0.0.1/unused.json",
+            "time": "2026-01-01T00:00:00+00:00",
+            "releaseTime": "2026-01-01T00:00:00+00:00",
+            "sha1": harness.repeatText("0", 40)
+        })
+    }
+    harness.writeJsonFile(path.join(fixDir, "manifest.json"), {
+        "latest": {"release": "9.0.0", "snapshot": "9.0.0"},
+        "versions": versions
+    })
+}
+
+method writeOwnFile(string dataDir, string profileId, string folder, string fileName, string projectId) {
+    var dir = path.join(dataDir, "profiles", profileId)
+    var filePath = path.join(dir, folder, fileName)
+    harness.writeTextFile(filePath, "own " + fileName)
+    var sha = harness.fileSha1(filePath)
+    var storePath = path.join(dir, ".volt", folder + ".json")
+    var data = {"mods": {}}
+    if (os.isFile(storePath)) {
+        data = json.parse(os.readFile(storePath))
+    }
+    data["mods"][sha] = {
+        "fileName": fileName,
+        "sha1": sha,
+        "update": null,
+        "source": {
+            "provider": "modrinth",
+            "projectId": projectId,
+            "versionId": "v1",
+            "versionNumber": "1",
+            "name": projectId
+        }
+    }
+    harness.writeJsonFile(storePath, data)
+}
+
+method hasId(array list, string key, string val): bool {
+    for (item in list) {
+        if (typeOf(item) == "map" && item.has(key) && ("" + item[key]) == val) {
+            return true
+        }
+    }
+    return false
+}
+
+method hasText(array list, string needle): bool {
+    for (item in list) {
+        if (("" + item).contains(needle)) {
+            return true
+        }
+    }
+    return false
+}
+
+method testSyncPacksStoreApplyAutoAndMigration() {
+    var work = test.tempDir("volt-syncpacks")
+    var data = path.join(work, "data")
+    var fix = path.join(work, "fixtures")
+    os.mkdir(fix)
+
+    harness.writeJsonFile(path.join(fix, "installs.json"), {
+        "sodiumid": {"fileName": "sodium-pack.jar", "content": "S"},
+        "lithiumid": {
+            "fileName": "lithium-pack.jar",
+            "content": "L",
+            "dependencies": [{"projectId": "depid", "fileName": "dep-pack.jar", "content": "D"}]
+        },
+        "rpid": {"fileName": "rp-pack.zip", "content": "R"},
+        "shid": {"fileName": "sh-pack.zip", "content": "H"},
+        "newid": {"fileName": "new-pack.jar", "content": "N"}
+    })
+    harness.writeJsonFile(path.join(fix, "loaders.json"), {
+        "fabric": ["9.0.0", "9.0.0-snapshot-1", "8.9.0", "9.1.0", "9.1.0-snapshot-1", "9.2.0-snapshot-2", "9.4.0", "9.5.0", "9.6.0", "9.7.0"],
+        "quilt": ["9.5.0"]
+    })
+    var v1 = ["9.0.0:release", "9.0.0-snapshot-1:snapshot", "8.9.0:release", "8.9.0-beta:old_beta"]
+    var v2 = ["9.5.0:release", "9.0.0:release", "9.0.0-snapshot-1:snapshot", "8.9.0:release", "8.9.0-beta:old_beta"]
+    var v3 = ["9.4.0:release", "9.3.0:release", "9.1.0-snapshot-1:snapshot", "9.1.0:release", "9.5.0:release", "9.0.0:release", "9.0.0-snapshot-1:snapshot", "8.9.0:release", "8.9.0-beta:old_beta"]
+    var v5 = ["9.6.0:release", "9.2.0-snapshot-2:snapshot", "9.4.0:release", "9.3.0:release", "9.1.0-snapshot-1:snapshot", "9.1.0:release", "9.5.0:release", "9.0.0:release", "9.0.0-snapshot-1:snapshot", "8.9.0:release", "8.9.0-beta:old_beta"]
+    var v6 = ["9.7.0:release", "9.6.0:release", "9.2.0-snapshot-2:snapshot", "9.4.0:release", "9.3.0:release", "9.1.0-snapshot-1:snapshot", "9.1.0:release", "9.5.0:release", "9.0.0:release", "9.0.0-snapshot-1:snapshot", "8.9.0:release", "8.9.0-beta:old_beta"]
+    writeManifest(fix, v1)
+
+    var envMap = {"VOLT_AUTOPROFILES_FIXTURES": fix, "VOLT_SYNCPACKS_FIXTURES": fix}
+    var srv = harness.startServerWith(data, path.join(work, "s1.log"), ["--enable-test-routes"], envMap)
+    test.assertTrue(srv.started(), "backend started: " + srv.logText())
+
+    // --- settings defaults and validation
+    var s0 = srv.get("/api/settings")["body"]
+    test.assertTrue(s0["syncPackAutoEnabled"] == false && s0["syncPackAutoLoader"] == "fabric" && s0["syncPackAutoVersions"] == "release" && s0["syncPackAutoPacks"].length() == 0, "auto defaults")
+    test.assertFalse(s0.has("autoProfilesEnabled"), "legacy autoProfile keys gone")
+    test.assertEqual(srv.patch("/api/settings", {"syncPackAutoPacks": ["nope"]})["status"], 400, "invalid pack id -> 400")
+    test.assertEqual(srv.patch("/api/settings", {"syncPackAutoPacks": "abc"})["status"], 400, "non-list packs -> 400")
+    test.assertEqual(srv.patch("/api/settings", {"syncPackAutoLoader": "bogus"})["status"], 400, "bad loader -> 400")
+    test.assertEqual(srv.patch("/api/settings", {"syncPackAutoVersions": "all"})["status"], 400, "bad versions -> 400")
+    test.assertEqual(srv.patch("/api/settings", {"syncPackAutoEnabled": "yes"})["status"], 400, "bad enabled -> 400")
+
+    // --- pack store validation & CRUD
+    var sp0 = srv.get("/api/syncpacks")["body"]
+    test.assertTrue(sp0["packs"].length() == 0 && sp0["auto"].has("enabled") && sp0["auto"].has("results"), "fresh empty store")
+    test.assertEqual(srv.post("/api/syncpacks", {"name": "  "})["status"], 400, "empty name -> 400")
+    test.assertEqual(srv.post("/api/syncpacks", {})["status"], 400, "missing name -> 400")
+    test.assertEqual(srv.post("/api/syncpacks", {"name": "Bad", "entries": [{"provider": "other", "projectId": "a", "kind": "mod", "name": "x"}]})["status"], 400, "unknown provider -> 400")
+    test.assertEqual(srv.post("/api/syncpacks", {"name": "Bad", "entries": [{"provider": "modrinth", "projectId": "a/b", "kind": "mod", "name": "x"}]})["status"], 400, "slash projectId -> 400")
+    test.assertEqual(srv.post("/api/syncpacks", {"name": "Bad", "entries": [{"provider": "modrinth", "projectId": "a", "kind": "datapack", "name": "x"}]})["status"], 400, "unknown kind -> 400")
+    test.assertEqual(srv.post("/api/syncpacks", {"name": "Bad", "entries": "sodium"})["status"], 400, "entries not list -> 400")
+
+    var rPack = srv.post("/api/syncpacks", {
+        "name": "Perf",
+        "entries": [
+            {"provider": "modrinth", "projectId": "sodiumid", "kind": "mod", "name": "Sodium"},
+            {"provider": "modrinth", "projectId": "lithiumid", "kind": "mod", "name": "Lithium"},
+            {"provider": "modrinth", "projectId": "rpid", "kind": "resourcepack", "name": "Faithful"},
+            {"provider": "modrinth", "projectId": "shid", "kind": "shader", "name": "Complementary"},
+            {"provider": "modrinth", "projectId": "sodiumid", "kind": "mod", "name": "Sodium again"}
+        ]
+    })
+    test.assertEqual(rPack["status"], 201, "create pack -> 201")
+    var packId = "" + rPack["body"]["id"]
+    test.assertTrue(rPack["body"]["entries"].length() == 4 && rPack["body"]["profiles"].length() == 0 && rPack["body"]["name"] == "Perf", "duplicate entry dropped")
+    test.assertEqual(srv.post("/api/syncpacks", {"name": "perf"})["status"], 409, "case-insensitive unique name -> 409")
+    test.assertEqual(srv.get("/api/syncpacks/" + packId)["status"], 200, "GET one pack")
+    test.assertEqual(srv.get("/api/syncpacks/000000000000")["status"], 404, "unknown pack -> 404")
+    var rRename = srv.patch("/api/syncpacks/" + packId, {"name": "Performance pack"})
+    test.assertTrue(rRename["status"] == 200 && rRename["body"]["name"] == "Performance pack" && rRename["body"]["entries"].length() == 4, "rename keeps entries")
+
+    // --- apply pack to profile
+    var p1 = "" + srv.post("/api/profiles", {"name": "P1", "minecraftVersion": "9.0.0", "loader": "fabric"})["body"]["id"]
+    writeOwnFile(data, p1, "mods", "my-sodium.jar", "sodiumid")
+    var rApply = srv.post("/api/profiles/" + p1 + "/syncpacks", {"packId": packId})
+    test.assertEqual(rApply["status"], 202, "apply pack -> 202")
+    var applyJob = srv.waitJob("" + rApply["body"]["id"], 30000)
+    test.assertEqual(applyJob["state"], "done", "apply job done")
+    test.assertEqual(json.stringify(applyJob["result"]["overridden"]), "[\"Sodium\"]", "own Sodium overridden")
+    test.assertEqual(applyJob["result"]["installed"].length(), 3, "3 entries installed")
+    test.assertTrue(os.isFile(path.join(data, "profiles", p1, "mods", "my-sodium.jar")), "own Sodium stays")
+    test.assertFalse(os.exists(path.join(data, "profiles", p1, "mods", "sodium-pack.jar")), "pack Sodium skipped")
+    test.assertTrue(os.isFile(path.join(data, "profiles", p1, "mods", "lithium-pack.jar")), "Lithium installed")
+    test.assertTrue(os.isFile(path.join(data, "profiles", p1, "mods", "dep-pack.jar")), "dep installed")
+    test.assertTrue(os.isFile(path.join(data, "profiles", p1, "resourcepacks", "rp-pack.zip")), "rp installed")
+    test.assertTrue(os.isFile(path.join(data, "profiles", p1, "shaderpacks", "sh-pack.zip")), "shader installed")
+
+    var p1View = srv.get("/api/profiles/" + p1 + "/syncpacks")["body"]
+    test.assertTrue(p1View["packs"].length() == 1 && p1View["packs"][0]["files"].length() == 4 && p1View["packs"][0]["overridden"].length() == 1, "profile pack view")
+    test.assertEqual(json.stringify(srv.get("/api/syncpacks/" + packId)["body"]["profiles"]), "[\"" + p1 + "\"]", "pack lists profile")
+
+    // Reconcile after own Lithium added
+    writeOwnFile(data, p1, "mods", "my-lithium.jar", "lithiumid")
+    var rec1 = srv.post("/api/profiles/" + p1 + "/syncpacks/reconcile", "")
+    test.assertTrue(rec1["status"] == 200 && rec1["body"]["changes"] >= 1 && hasId(rec1["body"]["packs"][0]["overridden"], "projectId", "lithiumid"), "reconcile overrides Lithium")
+    test.assertFalse(os.exists(path.join(data, "profiles", p1, "mods", "lithium-pack.jar")), "pack Lithium removed")
+    test.assertTrue(os.isFile(path.join(data, "profiles", p1, "mods", "my-lithium.jar")), "own Lithium stays")
+
+    // Deleted pack file stays declined until retry: true
+    os.remove(path.join(data, "profiles", p1, "resourcepacks", "rp-pack.zip"))
+    var rec2 = srv.post("/api/profiles/" + p1 + "/syncpacks/reconcile", "")["body"]
+    test.assertTrue(hasId(rec2["packs"][0]["declined"], "projectId", "rpid"), "deleted file marked declined")
+    srv.waitJob("" + srv.post("/api/profiles/" + p1 + "/syncpacks", {"packId": packId})["body"]["id"], 30000)
+    test.assertFalse(os.exists(path.join(data, "profiles", p1, "resourcepacks", "rp-pack.zip")), "re-apply respects declined")
+    srv.waitJob("" + srv.post("/api/profiles/" + p1 + "/syncpacks", {"packId": packId, "retry": true})["body"]["id"], 30000)
+    test.assertTrue(os.isFile(path.join(data, "profiles", p1, "resourcepacks", "rp-pack.zip")), "retry reinstalls declined")
+
+    // Edit entries & sync across linked profiles
+    test.assertEqual(srv.patch("/api/syncpacks/" + packId, {
+        "entries": [
+            {"provider": "modrinth", "projectId": "sodiumid", "kind": "mod", "name": "Sodium"},
+            {"provider": "modrinth", "projectId": "lithiumid", "kind": "mod", "name": "Lithium"},
+            {"provider": "modrinth", "projectId": "rpid", "kind": "resourcepack", "name": "Faithful"},
+            {"provider": "modrinth", "projectId": "newid", "kind": "mod", "name": "New"}
+        ]
+    })["status"], 200, "edit entries -> 200")
+    var syncResp = srv.post("/api/syncpacks/" + packId + "/sync", "")
+    test.assertEqual(syncResp["status"], 202, "sync -> 202")
+    var syncJob = srv.waitJob("" + syncResp["body"]["id"], 30000)
+    test.assertTrue(syncJob["state"] == "done" && json.stringify(syncJob["result"]["profiles"][0]["removed"]) == "[\"Complementary\"]" && json.stringify(syncJob["result"]["profiles"][0]["installed"]) == "[\"New\"]", "sync removed shader & added New")
+    test.assertFalse(os.exists(path.join(data, "profiles", p1, "shaderpacks", "sh-pack.zip")), "shader gone")
+    test.assertTrue(os.isFile(path.join(data, "profiles", p1, "mods", "new-pack.jar")), "new mod installed")
+
+    // Create pack from profile
+    var rFrom = srv.post("/api/syncpacks/from-profile", {"profileId": p1, "name": "From P1"})
+    test.assertEqual(rFrom["status"], 201, "from-profile -> 201")
+    var fromId = "" + rFrom["body"]["id"]
+    test.assertTrue(hasId(rFrom["body"]["entries"], "projectId", "sodiumid") && hasId(rFrom["body"]["entries"], "projectId", "newid"), "from-profile captures provider mods")
+    test.assertEqual(srv.post("/api/syncpacks/from-profile", {"profileId": "000000000000", "name": "Nope"})["status"], 404, "from unknown profile -> 404")
+
+    // Unlink keep vs removeFiles
+    test.assertEqual(srv.del("/api/profiles/" + p1 + "/syncpacks/" + packId + "?removeFiles=false")["status"], 200, "unlink keep files")
+    test.assertTrue(os.isFile(path.join(data, "profiles", p1, "mods", "new-pack.jar")), "kept file stays")
+    test.assertEqual(srv.del("/api/profiles/" + p1 + "/syncpacks/" + packId)["status"], 404, "double unlink -> 404")
+
+    var p2 = "" + srv.post("/api/profiles", {"name": "P2", "minecraftVersion": "9.0.0", "loader": "fabric"})["body"]["id"]
+    writeOwnFile(data, p2, "mods", "mine.jar", "someid")
+    srv.waitJob("" + srv.post("/api/profiles/" + p2 + "/syncpacks", {"packId": packId})["body"]["id"], 30000)
+    test.assertTrue(os.isFile(path.join(data, "profiles", p2, "mods", "new-pack.jar")), "P2 pack file installed")
+    var rUnlinkRm = srv.del("/api/profiles/" + p2 + "/syncpacks/" + packId + "?removeFiles=true")
+    test.assertTrue(rUnlinkRm["status"] == 200 && hasText(rUnlinkRm["body"]["removed"], "new-pack.jar"), "P2 unlink removeFiles")
+    test.assertFalse(os.exists(path.join(data, "profiles", p2, "mods", "new-pack.jar")), "P2 pack file removed")
+    test.assertTrue(os.isFile(path.join(data, "profiles", p2, "mods", "mine.jar")), "P2 own file stays")
+
+    // Delete pack unlinks everywhere
+    test.assertEqual(srv.del("/api/syncpacks/" + packId)["status"], 200, "delete pack")
+    test.assertEqual(srv.del("/api/syncpacks/" + fromId)["status"], 200, "delete from-profile pack")
+
+    // Vanilla profile refuses mods with reason, installs shader
+    var plain = "" + srv.post("/api/profiles", {"name": "Plain", "minecraftVersion": "9.0.0", "loader": "vanilla"})["body"]["id"]
+    var mixed = "" + srv.post("/api/syncpacks", {"name": "Mixed", "entries": [
+        {"provider": "modrinth", "projectId": "sodiumid", "kind": "mod", "name": "Sodium"},
+        {"provider": "modrinth", "projectId": "shid", "kind": "shader", "name": "Complementary"}
+    ]})["body"]["id"]
+    var jMixed = srv.waitJob("" + srv.post("/api/profiles/" + plain + "/syncpacks", {"packId": mixed})["body"]["id"], 30000)
+    test.assertTrue(json.stringify(jMixed["result"]["installed"]) == "[\"Complementary\"]" && hasText(jMixed["result"]["skipped"], "no mod loader"), "vanilla skips mod with reason")
+    srv.del("/api/syncpacks/" + mixed)
+
+    // Heal replaced synced links (POSIX)
+    if (os.platform() != "windows") {
+        var healId = "" + srv.post("/api/profiles", {"name": "Healer", "minecraftVersion": "9.0.0", "loader": "fabric", "synced": ["servers", "options"]})["body"]["id"]
+        os.remove(path.join(data, "profiles", healId, "servers.dat"))
+        os.remove(path.join(data, "profiles", healId, "options.txt"))
+        os.writeFile(path.join(data, "profiles", healId, "servers.dat"), "NEW-SERVERS")
+        os.writeFile(path.join(data, "profiles", healId, "options.txt"), "")
+        var rHeal = srv.post("/api/profiles/" + healId + "/synced/heal", "")
+        test.assertTrue(rHeal["status"] == 200 && rHeal["body"]["report"].length() == 2, "heal relinks both entries")
+        test.assertTrue(os.isSymlink(path.join(data, "profiles", healId, "servers.dat")) && os.readFile(path.join(data, "synced", "servers.dat")) == "NEW-SERVERS", "healed link & content")
+        test.assertEqual(srv.post("/api/profiles/" + healId + "/synced/heal", "")["body"]["report"].length(), 0, "second heal no-op")
+        test.assertEqual(srv.post("/api/profiles/000000000000/synced/heal", "")["status"], 404, "heal unknown -> 404")
+    }
+
+    // --- new-version auto-profiles
+    var c1 = srv.waitJob("" + srv.post("/api/syncpacks/auto/check", "")["body"]["id"], 30000)
+    test.assertTrue(c1["state"] == "done" && c1["result"]["versions"] == 4 && c1["result"]["created"] == 0, "first check baselines 4 versions")
+
+    writeManifest(fix, v2)
+    srv.patch("/api/settings", {"syncPackAutoLoader": "quilt"})
+    var c2 = srv.waitJob("" + srv.post("/api/syncpacks/auto/check", "")["body"]["id"], 30000)
+    test.assertTrue(c2["state"] == "done" && c2["result"]["created"] == 1, "new release 9.5.0 created")
+
+    var speed = "" + srv.post("/api/syncpacks", {"name": "Speed", "entries": [
+        {"provider": "modrinth", "projectId": "sodiumid", "kind": "mod", "name": "Sodium"},
+        {"provider": "modrinth", "projectId": "missingid", "kind": "mod", "name": "Gone"}
+    ]})["body"]["id"]
+    srv.patch("/api/settings", {"syncPackAutoLoader": "fabric", "syncPackAutoPacks": [speed, "000000000000"]})
+    srv.post("/api/profiles", {"name": "9.4.0 Speed", "minecraftVersion": "9.4.0", "loader": "fabric"})
+    writeManifest(fix, v3)
+    var c3 = srv.waitJob("" + srv.post("/api/syncpacks/auto/check", "")["body"]["id"], 30000)
+    test.assertTrue(c3["state"] == "done" && c3["result"]["created"] == 1 && c3["result"]["skipped"] == 2 && c3["result"]["failed"] == 0, "9.1.0 created, 9.3.0 & 9.4.0 skipped")
+
+    var autoView = srv.get("/api/syncpacks/auto")["body"]
+    test.assertTrue(autoView["seen"] == 9 && json.stringify(autoView["packs"]) == "[\"" + speed + "\"]", "auto overview seen=9")
+
+    // Manual create & validation
+    var m1 = srv.waitJob("" + srv.post("/api/syncpacks/auto/create", {"minecraftVersion": "9.0.0"})["body"]["id"], 30000)
+    test.assertTrue(m1["state"] == "done" && m1["result"]["status"] == "created", "manual create 9.0.0")
+    test.assertEqual(srv.post("/api/syncpacks/auto/create", {"minecraftVersion": "9.0.0"})["status"], 409, "duplicate manual create -> 409")
+    test.assertEqual(srv.post("/api/syncpacks/auto/create", {"minecraftVersion": "0.0.0"})["status"], 400, "unknown version -> 400")
+    test.assertEqual(srv.post("/api/syncpacks/auto/create", {})["status"], 400, "missing version -> 400")
+    var mNoLoader = srv.waitJob("" + srv.post("/api/syncpacks/auto/create", {"minecraftVersion": "9.3.0"})["body"]["id"], 30000)
+    test.assertTrue(mNoLoader["state"] == "done" && mNoLoader["result"]["status"] == "skipped", "missing loader build skipped")
+
+    // Missing manifest sets lastError, recovery clears it
+    os.rename(path.join(fix, "manifest.json"), path.join(fix, "manifest.json.off"))
+    var cFail = srv.waitJob("" + srv.post("/api/syncpacks/auto/check", "")["body"]["id"], 30000)
+    test.assertEqual(cFail["state"], "failed", "missing manifest fails job")
+    test.assertTrue(srv.get("/api/syncpacks/auto")["body"]["lastError"] != null, "lastError set")
+    os.rename(path.join(fix, "manifest.json.off"), path.join(fix, "manifest.json"))
+    srv.waitJob("" + srv.post("/api/syncpacks/auto/check", "")["body"]["id"], 30000)
+    test.assertTrue(srv.get("/api/syncpacks/auto")["body"]["lastError"] == null, "lastError cleared")
+
+    // Deleting selected pack clears selection
+    srv.del("/api/syncpacks/" + speed)
+    test.assertEqual(srv.get("/api/settings")["body"]["syncPackAutoPacks"].length(), 0, "deleted pack removed from selection")
+
+    // Later version check
+    writeManifest(fix, v5)
+    srv.waitJob("" + srv.post("/api/syncpacks/auto/check", "")["body"]["id"], 30000)
+    writeManifest(fix, v6)
+    var c6 = srv.waitJob("" + srv.post("/api/syncpacks/auto/check", "")["body"]["id"], 30000)
+    test.assertTrue(c6["state"] == "done" && c6["result"]["created"] == 1, "only new 9.7.0 created")
+    srv.stop()
+
+    // --- migration from legacy autoprofiles.json
+    var migData = path.join(work, "data-migration")
+    srv = harness.startServerWith(migData, path.join(work, "m1.log"), ["--enable-test-routes"], envMap)
+    var oldId = "" + srv.post("/api/profiles", {"name": "9.1.0 Performance", "minecraftVersion": "9.1.0", "loader": "fabric"})["body"]["id"]
+    var mineId = "" + srv.post("/api/profiles", {"name": "Mine", "minecraftVersion": "9.0.0", "loader": "fabric"})["body"]["id"]
+    srv.stop()
+
+    writeOwnFile(migData, oldId, "mods", "sodium-old.jar", "AANobbMI")
+    var sf = path.join(migData, "settings.json")
+    var sdoc = {}
+    if (os.isFile(sf)) {
+        sdoc = json.parse(os.readFile(sf))
+    }
+    sdoc["autoProfilesEnabled"] = true
+    sdoc["autoProfileLoader"] = "fabric"
+    sdoc["autoProfileVersions"] = "snapshots"
+    sdoc["autoProfileMods"] = [
+        {"provider": "modrinth", "projectId": "AANobbMI", "name": "Sodium"},
+        {"provider": "modrinth", "projectId": "gvQqBUqZ", "name": "Lithium"}
+    ]
+    harness.writeJsonFile(sf, sdoc)
+    harness.writeJsonFile(path.join(migData, "autoprofiles.json"), {
+        "baselined": true,
+        "seen": ["9.0.0", "9.1.0"],
+        "lastCheck": "2026-01-01T00:00:00Z",
+        "lastError": null,
+        "results": [{"minecraftVersion": "9.1.0", "status": "created", "reason": null, "profileId": oldId}]
+    })
+    if (os.isFile(path.join(migData, "syncpacks.json"))) {
+        os.remove(path.join(migData, "syncpacks.json"))
+    }
+
+    srv = harness.startServerWith(migData, path.join(work, "m2.log"), ["--enable-test-routes"], envMap)
+    var migSp = srv.get("/api/syncpacks")["body"]
+    test.assertTrue(migSp["packs"].length() == 1 && migSp["packs"][0]["name"] == "Performance" && migSp["packs"][0]["entries"].length() == 2, "legacy preset migrated to Performance pack")
+    test.assertTrue(migSp["auto"]["enabled"] == true && migSp["auto"]["versions"] == "snapshots" && migSp["auto"]["seen"] == 2, "legacy auto switches migrated")
+    test.assertEqual(json.stringify(migSp["packs"][0]["profiles"]), "[\"" + oldId + "\"]", "old auto profile linked")
+    var oldView = srv.get("/api/profiles/" + oldId + "/syncpacks")["body"]
+    test.assertTrue(oldView["packs"][0]["files"].length() == 1 && oldView["packs"][0]["missing"].length() == 1, "existing mod recorded, other missing")
+    test.assertEqual(srv.get("/api/profiles/" + mineId + "/syncpacks")["body"]["packs"].length(), 0, "other profiles untouched")
+    test.assertFalse(srv.get("/api/settings")["body"].has("autoProfilesEnabled"), "legacy keys removed from settings")
+    srv.stop()
+
+    // Restart runs migration only once
+    srv = harness.startServerWith(migData, path.join(work, "m3.log"), ["--enable-test-routes"], envMap)
+    test.assertEqual(srv.get("/api/syncpacks")["body"]["packs"].length(), 1, "migration runs once")
+    srv.stop()
+
+    os.removeAll(work)
+}

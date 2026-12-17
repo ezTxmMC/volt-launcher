@@ -1,0 +1,241 @@
+package main
+
+import json
+import os
+import path
+import test
+import src/launch/meta
+import tests/harness
+
+// Online E2E test of the content module (mods, resource packs, shader packs,
+// data packs in worlds), modpack update, export (.mrpack & CurseForge .zip),
+// and import against the live Modrinth API.
+
+method findByFile(array list, string fileName): map<string, object> {
+    for (item in list) {
+        if ("" + item["fileName"] == fileName) {
+            return item
+        }
+    }
+    return {}
+}
+
+method runJob(object srv, string verb, string endpoint, object body): map<string, object> {
+    var start = srv.req(verb, endpoint, body)
+    test.assertEqual(start["status"], 202, verb + " " + endpoint + " -> 202 (got " + start["raw"] + ")")
+    return srv.waitJob("" + start["body"]["id"], 300000)
+}
+
+method testContentModsPacksWorldsExportImport() {
+    var work = test.tempDir("volt-content-online")
+    var dataDir = path.join(work, "data")
+    var srv = harness.startServer(dataDir, path.join(work, "backend.log"))
+    test.assertTrue(srv.started(), "content backend started: " + srv.logText())
+
+    // --- profile: Fabric 1.21.1
+    var created = srv.post("/api/profiles", {
+        "name": "Content",
+        "minecraftVersion": "1.21.1",
+        "loader": "fabric",
+        "loaderVersion": "0.16.5"
+    })
+    test.assertEqual(created["status"], 201, "create profile -> 201")
+    var pid = "" + created["body"]["id"]
+
+    // --- mods: install Sodium without identify
+    var jSodium = runJob(srv, "POST", "/api/profiles/" + pid + "/content/install", {
+        "provider": "modrinth",
+        "projectId": "AANobbMI",
+        "versionId": "KIRFiWG4",
+        "kind": "mod",
+        "withDependencies": false
+    })
+    test.assertEqual("" + jSodium["state"], "done", "install sodium job done")
+    test.assertEqual("" + jSodium["result"]["installed"][0]["fileName"], "sodium-fabric-0.8.12+mc1.21.1.jar", "sodium filename")
+
+    var modsList = srv.get("/api/profiles/" + pid + "/content/mods")
+    test.assertEqual(modsList["status"], 200, "list mods 200")
+    var sodium = findByFile(modsList["body"], "sodium-fabric-0.8.12+mc1.21.1.jar")
+    test.assertEqual("" + sodium["source"]["projectId"], "AANobbMI", "sodium source recorded")
+    test.assertTrue(sodium["metadata"] != null, "sodium metadata non-null")
+
+    // Iris requires Sodium -> removing Sodium yields dependency warning
+    var jIris = runJob(srv, "POST", "/api/profiles/" + pid + "/content/install", {
+        "provider": "modrinth",
+        "projectId": "YL57xq9U",
+        "kind": "mod",
+        "withDependencies": false
+    })
+    test.assertEqual("" + jIris["state"], "done", "install iris without deps done")
+    test.assertEqual(jIris["result"]["skipped"].length(), 0, "iris nothing skipped")
+
+    var delSodium = srv.del("/api/profiles/" + pid + "/content/mods/sodium-fabric-0.8.12%2Bmc1.21.1.jar")
+    test.assertEqual(delSodium["status"], 200, "delete sodium -> 200")
+
+    var deps = srv.get("/api/profiles/" + pid + "/content/mods/dependencies")
+    test.assertEqual(deps["status"], 200, "dependencies -> 200")
+    var missingSodium = false
+    for (w in deps["body"]["warnings"]) {
+        if ("" + w["dependencyProjectId"] == "AANobbMI" && "" + w["state"] == "missing") {
+            missingSodium = true
+        }
+    }
+    test.assertTrue(missingSodium, "missing Sodium reported for Iris")
+
+    var toggleOff = srv.post("/api/profiles/" + pid + "/content/mods/toggle-all", {"enabled": false})
+    test.assertEqual(toggleOff["status"], 200, "toggle-all off -> 200")
+    test.assertEqual(toggleOff["body"]["enabled"], false, "toggle-all enabled=false")
+    test.assertTrue(toggleOff["body"]["changed"] >= 1 && toggleOff["body"]["skipped"].length() == 0, "toggle-all changed >= 1")
+    var modsDisabled = srv.get("/api/profiles/" + pid + "/content/mods")["body"]
+    test.assertTrue(modsDisabled.length() >= 1, "at least one mod present")
+    for (m in modsDisabled) {
+        test.assertEqual(m["enabled"], false, "mod disabled")
+    }
+    var toggleOn = srv.post("/api/profiles/" + pid + "/content/mods/toggle-all", {"enabled": true})
+    test.assertEqual(toggleOn["body"]["enabled"], true, "toggle-all on again")
+    test.assertEqual(srv.post("/api/profiles/" + pid + "/content/mods/toggle-all", {"enabled": "yes"})["status"], 400, "toggle-all non-bool -> 400")
+
+    // --- resource packs
+    var jRp = runJob(srv, "POST", "/api/profiles/" + pid + "/content/install", {
+        "provider": "modrinth",
+        "projectId": "yfDziwn1",
+        "kind": "resourcepack"
+    })
+    test.assertEqual("" + jRp["state"], "done", "install resource pack done")
+    test.assertEqual("" + jRp["result"]["installed"][0]["folder"], "resourcepacks", "resource pack folder")
+
+    var rpList = srv.get("/api/profiles/" + pid + "/content/resourcepacks")["body"]
+    test.assertTrue(rpList.length() >= 1, "resource pack listed")
+    var rpName = "" + rpList[0]["fileName"]
+    test.assertTrue(rpName.endsWith(".zip"), "resource pack ends with .zip")
+    test.assertEqual("" + rpList[0]["source"]["projectId"], "yfDziwn1", "resource pack source recorded")
+    test.assertTrue(rpList[0]["metadata"] == null, "resource pack metadata null")
+
+    var rpEnc = harness.urlEncodeSegment(rpName)
+    var rpOff = srv.post("/api/profiles/" + pid + "/content/resourcepacks/" + rpEnc + "/toggle", {})
+    test.assertEqual("" + rpOff["body"]["fileName"], rpName + ".disabled", "rp toggle off -> .disabled")
+    test.assertEqual(rpOff["body"]["enabled"], false, "rp enabled false")
+    var rpDisEnc = harness.urlEncodeSegment(rpName + ".disabled")
+    var rpOn = srv.post("/api/profiles/" + pid + "/content/resourcepacks/" + rpDisEnc + "/toggle", {})
+    test.assertEqual("" + rpOn["body"]["fileName"], rpName, "rp toggle back")
+    test.assertEqual(rpOn["body"]["enabled"], true, "rp enabled true")
+
+    var rpVers = srv.get("/api/profiles/" + pid + "/content/resourcepacks/" + rpEnc + "/versions")
+    test.assertEqual(rpVers["status"], 200, "rp versions 200")
+    test.assertTrue(rpVers["body"].length() >= 1 && rpVers["body"][0].has("versionNumber") && rpVers["body"][0].has("downloadUrl"), "rp versions shaped")
+
+    var rpAllOff = srv.post("/api/profiles/" + pid + "/content/resourcepacks/toggle-all", {"enabled": false})
+    test.assertEqual(rpAllOff["body"]["changed"], 1, "rp toggle-all changed 1")
+    test.assertEqual(srv.del("/api/profiles/" + pid + "/content/resourcepacks/" + rpDisEnc)["status"], 200, "delete rp -> 200")
+    test.assertEqual(srv.get("/api/profiles/" + pid + "/content/resourcepacks")["body"].length(), 0, "rp list empty")
+    test.assertEqual(srv.post("/api/profiles/" + pid + "/content/resourcepacks/x.txt/toggle", {})["status"], 400, "non-pack name -> 400")
+
+    // --- shader packs
+    var jSh = runJob(srv, "POST", "/api/profiles/" + pid + "/content/install", {
+        "provider": "modrinth",
+        "projectId": "HVnmMxH1",
+        "kind": "shader"
+    })
+    test.assertEqual("" + jSh["state"], "done", "install shader done")
+    test.assertEqual("" + jSh["result"]["installed"][0]["folder"], "shaderpacks", "shader folder")
+    var shList = srv.get("/api/profiles/" + pid + "/content/shaderpacks")["body"]
+    test.assertEqual(shList.length(), 1, "shader listed")
+    test.assertEqual("" + shList[0]["source"]["projectId"], "HVnmMxH1", "shader source")
+
+    // --- data packs live in worlds
+    test.assertEqual(srv.post("/api/profiles/" + pid + "/content/install", {
+        "provider": "modrinth",
+        "projectId": "8oi3bsk5",
+        "kind": "datapack"
+    })["status"], 400, "datapack without world -> 400")
+
+    os.mkdir(path.join(dataDir, "profiles", pid, "saves", "TestWorld"))
+    var jDp = runJob(srv, "POST", "/api/profiles/" + pid + "/content/install", {
+        "provider": "modrinth",
+        "projectId": "8oi3bsk5",
+        "kind": "datapack",
+        "world": "TestWorld"
+    })
+    test.assertEqual("" + jDp["state"], "done", "install datapack into world done")
+    test.assertEqual("" + jDp["result"]["installed"][0]["folder"], "saves/TestWorld/datapacks", "datapack folder")
+    var dpFile = "" + jDp["result"]["installed"][0]["fileName"]
+    test.assertTrue(os.isFile(path.join(dataDir, "profiles", pid, "saves", "TestWorld", "datapacks", dpFile)), "datapack file on disk")
+
+    var worlds = srv.get("/api/profiles/" + pid + "/content/datapacks/worlds")["body"]["worlds"]
+    test.assertEqual(worlds.length(), 1, "worlds lists TestWorld")
+    test.assertEqual("" + worlds[0]["folder"], "TestWorld", "world folder name")
+    test.assertEqual(worlds[0]["datapacks"], 1, "world datapack count")
+
+    test.assertEqual(srv.get("/api/profiles/" + pid + "/content/datapacks")["status"], 400, "datapacks without ?world -> 400")
+    test.assertEqual(srv.get("/api/profiles/" + pid + "/content/datapacks?world=Missing")["status"], 404, "unknown world -> 404")
+    var dpList = srv.get("/api/profiles/" + pid + "/content/datapacks?world=TestWorld")["body"]
+    test.assertEqual(dpList.length(), 1, "datapack listed per world")
+    test.assertEqual("" + dpList[0]["source"]["projectId"], "8oi3bsk5", "datapack source")
+    var dpEnc = harness.urlEncodeSegment(dpFile)
+    var dpOff = srv.post("/api/profiles/" + pid + "/content/datapacks/" + dpEnc + "/toggle?world=TestWorld", {})
+    test.assertEqual(dpOff["body"]["enabled"], false, "datapack toggled off")
+    test.assertEqual(srv.del("/api/profiles/" + pid + "/content/datapacks/" + harness.urlEncodeSegment(dpFile + ".disabled") + "?world=TestWorld")["status"], 200, "datapack deleted")
+
+    // --- check-updates on content mods
+    var jCu = runJob(srv, "POST", "/api/profiles/" + pid + "/content/mods/check-updates", {})
+    test.assertEqual("" + jCu["state"], "done", "check-updates job done")
+    test.assertEqual("" + jCu["kind"], "mods-check-updates", "check-updates job kind")
+
+    // --- modpack: install older release and update to newest
+    var jPack = runJob(srv, "POST", "/api/providers/packs/install", {
+        "provider": "modrinth",
+        "projectId": "8yKzGJOG",
+        "versionId": "8EJRpynP"
+    })
+    test.assertEqual("" + jPack["state"], "done", "install older pack release done")
+    var mpId = "" + jPack["result"]["profileId"]
+    var mpInfo = srv.get("/api/profiles/" + mpId + "/modpack")["body"]
+    test.assertEqual("" + mpInfo["modpack"]["projectId"], "8yKzGJOG", "pack projectId")
+    test.assertEqual("" + mpInfo["modpack"]["versionId"], "8EJRpynP", "pack initial versionId")
+    test.assertEqual(mpInfo["updateAvailable"], true, "pack update offered")
+
+    var mpVers = srv.get("/api/profiles/" + mpId + "/modpack/versions")["body"]["versions"]
+    test.assertTrue(mpVers.length() > 2, "pack has multiple versions")
+    test.assertTrue(("" + mpVers[0]["datePublished"]) >= ("" + mpVers[1]["datePublished"]), "pack versions newest first")
+    test.assertTrue(os.isFile(path.join(dataDir, "profiles", mpId, ".volt", "pack-files.json")), "pack-files.json written")
+
+    var jUpd = runJob(srv, "POST", "/api/profiles/" + mpId + "/modpack/update", {})
+    test.assertEqual("" + jUpd["state"], "done", "pack update job done")
+    test.assertEqual("" + jUpd["kind"], "pack-update", "pack update kind")
+    test.assertTrue(jUpd["result"]["installed"] > 0 && jUpd["result"]["removed"].length() > 0, "pack update installed and removed files")
+
+    var mpAfter = srv.get("/api/profiles/" + mpId + "/modpack")["body"]
+    test.assertEqual(mpAfter["updateAvailable"], false, "pack now at newest release")
+    var latestVid = "" + mpAfter["modpack"]["versionId"]
+    test.assertNotEqual(latestVid, "8EJRpynP", "pack versionId advanced")
+    test.assertEqual(srv.post("/api/profiles/" + mpId + "/modpack/update", {"versionId": latestVid})["status"], 409, "updating to same release -> 409")
+
+    // --- export (.mrpack and curseforge .zip) and import
+    var expMr = srv.post("/api/profiles/" + mpId + "/export", {"format": "mrpack", "version": "9.9.9"})
+    test.assertEqual(expMr["status"], 201, "export mrpack -> 201")
+    test.assertTrue(expMr["body"]["referenced"] >= 0 && ("" + expMr["body"]["fileName"]).endsWith(".mrpack"), "export mrpack shape")
+    var mrpackPath = "" + expMr["body"]["path"]
+    var mrIndex = meta.launchZipEntryText(mrpackPath, "modrinth.index.json")
+    test.assertTrue(json.isValid(mrIndex), "mrpack contains valid modrinth.index.json")
+
+    var expCf = srv.post("/api/profiles/" + mpId + "/export", {"format": "curseforge"})
+    test.assertEqual(expCf["status"], 201, "export curseforge -> 201")
+    var cfPath = "" + expCf["body"]["path"]
+    var cfManifestRaw = meta.launchZipEntryText(cfPath, "manifest.json")
+    test.assertTrue(json.isValid(cfManifestRaw), "curseforge zip contains valid manifest.json")
+    test.assertEqual("" + json.parse(cfManifestRaw)["manifestType"], "minecraftModpack", "curseforge manifestType")
+
+    test.assertEqual(srv.post("/api/profiles/" + mpId + "/export", {"format": "tar"})["status"], 400, "unknown export format -> 400")
+
+    var jImp = runJob(srv, "POST", "/api/modpacks/import", {"path": mrpackPath})
+    test.assertEqual("" + jImp["state"], "done", "import mrpack job done")
+    var ipId = "" + jImp["result"]["profileId"]
+    test.assertNotEqual(ipId, "", "imported profile id present")
+    var ipInfo = srv.get("/api/profiles/" + ipId + "/modpack")["body"]
+    test.assertEqual("" + ipInfo["modpack"]["projectId"], "", "imported pack has no projectId")
+    test.assertContains("" + ipInfo["reason"], "no upstream", "imported pack reason mentions no upstream")
+    test.assertEqual(srv.post("/api/profiles/" + ipId + "/modpack/update", {})["status"], 400, "update of import -> 400")
+    test.assertEqual(srv.post("/api/modpacks/import", {"path": "/nonexistent/pack.mrpack"})["status"], 404, "import missing file -> 404")
+
+    srv.stop()
+}

@@ -19,7 +19,7 @@ private final AC_CONNECT_SECONDS = 20
 private final AC_MAX_SECONDS = 60
 
 method acUserAgent(): string {
-    return "VoltLauncher-next/" + core.version() + " (https://github.com/ezTxmMC/VoltLauncher)"
+    return "VoltLauncher/" + core.version() + " (https://github.com/ezTxmMC/volt-launcher)"
 }
 
 // <dataDir>/accounts/tmp, owner-only.

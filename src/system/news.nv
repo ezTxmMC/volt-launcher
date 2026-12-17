@@ -18,7 +18,7 @@ import src/launch/meta
 private final NEWS_MC_INDEX_URL = "https://launchercontent.mojang.com/v2/javaPatchNotes.json"
 private final NEWS_MC_BASE_URL = "https://launchercontent.mojang.com"
 private final NEWS_MC_CACHE_SECONDS = 900
-private final NEWS_GH_CONTENTS_URL = "https://api.github.com/repos/Volt-Launcher/volt-launcher/contents/news"
+private final NEWS_GH_CONTENTS_URL = "https://api.github.com/repos/ezTxmMC/volt-launcher/contents/news"
 
 var newsLock = thread.mutex()
 var newsMcReleaseCache = []

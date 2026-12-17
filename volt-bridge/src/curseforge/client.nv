@@ -1,0 +1,205 @@
+package curseforge
+
+import crypto
+import json
+import math
+import os
+import path
+import src/config
+
+// Thin authenticated CurseForge HTTP client with TTL caching, safe curl -K
+// header passing (so the API key never appears on process command lines), and
+// actionable upstream error messages.
+
+method cacheKey(string verb, string apiPath, object body): string {
+    if (body == null) {
+        return verb + " " + apiPath
+    }
+    return verb + " " + apiPath + " " + json.stringify(body)
+}
+
+method tempBaseDir(): string {
+    var base = os.env("TMPDIR")
+    if (base == "") {
+        base = os.env("TEMP")
+    }
+    if (base == "") {
+        base = "/tmp"
+    }
+    return base
+}
+
+method tempFile(string tag): string {
+    var token = crypto.hex(crypto.random(8)).toLower()
+    return path.join(tempBaseDir(), "volt-bridge-" + os.pid() + "-" + token + "-" + tag)
+}
+
+method escapeCurlHeader(string text): string {
+    var clean = text.replace("\r", "").replace("\n", "")
+    return clean.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+method writeCurlConfig(string filePath, map<string, string> headers) {
+    var lines = []
+    for (name in headers) {
+        lines.append("header = \"" + escapeCurlHeader(name) + ": " + escapeCurlHeader(headers[name]) + "\"")
+    }
+    os.writeFile(filePath, lines.join("\n") + "\n")
+    if (os.platform() != "windows") {
+        os.chmod(filePath, 384)
+    }
+}
+
+method removeIfPresent(string filePath) {
+    if (filePath != "" && os.isFile(filePath)) {
+        os.remove(filePath)
+    }
+}
+
+method describeFailure(integer status, string detail): string {
+    var trimmed = detail.trim()
+    if (trimmed.length() > 300) {
+        trimmed = trimmed.substring(0, 300)
+    }
+    var suffix = ""
+    if (trimmed != "") {
+        suffix = " Response: " + trimmed
+    }
+    if (status == 403) {
+        return "CurseForge rejected the request (403). Usual causes, in order of likelihood: " +
+            "1) the key is not being read - verify CURSEFORGE_API_KEY in volt-bridge/.env or your environment; " +
+            "2) the key was pasted with surrounding quotes or a stray line break; " +
+            "3) the key is for a different CurseForge account or was revoked at " +
+            "https://console.curseforge.com." + suffix
+    }
+    if (status == 401) {
+        return "CurseForge did not accept the API key (401). Re-issue it at https://console.curseforge.com." + suffix
+    }
+    if (status == 429) {
+        return "CurseForge rate limit reached (429). Wait a moment before retrying." + suffix
+    }
+    return "CurseForge responded with " + status + "." + suffix
+}
+
+method failResult(integer status, string message): map<string, object> {
+    return {"ok": false, "status": status, "error": message, "data": null}
+}
+
+method buildCurlArgs(integer timeoutSec, string verb, string cfgFile, string outFile, string bodyFile, string url): array<string> {
+    var args = [
+        "-s", "-S", "-L",
+        "--max-redirs", "5",
+        "--proto", "=http,https",
+        "--proto-redir", "=http,https",
+        "--connect-timeout", "" + timeoutSec,
+        "--max-time", "" + timeoutSec,
+        "--compressed",
+        "-X", verb,
+        "-K", cfgFile,
+        "--output", outFile,
+        "--write-out", "%{http_code}"
+    ]
+    if (bodyFile != "") {
+        args.append("--data-binary")
+        args.append("@" + bodyFile)
+    }
+    args.append(url)
+    return args
+}
+
+method executeCurl(map<string, object> cfg, string verb, string apiPath, object body): map<string, object> {
+    var timeoutMs = cfg["requestTimeoutMs"]
+    var timeoutSec = math.ceil(timeoutMs / 1000.0)
+    if (timeoutSec < 1) {
+        timeoutSec = 1
+    }
+    var cfgFile = tempFile("cfg")
+    var outFile = tempFile("out")
+    var bodyFile = ""
+    var headers = {
+        "x-api-key": "" + cfg["apiKey"],
+        "Accept": "application/json",
+        "User-Agent": "" + cfg["userAgent"]
+    }
+    if (body != null) {
+        headers["Content-Type"] = "application/json"
+        bodyFile = tempFile("body")
+        os.writeFile(bodyFile, json.stringify(body))
+    }
+    writeCurlConfig(cfgFile, headers)
+    var args = buildCurlArgs(timeoutSec, verb, cfgFile, outFile, bodyFile, "" + cfg["upstream"] + apiPath)
+    var proc = os.spawnWith("curl", args, {"timeoutMs": timeoutMs + 2000})
+    var rawBody = ""
+    if (os.isFile(outFile)) {
+        rawBody = os.readFile(outFile)
+    }
+    removeIfPresent(cfgFile)
+    removeIfPresent(outFile)
+    removeIfPresent(bodyFile)
+    return {
+        "code": proc["code"],
+        "timedOut": proc["timedOut"],
+        "statusText": ("" + proc["stdout"]).trim(),
+        "stderr": ("" + proc["stderr"]).trim(),
+        "body": rawBody
+    }
+}
+
+method parseHttpStatus(string statusText): integer {
+    if (config.isDigits(statusText) == false || statusText.length() > 5) {
+        return 0
+    }
+    return parseInt(statusText)
+}
+
+method callCurseForge(map<string, object> cfg, string verb, string apiPath, object body, bool cacheable): map<string, object> {
+    if (config.hasApiKey(cfg) == false) {
+        return failResult(
+            503,
+            "The bridge has no CURSEFORGE_API_KEY configured. Request a key at https://console.curseforge.com and set it in volt-bridge/.env"
+        )
+    }
+    var key = cacheKey(verb, apiPath, body)
+    if (cacheable) {
+        var cached = cacheRead(key)
+        if (cached != null) {
+            return {"ok": true, "status": 200, "error": "", "data": cached}
+        }
+    }
+    var resp = executeCurl(cfg, verb, apiPath, body)
+    if (resp["timedOut"] == true || resp["code"] == 28) {
+        return failResult(504, "CurseForge did not respond in time")
+    }
+    var status = parseHttpStatus("" + resp["statusText"])
+    if (status == 0) {
+        var detail = "" + resp["stderr"]
+        if (detail == "") {
+            detail = "curl exited with code " + resp["code"]
+        }
+        return failResult(502, "Could not reach CurseForge: " + detail)
+    }
+    var rawBody = "" + resp["body"]
+    if (status < 200 || status >= 300) {
+        return failResult(status, describeFailure(status, rawBody))
+    }
+    if (json.isValid(rawBody) == false) {
+        return failResult(502, "CurseForge returned invalid JSON")
+    }
+    var parsed = json.parse(rawBody)
+    if (cacheable) {
+        cacheWrite(key, parsed, cfg["cacheTtlMs"])
+    }
+    return {"ok": true, "status": 200, "error": "", "data": parsed}
+}
+
+// Verifies the configured API key with the cheapest authenticated CurseForge call.
+method checkApiKey(map<string, object> cfg): map<string, object> {
+    if (config.hasApiKey(cfg) == false) {
+        return {"ok": false, "reason": "no-api-key"}
+    }
+    var result = callCurseForge(cfg, "GET", "/v1/games/432", null, true)
+    if (result["ok"] == true) {
+        return {"ok": true, "reason": ""}
+    }
+    return {"ok": false, "reason": "" + result["error"]}
+}

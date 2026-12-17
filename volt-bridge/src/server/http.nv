@@ -1,0 +1,230 @@
+package server
+
+import bytes
+import json
+import zlib
+import src/config
+
+// HTTP/1.1 request parser, CORS handler, and optional gzip JSON response encoder.
+
+private final MAX_HEADER_BYTES = 65536
+private final MAX_BODY_BYTES = 1048576
+private final GZIP_THRESHOLD_BYTES = 1024
+
+method hexVal(string ch): integer {
+    var idx = "0123456789abcdef".indexOf(ch.toLower())
+    return idx
+}
+
+method urlDecode(string text, bool plusIsSpace): string {
+    if (text.contains("%") == false && (plusIsSpace == false || text.contains("+") == false)) {
+        return text
+    }
+    var parts = []
+    var i = 0
+    while (i < text.length()) {
+        var ch = text.charAt(i)
+        if (plusIsSpace && ch == "+") {
+            parts.append(" ")
+            i = i + 1
+            continue
+        }
+        if (ch == "%" && i + 2 < text.length()) {
+            var hi = hexVal(text.charAt(i + 1))
+            var lo = hexVal(text.charAt(i + 2))
+            if (hi >= 0 && lo >= 0) {
+                parts.append(bytes.putU8(hi * 16 + lo))
+                i = i + 3
+                continue
+            }
+        }
+        parts.append(ch)
+        i = i + 1
+    }
+    return bytes.join(parts)
+}
+
+method pathSegments(string pathname): array<string> {
+    var out = []
+    for (part in pathname.split("/")) {
+        if (part != "") {
+            out.append(urlDecode(part, false))
+        }
+    }
+    return out
+}
+
+method parseQuery(string text): map<string, string> {
+    var out = {}
+    for (pair in text.split("&")) {
+        if (pair == "") {
+            continue
+        }
+        var eqPos = pair.indexOf("=")
+        if (eqPos < 0) {
+            out[urlDecode(pair, true)] = ""
+            continue
+        }
+        var key = urlDecode(pair.substring(0, eqPos), true)
+        var val = urlDecode(pair.substring(eqPos + 1, pair.length()), true)
+        out[key] = val
+    }
+    return out
+}
+
+method parseHeaders(array<string> lines): map<string, string> {
+    var headers = {}
+    var i = 1
+    while (i < lines.length()) {
+        var colon = lines[i].indexOf(":")
+        if (colon > 0) {
+            var name = lines[i].substring(0, colon).trim().toLower()
+            var val = lines[i].substring(colon + 1, lines[i].length()).trim()
+            headers[name] = val
+        }
+        i = i + 1
+    }
+    return headers
+}
+
+method parseRequest(string buffer): map<string, object> {
+    var headerEnd = bytes.indexOf(buffer, "\r\n\r\n", 0)
+    if (headerEnd < 0) {
+        if (bytes.size(buffer) > MAX_HEADER_BYTES) {
+            return {"state": "error", "status": 431, "message": "Request header too large"}
+        }
+        return {"state": "incomplete"}
+    }
+    var lines = bytes.slice(buffer, 0, headerEnd).split("\r\n")
+    var first = lines[0].split(" ")
+    if (first.length() != 3 || first[2].startsWith("HTTP/1.") == false) {
+        return {"state": "error", "status": 400, "message": "Malformed request line"}
+    }
+    var headers = parseHeaders(lines)
+    if (headers.has("transfer-encoding")) {
+        return {"state": "error", "status": 400, "message": "Chunked request bodies are not supported"}
+    }
+    var bodyLen = 0
+    if (headers.has("content-length")) {
+        var rawLen = headers["content-length"]
+        if (config.isDigits(rawLen) == false || rawLen.length() > 10) {
+            return {"state": "error", "status": 400, "message": "Invalid Content-Length"}
+        }
+        bodyLen = parseInt(rawLen)
+        if (bodyLen > MAX_BODY_BYTES) {
+            return {"state": "error", "status": 413, "message": "Request body too large"}
+        }
+    }
+    if (bytes.size(buffer) < headerEnd + 4 + bodyLen) {
+        return {"state": "incomplete"}
+    }
+    var target = first[1]
+    var pathname = target
+    var queryText = ""
+    var qMark = target.indexOf("?")
+    if (qMark >= 0) {
+        pathname = target.substring(0, qMark)
+        queryText = target.substring(qMark + 1, target.length())
+    }
+    return {
+        "state": "ok",
+        "verb": first[0].toUpper(),
+        "pathname": pathname,
+        "segments": pathSegments(pathname),
+        "query": parseQuery(queryText),
+        "headers": headers,
+        "body": bytes.slice(buffer, headerEnd + 4, headerEnd + 4 + bodyLen)
+    }
+}
+
+method statusText(integer status): string {
+    var texts = {
+        "200": "OK",
+        "204": "No Content",
+        "400": "Bad Request",
+        "401": "Unauthorized",
+        "403": "Forbidden",
+        "404": "Not Found",
+        "413": "Payload Too Large",
+        "429": "Too Many Requests",
+        "431": "Request Header Fields Too Large",
+        "500": "Internal Server Error",
+        "502": "Bad Gateway",
+        "503": "Service Unavailable",
+        "504": "Gateway Timeout"
+    }
+    var key = "" + status
+    if (texts.has(key)) {
+        return texts[key]
+    }
+    return "Status"
+}
+
+method resolveCorsOrigin(map<string, object> cfg, map<string, string> reqHeaders): string {
+    var allowed = ("" + cfg["allowedOrigins"]).trim()
+    var origin = ""
+    if (reqHeaders.has("origin")) {
+        origin = reqHeaders["origin"]
+    }
+    if (allowed == "*") {
+        if (origin != "") {
+            return origin
+        }
+        return "*"
+    }
+    if (origin == "") {
+        return ""
+    }
+    for (entry in allowed.split(",")) {
+        if (entry.trim() == origin) {
+            return origin
+        }
+    }
+    return ""
+}
+
+method preflightResponse(map<string, object> cfg, map<string, string> reqHeaders): string {
+    var lines = ["HTTP/1.1 204 No Content"]
+    var corsOrigin = resolveCorsOrigin(cfg, reqHeaders)
+    if (corsOrigin != "") {
+        lines.append("Access-Control-Allow-Origin: " + corsOrigin)
+        lines.append("Access-Control-Allow-Methods: GET, POST, OPTIONS")
+        lines.append("Access-Control-Allow-Headers: Content-Type, Accept")
+        lines.append("Access-Control-Max-Age: 600")
+        lines.append("Vary: Origin")
+    }
+    lines.append("Content-Length: 0")
+    lines.append("Connection: close")
+    return lines.join("\r\n") + "\r\n\r\n"
+}
+
+method jsonResponse(map<string, object> cfg, map<string, string> reqHeaders, integer status, object body): string {
+    var encoded = json.stringify(body)
+    var useGzip = false
+    if (bytes.size(encoded) >= GZIP_THRESHOLD_BYTES && reqHeaders.has("accept-encoding")) {
+        if (reqHeaders["accept-encoding"].toLower().contains("gzip")) {
+            var compressed = zlib.gzipCompress(encoded)
+            if (zlib.failed() == false && bytes.size(compressed) < bytes.size(encoded)) {
+                encoded = compressed
+                useGzip = true
+            }
+        }
+    }
+    var lines = [
+        "HTTP/1.1 " + status + " " + statusText(status),
+        "Content-Type: application/json; charset=utf-8",
+        "Content-Length: " + bytes.size(encoded)
+    ]
+    var corsOrigin = resolveCorsOrigin(cfg, reqHeaders)
+    if (corsOrigin != "") {
+        lines.append("Access-Control-Allow-Origin: " + corsOrigin)
+        lines.append("Vary: Origin, Accept-Encoding")
+    } else { // pureline:allow-else
+        lines.append("Vary: Accept-Encoding")
+    }
+    if (useGzip) {
+        lines.append("Content-Encoding: gzip")
+    }
+    lines.append("Connection: close")
+    return lines.join("\r\n") + "\r\n\r\n" + encoded
+}

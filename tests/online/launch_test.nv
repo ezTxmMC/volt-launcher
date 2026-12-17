@@ -1,0 +1,183 @@
+package main
+
+import http
+import json
+import os
+import path
+import test
+import tests/harness
+
+// Online E2E test of the launch module (replaces tests/launch/edge-test.sh and launch-test.sh).
+// Environment overrides:
+//   VOLT_LAUNCH_MC             Minecraft version to install (default: 1.21.1)
+//   VOLT_LAUNCH_LOADER         Loader (default: vanilla)
+//   VOLT_LAUNCH_LOADER_VERSION Optional loader version
+//   VOLT_LAUNCH_DATA_DIR       Optional persistent data directory to reuse downloads
+//   VOLT_LAUNCH_RUN            Set to "1" to also start the game and stop it after VOLT_LAUNCH_RUN_SECONDS
+//   VOLT_LAUNCH_EDGE_FULL      Set to "1" to run heavy edge checks (early crash with Java 8, cancel 1.16.5, concurrent 1.17.1 Temurin 16)
+//   VOLT_JAVA8                 Path to Java 8 binary for early-crash check (default: /usr/lib/jvm/java-8-openjdk/bin/java)
+
+method findClientSha1InMojangManifest(string mc): string {
+    var manifest = http.getJson("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json")
+    for (entry in manifest["versions"]) {
+        if ("" + entry["id"] == mc) {
+            var vmeta = http.getJson("" + entry["url"])
+            return "" + vmeta["downloads"]["client"]["sha1"]
+        }
+    }
+    return ""
+}
+
+method countPartFiles(string dir): integer {
+    if (os.isDir(dir) == false) {
+        return 0
+    }
+    var count = 0
+    for (name in os.listDir(dir)) {
+        var full = path.join(dir, name)
+        if (os.isDir(full) && os.isSymlink(full) == false) {
+            count = count + countPartFiles(full)
+        } else if (name.contains(".part-")) {
+            count = count + 1
+        }
+    }
+    return count
+}
+
+method testLaunchEdgeCasesAndGameInstall() {
+    var work = test.tempDir("volt-launch-online")
+    var dataDir = os.env("VOLT_LAUNCH_DATA_DIR")
+    if (dataDir == "") {
+        dataDir = path.join(work, "data")
+    }
+    var srv = harness.startServer(dataDir, path.join(work, "backend.log"))
+    test.assertTrue(srv.started(), "launch backend started: " + srv.logText())
+
+    // --- API edge cases (404 / 405 / 409 / failing jobs)
+    test.assertEqual(srv.get("/api/java")["status"], 200, "GET /api/java -> 200")
+    test.assertEqual(srv.post("/api/java", "")["status"], 405, "POST /api/java -> 405")
+    test.assertEqual(srv.post("/api/profiles/aaaaaaaaaaaa/launch", "")["status"], 404, "unknown profile launch -> 404")
+
+    var mc = os.env("VOLT_LAUNCH_MC")
+    if (mc == "") {
+        mc = "1.21.1"
+    }
+    var loader = os.env("VOLT_LAUNCH_LOADER")
+    if (loader == "") {
+        loader = "vanilla"
+    }
+    var loaderVer = os.env("VOLT_LAUNCH_LOADER_VERSION")
+
+    var profileReq = {"name": "test " + mc + " " + loader, "minecraftVersion": mc, "loader": loader}
+    if (loaderVer != "") {
+        profileReq["loaderVersion"] = loaderVer
+    }
+    var pRes = srv.post("/api/profiles", profileReq)
+    test.assertEqual(pRes["status"], 201, "create launch profile -> 201")
+    var pid = "" + pRes["body"]["id"]
+
+    test.assertEqual(srv.post("/api/profiles/" + pid + "/game/stop", "")["status"], 409, "stop when idle -> 409")
+    var idleGame = srv.get("/api/profiles/" + pid + "/game")
+    test.assertEqual(idleGame["status"], 200, "GET /game idle -> 200")
+    test.assertEqual(idleGame["body"]["running"], false, "GET /game running=false")
+    test.assertEqual(srv.get("/api/profiles/" + pid + "/install-game")["status"], 405, "GET /install-game -> 405")
+
+    // Unknown Minecraft version -> failed job
+    var bad = srv.post("/api/profiles", {"name": "bad", "minecraftVersion": "9.9.9", "loader": "vanilla"})
+    var badJob = srv.post("/api/profiles/" + bad["body"]["id"] + "/install-game", "")
+    test.assertEqual(badJob["status"], 202, "bad version install job starts")
+    var badFinal = srv.waitJob("" + badJob["body"]["id"], 60000)
+    test.assertEqual("" + badFinal["state"], "failed", "unknown mc version fails job")
+    test.assertContains("" + badFinal["error"], "does not exist", "error says does not exist")
+
+    // Missing javaPath -> failed job
+    var noj = srv.post("/api/profiles", {"name": "nojava", "minecraftVersion": "1.21.1", "loader": "vanilla", "javaPath": "/nonexistent/java"})
+    var nojJob = srv.post("/api/profiles/" + noj["body"]["id"] + "/install-game", "")
+    test.assertEqual(nojJob["status"], 202, "missing javaPath install job starts")
+    var nojFinal = srv.waitJob("" + nojJob["body"]["id"], 60000)
+    test.assertEqual("" + nojFinal["state"], "failed", "missing javaPath fails job")
+    test.assertContains("" + nojFinal["error"], "configured Java path does not exist", "missing javaPath message")
+
+    // --- Real game install and client jar SHA-1 check against Mojang manifest
+    var instStart = srv.post("/api/profiles/" + pid + "/install-game", "")
+    test.assertEqual(instStart["status"], 202, "install-game -> 202")
+    var instFinal = srv.waitJob("" + instStart["body"]["id"], 300000)
+    test.assertEqual("" + instFinal["state"], "done", "install-game done: " + json.stringify(instFinal))
+
+    var cachedJsonPath = path.join(dataDir, "shared", "versions", mc, mc + ".json")
+    var clientJarPath = path.join(dataDir, "shared", "versions", mc, mc + ".jar")
+    test.assertTrue(os.isFile(cachedJsonPath), "cached version JSON exists")
+    test.assertTrue(os.isFile(clientJarPath), "client jar exists")
+    var cachedSha = "" + json.parse(os.readFile(cachedJsonPath))["downloads"]["client"]["sha1"]
+    var manifestSha = findClientSha1InMojangManifest(mc)
+    var actualSha = harness.fileSha1(clientJarPath)
+    test.assertEqual(cachedSha, manifestSha, "cached json sha1 matches Mojang manifest")
+    test.assertEqual(actualSha, manifestSha, "client jar sha1 matches Mojang manifest")
+    test.assertEqual(countPartFiles(path.join(dataDir, "shared")), 0, "no temporary .part files left")
+
+    // Optional live launch + stop when VOLT_LAUNCH_RUN=1 (requires a signed-in account or display)
+    if (os.env("VOLT_LAUNCH_RUN") == "1") {
+        var launchStart = srv.post("/api/profiles/" + pid + "/launch", "")
+        test.assertEqual(launchStart["status"], 202, "launch -> 202")
+        var launchFinal = srv.waitJob("" + launchStart["body"]["id"], 180000)
+        test.assertEqual("" + launchFinal["state"], "done", "launch job done")
+        var runSec = 10
+        if (os.env("VOLT_LAUNCH_RUN_SECONDS") != "") {
+            runSec = parseInt(os.env("VOLT_LAUNCH_RUN_SECONDS"))
+        }
+        os.sleep(runSec * 1000)
+        var runningStatus = srv.get("/api/profiles/" + pid + "/game")
+        test.assertEqual(runningStatus["body"]["running"], true, "game still running")
+        srv.post("/api/profiles/" + pid + "/game/stop", "")
+        os.sleep(4000)
+        test.assertEqual(srv.get("/api/profiles/" + pid + "/game")["body"]["running"], false, "game stopped")
+    }
+
+    // Optional heavy edge tests (early crash with Java 8, cancel 1.16.5, concurrent 1.17.1 Temurin 16)
+    if (os.env("VOLT_LAUNCH_EDGE_FULL") == "1") {
+        var java8 = os.env("VOLT_JAVA8")
+        if (java8 == "") {
+            java8 = "/usr/lib/jvm/java-8-openjdk/bin/java"
+        }
+        if (os.isFile(java8)) {
+            var cr = srv.post("/api/profiles", {"name": "crash", "minecraftVersion": "1.21.1", "loader": "vanilla", "javaPath": java8})
+            var crId = "" + cr["body"]["id"]
+            var crJob = srv.post("/api/profiles/" + crId + "/launch", "")
+            if (crJob["status"] == 202) {
+                var crFinal = srv.waitJob("" + crJob["body"]["id"], 120000)
+                if ("" + crFinal["state"] == "done") {
+                    os.sleep(4000)
+                    test.assertEqual(srv.get("/api/profiles/" + crId + "/game")["body"]["crashed"], true, "early crash recorded with Java 8")
+                }
+            }
+        }
+
+        // Cancel install releases profile
+        var ca = srv.post("/api/profiles", {"name": "cancel", "minecraftVersion": "1.16.5", "loader": "vanilla"})
+        var caId = "" + ca["body"]["id"]
+        var caStart = srv.post("/api/profiles/" + caId + "/install-game", "")
+        var caJobId = "" + caStart["body"]["id"]
+        test.assertEqual(srv.post("/api/profiles/" + caId + "/launch", "")["status"], 409, "second job on busy profile -> 409")
+        os.sleep(4000)
+        srv.post("/api/jobs/" + caJobId + "/cancel", "")
+        var caFinal = srv.waitJob(caJobId, 60000)
+        test.assertTrue(("" + caFinal["state"]) == "cancelled" || ("" + caFinal["state"]) == "done", "cancel install ended cleanly")
+        var caRetry = srv.post("/api/profiles/" + caId + "/install-game", "")
+        test.assertEqual(caRetry["status"], 202, "profile released after cancel")
+        srv.post("/api/jobs/" + caRetry["body"]["id"] + "/cancel", "")
+        srv.waitJob("" + caRetry["body"]["id"], 60000)
+
+        // Concurrent vanilla + fabric 1.17.1 (Temurin 16 + per-key locks)
+        var pa = srv.post("/api/profiles", {"name": "c-vanilla", "minecraftVersion": "1.17.1", "loader": "vanilla"})
+        var pb = srv.post("/api/profiles", {"name": "c-fabric", "minecraftVersion": "1.17.1", "loader": "fabric"})
+        var ja = srv.post("/api/profiles/" + pa["body"]["id"] + "/install-game", "")
+        var jb = srv.post("/api/profiles/" + pb["body"]["id"] + "/install-game", "")
+        var ra = srv.waitJob("" + ja["body"]["id"], 300000)
+        var rb = srv.waitJob("" + jb["body"]["id"], 300000)
+        test.assertEqual("" + ra["state"], "done", "concurrent vanilla 1.17.1 done")
+        test.assertEqual("" + rb["state"], "done", "concurrent fabric 1.17.1 done")
+        test.assertEqual(countPartFiles(path.join(dataDir, "shared")), 0, "no .part files after concurrent install")
+    }
+
+    srv.stop()
+}

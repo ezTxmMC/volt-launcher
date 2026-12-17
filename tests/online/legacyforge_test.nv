@@ -1,0 +1,197 @@
+package main
+
+import http
+import json
+import os
+import path
+import test
+import src/core
+import src/launch
+import src/launch/meta
+import tests/harness
+
+// Online E2E tests of legacy Forge install (Minecraft 1.12.2 and older, src/launch/legacyforge.nv).
+// Downloads the real 1.12.2-14.23.5.2847 installer into a temp dir (read as zip, never executed),
+// constructs pure-Novus fixture jars, runs all branch/install/plan/failure checks, and verifies
+// extracted universal jar SHA-1 and version JSON against the installer archive.
+
+final LEGACY_URL = "https://maven.minecraftforge.net/net/minecraftforge/forge/1.12.2-14.23.5.2847/forge-1.12.2-14.23.5.2847-installer.jar"
+final LEGACY_ID = "1.12.2-forge1.12.2-14.23.5.2847"
+final LEGACY_JAR = "net.minecraftforge:forge:1.12.2-14.23.5.2847"
+final LEGACY_FILE = "forge-1.12.2-14.23.5.2847-universal.jar"
+final LEGACY_MAVEN = "https://libraries.minecraft.net/"
+
+define class RunInstallerTask {
+    private map<string, object> resolved: get, set
+
+    method run(): object {
+        var metaObj = resolved["meta"]
+        launch.launchRunInstaller(resolved, launch.launchPlanLibraries(metaObj), "/nonexistent/java", "")
+        return true
+    }
+}
+
+define class LegacyInstallTask {
+    private map<string, object> resolved: get, set
+
+    method run(): object {
+        launch.launchLegacyForgeInstall(resolved, "")
+        return true
+    }
+}
+
+method failureOf(object task): string {
+    var outcome = core.runTrapped(task)
+    if (outcome.failed() == false) {
+        return ""
+    }
+    var decoded = core.decodeFailure(outcome.error())
+    return "" + decoded["status"] + " " + decoded["code"]
+}
+
+method messageOf(object task): string {
+    var outcome = core.runTrapped(task)
+    if (outcome.failed() == false) {
+        return ""
+    }
+    return "" + core.decodeFailure(outcome.error())["message"]
+}
+
+method hasDownload(array downloads, string url): bool {
+    for (item in downloads) {
+        if (item["url"] == url) {
+            return true
+        }
+    }
+    return false
+}
+
+method findZipEntry(array entries, string name): object {
+    for (entry in entries) {
+        if (entry["name"] == name) {
+            return entry
+        }
+    }
+    return core.none()
+}
+
+method testLegacyForgeInstallerExtractionAndErrors() {
+    var work = test.tempDir("volt-legacyforge")
+    var dataDir = path.join(work, "data")
+    var fixtures = path.join(work, "fixtures")
+    var installer = path.join(work, "forge-1.12.2-14.23.5.2847-installer.jar")
+    os.mkdir(dataDir)
+    os.mkdir(fixtures)
+    core.init(dataDir, false)
+
+    // 1. Download real 1.12.2 Forge installer
+    test.assertTrue(http.download(LEGACY_URL, installer), "downloaded real 1.12.2 Forge installer")
+    test.assertTrue(os.isFile(installer) && os.fileSize(installer) > 100000, "installer file non-empty")
+
+    // 2. Build fixture jars in pure Novus
+    var profileText = meta.launchZipEntryText(installer, "install_profile.json")
+    test.assertTrue(json.isValid(profileText), "install_profile.json extracted and valid JSON")
+    var profile = json.parse(profileText)
+    var metaObj = profile["versionInfo"]
+
+    var noProfile = path.join(fixtures, "no-profile.jar")
+    harness.writeZip(noProfile, [
+        harness.zipEntry("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\n")
+    ])
+    var noUniversal = path.join(fixtures, "no-universal.jar")
+    harness.writeZip(noUniversal, [
+        harness.zipEntry("install_profile.json", profileText)
+    ])
+
+    // 3. Branch choice: below 1.13 is legacy, 1.13+ and snapshots are not
+    test.assertTrue(launch.launchIsLegacyForge("1.12.2"), "1.12.2 is legacy")
+    test.assertTrue(launch.launchIsLegacyForge("1.12"), "1.12 is legacy")
+    test.assertTrue(launch.launchIsLegacyForge("1.7.10"), "1.7.10 is legacy")
+    test.assertFalse(launch.launchIsLegacyForge("1.13"), "1.13 is not legacy")
+    test.assertFalse(launch.launchIsLegacyForge("1.13.2"), "1.13.2 is not legacy")
+    test.assertFalse(launch.launchIsLegacyForge("1.16.5"), "1.16.5 is not legacy")
+    test.assertFalse(launch.launchIsLegacyForge("1.21.1"), "1.21.1 is not legacy")
+    test.assertFalse(launch.launchIsLegacyForge("24w14a"), "snapshot is not legacy")
+
+    // 4. 1.13+ keeps headless path (fails trying to spawn /nonexistent/java)
+    var headless = {
+        "versionId": "1.21.1-forge-52.0.16",
+        "minecraftVersion": "1.21.1",
+        "loader": "forge",
+        "installer": installer,
+        "meta": {"libraries": []}
+    }
+    test.assertContains(messageOf(RunInstallerTask{resolved = headless}), "installer", "1.21.1 runs headless path")
+
+    // 5. 1.12.2 installs via legacy path without Java
+    test.assertEqual("" + metaObj["id"], LEGACY_ID, "installer versionInfo has expected id")
+    var resolved = {
+        "versionId": LEGACY_ID,
+        "minecraftVersion": "1.12.2",
+        "loader": "forge",
+        "installer": installer,
+        "meta": metaObj
+    }
+    test.assertEqual(messageOf(RunInstallerTask{resolved = resolved}), "", "1.12.2 installs without running java")
+    var universal = path.join(meta.launchLibrariesDir(), launch.launchMavenPath(LEGACY_JAR))
+    test.assertTrue(os.isFile(universal), "universal jar written to Maven path")
+    var vjsonPath = meta.launchVersionJson(LEGACY_ID)
+    test.assertTrue(os.isFile(vjsonPath), "version JSON written at versions/<id>/<id>.json")
+    test.assertEqual(messageOf(LegacyInstallTask{resolved = resolved}), "", "second install keeps files")
+    test.assertTrue(os.isFile(universal), "universal jar persists after second install")
+
+    // 6. Verify extracted universal jar SHA-1 matches installer zip entry verbatim
+    var rawInstaller = os.readFile(installer)
+    var zipEntries = meta.launchZipList(rawInstaller)
+    var universalEntryName = "" + profile["install"]["filePath"]
+    var universalEntry = findZipEntry(zipEntries, universalEntryName)
+    test.assertFalse(core.isNull(universalEntry), "installer contains " + universalEntryName)
+    var entrySha = harness.sha1Hex(meta.launchZipRead(rawInstaller, universalEntry))
+    var extractedSha = harness.fileSha1(universal)
+    test.assertEqual(extractedSha, entrySha, "extracted universal jar SHA-1 matches zip entry")
+
+    // 7. Verify written version JSON matches versionInfo and folder id
+    var gotVjson = json.parse(os.readFile(vjsonPath))
+    test.assertEqual("" + gotVjson["id"], LEGACY_ID, "version JSON id matches LEGACY_ID")
+    test.assertEqual(path.basename(path.dirname(vjsonPath)), LEGACY_ID, "version JSON folder name matches id")
+    test.assertEqual("" + gotVjson["mainClass"], "" + metaObj["mainClass"], "version JSON mainClass matches versionInfo")
+    test.assertEqual(gotVjson["libraries"].length(), metaObj["libraries"].length(), "version JSON libraries count matches versionInfo")
+
+    // 8. Library plan
+    var plan = launch.launchPlanLibraries(metaObj)
+    test.assertTrue(plan["classpath"].contains(universal), "classpath contains universal jar")
+    test.assertTrue(meta.launchHashOk(universal, ""), "universal jar not fetched again")
+    test.assertTrue(hasDownload(plan["downloads"], LEGACY_MAVEN + "net/minecraft/launchwrapper/1.12/launchwrapper-1.12.jar"), "library without url uses libraries.minecraft.net")
+    test.assertTrue(hasDownload(plan["downloads"], "https://maven.minecraftforge.net/org/ow2/asm/asm-all/5.2/asm-all-5.2.jar"), "library with url uses that url")
+
+    // 9. Failure modes -> 500 internal naming installer and missing piece
+    var noProfileResolved = {
+        "versionId": LEGACY_ID,
+        "minecraftVersion": "1.12.2",
+        "loader": "forge",
+        "installer": noProfile,
+        "meta": metaObj
+    }
+    test.assertEqual(failureOf(LegacyInstallTask{resolved = noProfileResolved}), "500 internal", "missing install_profile.json -> 500 internal")
+    var noProfileMsg = messageOf(LegacyInstallTask{resolved = noProfileResolved})
+    test.assertTrue(noProfileMsg.contains("no-profile.jar") && noProfileMsg.contains("install_profile.json"), "message names installer and install_profile.json")
+
+    var noUniversalResolved = {
+        "versionId": LEGACY_ID,
+        "minecraftVersion": "1.12.2",
+        "loader": "forge",
+        "installer": noUniversal,
+        "meta": metaObj
+    }
+    test.assertEqual(failureOf(LegacyInstallTask{resolved = noUniversalResolved}), "500 internal", "missing universal jar -> 500 internal")
+    test.assertContains(messageOf(LegacyInstallTask{resolved = noUniversalResolved}), LEGACY_FILE, "message names missing universal jar")
+
+    var otherResolved = {
+        "versionId": "1.12.2-forge-other",
+        "minecraftVersion": "1.12.2",
+        "loader": "forge",
+        "installer": installer,
+        "meta": metaObj
+    }
+    test.assertEqual(failureOf(LegacyInstallTask{resolved = otherResolved}), "500 internal", "mismatched version id -> 500 internal")
+}

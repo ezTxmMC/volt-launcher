@@ -3,6 +3,7 @@ package main
 import cli
 import os
 import path
+import project
 import strings
 import thread
 import web
@@ -63,7 +64,7 @@ method resolveLegacyDir(string option, string dataDir): string {
 }
 
 method runLogsWindowMode(string dataDir, string profileId, bool devtools): integer {
-    core.setAppVersion("0.3.0")
+    core.setAppVersion(project.version())
     core.init(dataDir, false)
     shared.buildTailwindCss(false)
     shared.registerUiBridge()
@@ -73,7 +74,8 @@ method runLogsWindowMode(string dataDir, string profileId, bool devtools): integ
     web.tick(2000)
     web.window("VoltLauncher Logs", 980, 640, {
         "devtools": devtools,
-        "fallback": false
+        "fallback": false,
+        "iconBase64": shared.appIconBase64()
     })
     os.exit(0)
     return 0
@@ -116,6 +118,7 @@ method runDesktopWindow(bool serveMode, string portText, bool devtools): integer
     web.tick(1500)
 
     if (serveMode) {
+        web.setIconBase64(shared.appIconBase64())
         var listenPort = web.port(8080)
         if (portText != "" && strings.isNumeric(portText)) {
             listenPort = parseInt(portText)
@@ -130,7 +133,8 @@ method runDesktopWindow(bool serveMode, string portText, bool devtools): integer
     var winHeight = shared.intOf(winState, "height", 820)
     web.window("VoltLauncher", winWidth, winHeight, {
         "devtools": devtools,
-        "fallback": true
+        "fallback": true,
+        "iconBase64": shared.appIconBase64()
     })
     shared.saveWindowStateNow()
     os.exit(0)
@@ -160,7 +164,7 @@ method main(array<string> arguments) {
         return runLogsWindowMode(dataDir, logsWinProfile, cli.flag(parsed, "devtools"))
     }
 
-    core.setAppVersion("0.3.0")
+    core.setAppVersion(project.version())
     core.init(dataDir, cli.flag(parsed, "enable-test-routes"))
     migration.startup(dataDir, legacyDir)
     system.systemStartBackground()

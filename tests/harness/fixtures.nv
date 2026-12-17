@@ -1,0 +1,270 @@
+package harness
+
+import base64
+import bytes
+import crypto
+import hash
+import json
+import os
+import path
+import zlib
+
+// Pure-Novus binary fixture builders (PNG, ZIP/JAR, hashes, directory tree snapshots)
+// so tests require zero Python or shell tooling.
+
+method u16le(integer value): string {
+    return bytes.putU8(value & 255) + bytes.putU8((value >> 8) & 255)
+}
+
+method u32le(integer value): string {
+    return bytes.putU8(value & 255) +
+        bytes.putU8((value >> 8) & 255) +
+        bytes.putU8((value >> 16) & 255) +
+        bytes.putU8((value >> 24) & 255)
+}
+
+method u32be(integer value): string {
+    return bytes.putU8((value >> 24) & 255) +
+        bytes.putU8((value >> 16) & 255) +
+        bytes.putU8((value >> 8) & 255) +
+        bytes.putU8(value & 255)
+}
+
+method repeatText(string text, integer count): string {
+    var parts = []
+    var i = 0
+    while (i < count) {
+        parts.append(text)
+        i = i + 1
+    }
+    return parts.join("")
+}
+
+method pngChunk(string kind, string data): string {
+    var payload = kind + data
+    return u32be(bytes.size(data)) + payload + u32be(hash.crc32(payload))
+}
+
+// Builds a valid 1x1 RGB PNG image with the given color.
+method makePngRgb(integer red, integer green, integer blue): string {
+    var sig = bytes.ofArray([137, 80, 78, 71, 13, 10, 26, 10])
+    var ihdr = u32be(1) + u32be(1) + bytes.ofArray([8, 2, 0, 0, 0])
+    var scanline = bytes.ofArray([0, red & 255, green & 255, blue & 255])
+    var idat = zlib.compress(scanline)
+    return sig + pngChunk("IHDR", ihdr) + pngChunk("IDAT", idat) + pngChunk("IEND", "")
+}
+
+// Builds a valid width x height RGBA PNG image (used for skin dimension validation).
+method makePngRgba(integer width, integer height): string {
+    var sig = bytes.ofArray([137, 80, 78, 71, 13, 10, 26, 10])
+    var ihdr = u32be(width) + u32be(height) + bytes.ofArray([8, 6, 0, 0, 0])
+    var rows = []
+    var y = 0
+    while (y < height) {
+        var row = [0]
+        var x = 0
+        while (x < width) {
+            row.append((x * 4) % 256)
+            row.append((y * 4) % 256)
+            row.append(128)
+            row.append(255)
+            x = x + 1
+        }
+        rows.append(bytes.ofArray(row))
+        y = y + 1
+    }
+    var idat = zlib.compress(bytes.join(rows))
+    return sig + pngChunk("IHDR", ihdr) + pngChunk("IDAT", idat) + pngChunk("IEND", "")
+}
+
+method pngDataUrl(string rawPng): string {
+    return "data:image/png;base64," + base64.encode(rawPng)
+}
+
+define class ZipEntry {
+    private final string name: get
+    private final string data: get
+}
+
+method zipEntry(string name, string data): ZipEntry {
+    return ZipEntry(name, data)
+}
+
+// Builds a valid stored ZIP archive (method 0) with exact CRC-32 checksums.
+method buildZip(array<ZipEntry> entries): string {
+    var locals = []
+    var centrals = []
+    var offset = 0
+    for (entry in entries) {
+        var nameBytes = entry.name()
+        var dataBytes = entry.data()
+        var nameLen = bytes.size(nameBytes)
+        var dataLen = bytes.size(dataBytes)
+        var crc = hash.crc32(dataBytes)
+        var localHeader = "PK" + bytes.ofArray([3, 4]) +
+            u16le(20) + u16le(0) + u16le(0) + u16le(0) + u16le(0) +
+            u32le(crc) + u32le(dataLen) + u32le(dataLen) +
+            u16le(nameLen) + u16le(0) + nameBytes
+        var localRecord = localHeader + dataBytes
+        locals.append(localRecord)
+
+        var centralHeader = "PK" + bytes.ofArray([1, 2]) +
+            u16le(20) + u16le(20) + u16le(0) + u16le(0) + u16le(0) + u16le(0) +
+            u32le(crc) + u32le(dataLen) + u32le(dataLen) +
+            u16le(nameLen) + u16le(0) + u16le(0) + u16le(0) + u16le(0) +
+            u32le(0) + u32le(offset) + nameBytes
+        centrals.append(centralHeader)
+        offset = offset + bytes.size(localRecord)
+    }
+    var centralBlob = bytes.join(centrals)
+    var count = entries.length()
+    var eocd = "PK" + bytes.ofArray([5, 6]) +
+        u16le(0) + u16le(0) + u16le(count) + u16le(count) +
+        u32le(bytes.size(centralBlob)) + u32le(offset) + u16le(0)
+    return bytes.join(locals) + centralBlob + eocd
+}
+
+method writeZip(string filePath, array<ZipEntry> entries) {
+    os.mkdir(path.dirname(filePath))
+    os.writeFile(filePath, buildZip(entries))
+}
+
+method writeTextFile(string filePath, string content) {
+    os.mkdir(path.dirname(filePath))
+    os.writeFile(filePath, content)
+}
+
+method writeJsonFile(string filePath, object value) {
+    writeTextFile(filePath, json.pretty(value) + "\n")
+}
+
+method sha1Hex(string raw): string {
+    return crypto.hex(crypto.sha1(raw)).toLower()
+}
+
+method sha256Hex(string raw): string {
+    return crypto.hex(crypto.sha256(raw)).toLower()
+}
+
+method md5Hex(string raw): string {
+    return crypto.hex(crypto.md5(raw)).toLower()
+}
+
+method fileSha1(string filePath): string {
+    return sha1Hex(os.readFile(filePath))
+}
+
+method fileSha256(string filePath): string {
+    return sha256Hex(os.readFile(filePath))
+}
+
+// Walks `root` without following symlinks and returns relative path -> sha256 or "link:<target>".
+method treeSnapshot(string root): map<string, string> {
+    var out = {}
+    if (os.isDir(root) == false) {
+        return out
+    }
+    walkTreeSnapshot(root, "", out)
+    return out
+}
+
+method walkTreeSnapshot(string root, string relDir, map<string, string> out) {
+    var fullDir = root
+    if (relDir != "") {
+        fullDir = path.join(root, relDir)
+    }
+    for (name in os.listDir(fullDir)) {
+        var rel = name
+        if (relDir != "") {
+            rel = relDir + "/" + name
+        }
+        var full = path.join(fullDir, name)
+        if (os.isSymlink(full)) {
+            out[rel] = "link:" + readSymlinkTarget(full)
+            continue
+        }
+        if (os.isDir(full)) {
+            walkTreeSnapshot(root, rel, out)
+            continue
+        }
+        if (os.isFile(full)) {
+            out[rel] = fileSha256(full)
+        }
+    }
+}
+
+method readSymlinkTarget(string linkPath): string {
+    if (os.platform() == "windows") {
+        return os.realpath(linkPath)
+    }
+    var res = os.spawn("readlink", [linkPath])
+    if (res["code"] == 0) {
+        return ("" + res["stdout"]).trim()
+    }
+    return os.realpath(linkPath)
+}
+
+method isSymlinkTo(string linkPath, string targetPath): bool {
+    if (os.isSymlink(linkPath) == false) {
+        return false
+    }
+    var target = readSymlinkTarget(linkPath)
+    if (target == targetPath) {
+        return true
+    }
+    return os.realpath(linkPath) == os.realpath(targetPath)
+}
+
+method makeSymlink(string targetPath, string linkPath): bool {
+    os.mkdir(path.dirname(linkPath))
+    var res = os.spawn("ln", ["-s", targetPath, linkPath])
+    return res["code"] == 0
+}
+
+method snapshotsEqual(map<string, string> before, map<string, string> after): bool {
+    if (before.length() != after.length()) {
+        return false
+    }
+    for (key in before) {
+        if (after.has(key) == false || before[key] != after[key]) {
+            return false
+        }
+    }
+    return true
+}
+
+method snapshotAdded(map<string, string> before, map<string, string> after): array<string> {
+    var added = []
+    for (key in after) {
+        if (before.has(key) == false) {
+            added.append(key)
+        }
+    }
+    return added
+}
+
+method snapshotChangedOrRemoved(map<string, string> before, map<string, string> after): array<string> {
+    var diff = []
+    for (key in before) {
+        if (after.has(key) == false || after[key] != before[key]) {
+            diff.append(key)
+        }
+    }
+    return diff
+}
+
+method urlEncodeSegment(string text): string {
+    var safe = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~"
+    var out = ""
+    var i = 0
+    while (i < text.length()) {
+        var ch = text.charAt(i)
+        if (safe.contains(ch)) {
+            out = out + ch
+        } else {
+            out = out + "%" + crypto.hex(ch).toUpper()
+        }
+        i = i + 1
+    }
+    return out
+}

@@ -1,0 +1,245 @@
+package main
+
+import json
+import os
+import path
+import test
+import src/core
+import src/launch
+import src/launch/meta
+import src/system
+import tests/harness
+
+// Unit tests of src/system (updates from the CDN, fixed settings) and settings rules in src/core/settings.nv.
+// Pure Novus (`novusc test`), zero external fixtures or network access.
+
+final FIXTURE_SHA512_HEX = "175a80c4636bb570e516d5536ae0902e88eaaf9bb068f8288fd987f04dd6413944698a6cd4122359ac897ccdabdd16db12568d5502d9347ccb9bbd550a7fd44a"
+final FIXTURE_SHA512_B64 = "F1qAxGNrtXDlFtVTauCQLojqr5uwaPgoj9mH8E3WQTlEaYps1BIjWayJfM2r3RbbElaNVQLZNHzLm71VCn/USg=="
+final RELEASE_PAGE = "https://github.com/ezTxmMC/volt-launcher/releases/latest"
+final RELEASE_FEED = "https://github.com/ezTxmMC/volt-launcher/releases/latest/download"
+
+define class TrapRoute {
+    private string verb: get, set
+    private array<string> segments: get, set
+    private object body: get, set
+
+    method run(): object {
+        return core.settingsRoute(verb, segments, {}, body)
+    }
+}
+
+define class TrapSystemRoute {
+    private string verb: get, set
+    private array<string> segments: get, set
+
+    method run(): object {
+        return system.route(verb, segments, {}, {})
+    }
+}
+
+method codeOf(object task): string {
+    var outcome = core.runTrapped(task)
+    if (outcome.failed() == false) {
+        return ""
+    }
+    return core.decodeFailure(outcome.error())["code"]
+}
+
+method failureOf(object task): string {
+    var outcome = core.runTrapped(task)
+    if (outcome.failed() == false) {
+        return ""
+    }
+    return core.decodeFailure(outcome.error())["message"]
+}
+
+method makeEntry(string name, integer size): map<string, object> {
+    return {"name": name, "size": size, "sha512": FIXTURE_SHA512_B64}
+}
+
+method buildFixtureManifest(integer payloadSize): string {
+    var manifest = {
+        "product": "VoltLauncher",
+        "version": "0.2.0",
+        "releaseDate": "2026-10-01T10:00:00.000Z",
+        "notes": "Fixture notes",
+        "platforms": {
+            "linux_amd64": {
+                "version": "0.2.0",
+                "releaseDate": "2026-10-01T10:00:00.000Z",
+                "update": makeEntry("VoltLauncher-0.2.0.AppImage", payloadSize),
+                "files": [makeEntry("VoltLauncher-0.2.0.AppImage", payloadSize)]
+            },
+            "windows_x86_64": {
+                "version": "0.2.0",
+                "releaseDate": "2026-10-01T10:00:00.000Z",
+                "update": core.none(),
+                "files": [makeEntry("VoltLauncher Setup 0.2.0.exe", payloadSize)]
+            },
+            "macos_arm64": {
+                "version": "0.3.0-beta.1",
+                "releaseDate": "2026-10-09T10:00:00.000Z",
+                "update": core.none(),
+                "files": [makeEntry("VoltLauncher-0.3.0-beta.1.dmg", payloadSize)]
+            },
+            "linux_aarch64": {
+                "version": "0.2.0",
+                "releaseDate": "2026-10-01T10:00:00.000Z",
+                "update": {"name": "VoltLauncher-0.2.0.AppImage", "size": payloadSize},
+                "files": []
+            }
+        }
+    }
+    return json.pretty(manifest)
+}
+
+method testFixedSettingsAndPatchRules() {
+    var work = test.tempDir("volt-sys-settings")
+    core.init(work, false)
+
+    var defaults = core.defaultSettings()
+    test.assertEqual(defaults["bridgeUrl"], "https://bridge.volt-launcher.app", "default bridgeUrl is the fixed bridge")
+    test.assertEqual(defaults["discordApplicationId"], "1490544471962685530", "default discordApplicationId is the fixed id")
+    test.assertFalse(defaults.has("updateRepository"), "updateRepository is not a setting any more")
+    test.assertEqual(core.settings()["discordApplicationId"], "1490544471962685530", "GET settings shows fixed discord id")
+    test.assertEqual(core.setting("bridgeUrl"), "https://bridge.volt-launcher.app", "GET settings shows fixed bridge")
+
+    var patchBridge = failureOf(TrapRoute{verb = "PATCH", segments = ["settings"], body = {"bridgeUrl": "http://localhost:8787"}})
+    test.assertEqual(patchBridge, "'bridgeUrl' is fixed by the launcher", "PATCH bridgeUrl refused as fixed")
+    test.assertEqual(codeOf(TrapRoute{verb = "PATCH", segments = ["settings"], body = {"bridgeUrl": "http://x"}}), "bad_request", "PATCH bridgeUrl -> 400")
+    var patchDiscord = failureOf(TrapRoute{verb = "PATCH", segments = ["settings"], body = {"discordApplicationId": "123456789012345678"}})
+    test.assertEqual(patchDiscord, "'discordApplicationId' is fixed by the launcher", "PATCH discordApplicationId refused as fixed")
+    test.assertEqual(codeOf(TrapRoute{verb = "PATCH", segments = ["settings"], body = {"discordApplicationId": "1"}}), "bad_request", "PATCH discordApplicationId -> 400")
+    test.assertEqual(failureOf(TrapRoute{verb = "PATCH", segments = ["settings"], body = {"updateRepository": "a/b"}}), "unknown setting 'updateRepository'", "PATCH updateRepository -> unknown")
+    var mixedRefused = failureOf(TrapRoute{verb = "PATCH", segments = ["settings"], body = {"memoryMb": 2048, "bridgeUrl": "http://x"}})
+    test.assertTrue(mixedRefused == "'bridgeUrl' is fixed by the launcher" && core.setting("memoryMb") != 2048, "mixed fixed patch changes nothing")
+    var okPatch = core.settingsRoute("PATCH", ["settings"], {}, {"memoryMb": 2048})
+    test.assertTrue(okPatch["status"] == 200 && core.setting("memoryMb") == 2048, "PATCH editable setting works")
+
+    os.writeFile(path.join(work, "settings.json"), "{\"bridgeUrl\": \"http://evil.example\", \"discordApplicationId\": \"42\", \"memoryMb\": 3072}")
+    core.loadSettings()
+    test.assertEqual(core.setting("bridgeUrl"), "https://bridge.volt-launcher.app", "stored bridgeUrl ignored")
+    test.assertEqual(core.setting("discordApplicationId"), "1490544471962685530", "stored discord id ignored")
+    test.assertEqual(core.setting("memoryMb"), 3072, "other stored values still load")
+
+    os.removeAll(work)
+}
+
+method testPlatformKeysAndVersionCompare() {
+    test.assertEqual(system.systemPlatformFor("linux", "amd64"), "linux_amd64", "linux x64")
+    test.assertEqual(system.systemPlatformFor("linux", "aarch64"), "linux_aarch64", "linux arm64")
+    test.assertEqual(system.systemPlatformFor("windows", "amd64"), "windows_x86_64", "windows x64")
+    test.assertEqual(system.systemPlatformFor("windows", "aarch64"), "windows_arm64", "windows arm64")
+    test.assertEqual(system.systemPlatformFor("osx", "aarch64"), "macos_arm64", "macOS arm64")
+    test.assertEqual(system.systemPlatformFor("osx", "amd64"), "", "macOS x64 has no build")
+    test.assertEqual(system.systemPlatformFor("freebsd", "amd64"), "", "unknown OS has no build")
+    test.assertTrue(system.systemPlatformKey() == "" || system.systemPlatformKey().contains("_"), "host maps to manifest key or none")
+
+    test.assertEqual(system.systemCompareVersions("1.2.10", "1.2.9"), 1, "1.2.10 > 1.2.9")
+    test.assertEqual(system.systemCompareVersions("0.10.0", "0.9.0"), 1, "0.10.0 > 0.9.0")
+    test.assertEqual(system.systemCompareVersions("1.0.0", "1.0.0"), 0, "equal versions == 0")
+    test.assertEqual(system.systemCompareVersions("v2.0.0", "2.0.0"), 0, "leading v ignored")
+    test.assertEqual(system.systemCompareVersions("1.0.0-beta.1", "1.0.0"), -1, "pre-release < release")
+    test.assertEqual(system.systemCompareVersions("1.0.0", "1.0.0-beta.1"), 1, "release > pre-release")
+    test.assertEqual(system.systemCompareVersions("1.3.0-beta.1", "1.2.9"), 1, "1.3.0-beta.1 > 1.2.9")
+    test.assertEqual(system.systemCompareVersions("1.0.0-beta.2", "1.0.0-beta.10"), -1, "beta.2 < beta.10")
+    test.assertEqual(system.systemCompareVersions("1.0.0-alpha", "1.0.0-beta"), -1, "alpha < beta")
+    test.assertEqual(system.systemCompareVersions("1.0", "1.0.0"), 0, "missing segments count as 0")
+}
+
+method testManifestParsingDevChannelAndVerify() {
+    var work = test.tempDir("volt-sys-updates")
+    var dataDir = path.join(work, "data")
+    core.init(dataDir, false)
+
+    var payload = harness.repeatText("VoltLauncher fixture installer\n", 40)
+    var payloadPath = path.join(work, "update.bin")
+    os.writeFile(payloadPath, payload)
+    var payloadSize = os.fileSize(payloadPath)
+    var manifestText = buildFixtureManifest(payloadSize)
+
+    var linux = system.systemUpdateFromManifest(manifestText, "linux_amd64", "0.1.0", false)
+    test.assertEqual(linux["available"], true, "newer release available")
+    test.assertTrue(linux["latestVersion"] == "0.2.0" && linux["currentVersion"] == "0.1.0", "latest & current version")
+    test.assertEqual(linux["name"], "VoltLauncher 0.2.0", "name is product + version")
+    test.assertEqual(linux["notes"], "Fixture notes", "notes when manifest version matches")
+    test.assertEqual(linux["publishedAt"], "2026-10-01T10:00:00.000Z", "publishedAt from platform entry")
+    test.assertTrue(linux["assetName"] == "VoltLauncher-0.2.0.AppImage" && linux["assetSize"] == payloadSize, "assetName & assetSize")
+    test.assertEqual(linux["downloadUrl"], RELEASE_FEED + "/VoltLauncher-0.2.0.AppImage", "downloadUrl is <feed>/<name>")
+    test.assertTrue(linux["downloadable"] == true && linux["reason"] == "", "downloadable with SHA-512")
+    test.assertEqual(linux["checksumSha512"], FIXTURE_SHA512_HEX, "checksumSha512 matches hex")
+    test.assertEqual(linux["releaseUrl"], RELEASE_PAGE, "releaseUrl is release page")
+    test.assertEqual(linux["prerelease"], false, "not a pre-release")
+
+    var windows = system.systemUpdateFromManifest(manifestText, "windows_x86_64", "0.1.0", false)
+    test.assertEqual(windows["downloadUrl"], RELEASE_FEED + "/VoltLauncher%20Setup%200.2.0.exe", "space percent-encoded in URL")
+    test.assertTrue(windows["assetName"] == "VoltLauncher Setup 0.2.0.exe" && windows["downloadable"] == true, "no update entry -> files[0]")
+
+    var mac = system.systemUpdateFromManifest(manifestText, "macos_arm64", "0.1.0", false)
+    test.assertTrue(mac["available"] == false && mac["prerelease"] == true, "pre-release hidden without beta updates")
+    test.assertTrue(("" + mac["reason"]).contains("pre-release") && ("" + mac["reason"]).contains("beta updates"), "pre-release reason names setting")
+    var macBeta = system.systemUpdateFromManifest(manifestText, "macos_arm64", "0.1.0", true)
+    test.assertTrue(macBeta["available"] == true && macBeta["latestVersion"] == "0.3.0-beta.1", "pre-release offered with beta updates")
+
+    var same = system.systemUpdateFromManifest(manifestText, "linux_amd64", "0.2.0", false)
+    test.assertTrue(same["available"] == false && same["reason"] == "You already have the latest version.", "same version not an update")
+    test.assertEqual(same["latestVersion"], "0.2.0", "same version reports latestVersion")
+    test.assertEqual(system.systemUpdateFromManifest(manifestText, "linux_amd64", "0.9.0", false)["available"], false, "older release not an update")
+
+    var missing = system.systemUpdateFromManifest(manifestText, "freebsd_amd64", "0.1.0", false)
+    test.assertTrue(missing["available"] == false && ("" + missing["reason"]).contains("No update is published for freebsd_amd64"), "missing platform")
+    var noSha = system.systemUpdateFromManifest(manifestText, "linux_aarch64", "0.1.0", false)
+    test.assertTrue(noSha["available"] == true && noSha["downloadable"] == false && ("" + noSha["reason"]).contains("SHA-512"), "installer without sha512")
+    var broken = system.systemUpdateFromManifest("{not json", "linux_amd64", "0.1.0", false)
+    test.assertTrue(broken["available"] == false && ("" + broken["reason"]).contains("not valid JSON"), "invalid JSON")
+    var noPlatforms = system.systemUpdateFromManifest("{\"version\": \"0.2.0\"}", "linux_amd64", "0.1.0", false)
+    test.assertTrue(noPlatforms["available"] == false && ("" + noPlatforms["reason"]).contains("no platforms"), "no platforms")
+
+    // Dev channel
+    var dev = system.systemUpdateFromManifestFor(manifestText, "linux_amd64", "0.1.0", true, "dev")
+    test.assertTrue(dev["channel"] == "dev" && linux["channel"] == "stable", "dev & stable channels reported")
+    test.assertEqual(dev["downloadUrl"], system.SYSTEM_DEV_FEED + "/VoltLauncher-0.2.0.AppImage", "dev files lie flat next to manifest")
+    test.assertEqual(dev["releaseUrl"], system.SYSTEM_DEV_RELEASE_PAGE, "dev release page")
+    test.assertTrue(linux["assets"].length() >= 1 && linux["assets"][0]["name"] == "VoltLauncher-0.2.0.AppImage", "assets list populated")
+    test.assertTrue(system.systemDevNewer("0.1.2-dev.bbbbbbbbbb", "0.1.1"), "dev of later core is newer")
+    test.assertTrue(system.systemDevNewer("0.1.2-dev.bbbbbbbbbb", "0.1.2-dev.aaaaaaaaaa"), "different dev of same core is newer")
+    test.assertFalse(system.systemDevNewer("0.1.2-dev.aaaaaaaaaa", "0.1.2-dev.aaaaaaaaaa"), "same dev not newer")
+    test.assertFalse(system.systemDevNewer("0.1.2-dev.bbbbbbbbbb", "0.1.2"), "dev not newer than its core release")
+    test.assertFalse(system.systemDevNewer("0.1.1-dev.bbbbbbbbbb", "0.1.2-dev.aaaaaaaaaa"), "older core dev not newer")
+    test.assertEqual(system.systemCompareVersions("0.1.2", "0.1.2-dev.bbbbbbbbbb"), 1, "release higher than dev of its core")
+
+    // SHA-512 & download verification
+    test.assertEqual(system.systemSha512Hex(json.parse(manifestText)["platforms"]["linux_amd64"]["update"]["sha512"]), FIXTURE_SHA512_HEX, "manifest base64 decodes to digest")
+    test.assertEqual(meta.launchFileDigest(payloadPath, "sha512"), FIXTURE_SHA512_HEX, "digest tool agrees with SHA-512 vector")
+    test.assertEqual(system.systemSha512Hex("abc"), "", "wrong length rejected")
+    test.assertEqual(system.systemSha512Hex(harness.repeatText("!", 88)), "", "88 non-base64 chars rejected")
+
+    var okTemp = path.join(dataDir, "ok.part")
+    var okTarget = path.join(dataDir, "ok.bin")
+    os.copy(payloadPath, okTemp)
+    test.assertTrue(system.systemCheckDownload(okTemp, okTarget, FIXTURE_SHA512_HEX, payloadSize) == "" && os.isFile(okTemp), "matching file passes")
+    os.remove(okTemp)
+
+    var wrong = "2" + FIXTURE_SHA512_HEX.substring(1, FIXTURE_SHA512_HEX.length())
+    var badTemp = path.join(dataDir, "bad.part")
+    var badTarget = path.join(dataDir, "bad.bin")
+    os.copy(payloadPath, badTemp)
+    os.copy(payloadPath, badTarget)
+    var badProblem = system.systemCheckDownload(badTemp, badTarget, wrong, payloadSize)
+    test.assertContains(badProblem, "SHA-512 does not match", "SHA-512 mismatch reported")
+    test.assertTrue(os.isFile(badTemp) == false && os.isFile(badTarget) == false, "SHA-512 mismatch deletes files")
+
+    var sizeTemp = path.join(dataDir, "size.part")
+    var sizeTarget = path.join(dataDir, "size.bin")
+    os.copy(payloadPath, sizeTemp)
+    var sizeProblem = system.systemCheckDownload(sizeTemp, sizeTarget, FIXTURE_SHA512_HEX, payloadSize + 1)
+    test.assertContains(sizeProblem, "bytes", "size mismatch reported")
+    test.assertFalse(os.isFile(sizeTemp), "size mismatch deletes download")
+
+    // Offline update routes
+    var page2 = system.route("POST", ["updates", "open-release"], {}, {})
+    test.assertTrue(page2["status"] == 200 && page2["body"]["url"] == RELEASE_PAGE, "POST open-release answers release page")
+    test.assertEqual(codeOf(TrapSystemRoute{verb = "GET", segments = ["updates", "download"]}), "bad_request", "GET download -> bad_request")
+
+    os.removeAll(work)
+}

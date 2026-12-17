@@ -6,6 +6,7 @@ import math
 import os
 import path
 import web
+import src/ui/assets
 import "github.com/ezTxmMC/nvh-tailwindcss/tailwindcss"
 
 // Tailwind CSS compilation via nvh-tailwindcss, dynamic appearance tokens,
@@ -103,13 +104,21 @@ method scaleFontSizesInCss(string css): string {
 }
 
 // Compiles styles/app.css -> public/app.css using nvh-tailwindcss (Tailwind CSS 4.3).
-// On normal launch (force=false), reuses prebuilt public/app.css immediately (<1ms) for instant startup.
+// On normal launch (force=false), reuses prebuilt public/app.css on disk or the embedded CSS
+// compiled into the standalone binary (<1ms) for instant startup in bundled installs.
 method buildTailwindCss(bool force): bool {
     var inputFile = resolveAssetPath("styles/app.css")
     var outputFile = resolveAssetPath("public/app.css")
     if (force == false && os.isFile(outputFile)) {
         cachedTailwindCss = os.readFile(outputFile)
         return true
+    }
+    if (force == false && os.isFile(inputFile) == false) {
+        var embedded = assets.embeddedTailwindCss()
+        if (embedded != "") {
+            cachedTailwindCss = embedded
+            return true
+        }
     }
     if (os.isFile(inputFile) == false) {
         return os.isFile(outputFile)
@@ -134,9 +143,16 @@ method compiledTailwindCss(): string {
         return cachedTailwindCss
     }
     var outFile = resolveAssetPath("public/app.css")
-    if (os.isFile(outFile) == false) {
-        buildTailwindCss(true)
+    if (os.isFile(outFile)) {
+        cachedTailwindCss = os.readFile(outFile)
+        return cachedTailwindCss
     }
+    var embedded = assets.embeddedTailwindCss()
+    if (embedded != "") {
+        cachedTailwindCss = embedded
+        return cachedTailwindCss
+    }
+    buildTailwindCss(true)
     if (os.isFile(outFile)) {
         cachedTailwindCss = os.readFile(outFile)
         return cachedTailwindCss
@@ -153,16 +169,25 @@ method assetDataUrl(string relPath): string {
         return cachedAssetDataUrls[relPath]
     }
     var full = resolveAssetPath(relPath)
-    if (os.isFile(full) == false) {
-        return ""
+    if (os.isFile(full)) {
+        var raw = os.readFile(full)
+        if (bytes.size(raw) > 0) {
+            var url = "data:image/png;base64," + base64.encode(raw)
+            cachedAssetDataUrls[relPath] = url
+            return url
+        }
     }
-    var raw = os.readFile(full)
-    if (bytes.size(raw) == 0) {
-        return ""
+    var embeddedB64 = assets.embeddedAssetBase64(relPath)
+    if (embeddedB64 != "") {
+        var embeddedUrl = "data:image/png;base64," + embeddedB64
+        cachedAssetDataUrls[relPath] = embeddedUrl
+        return embeddedUrl
     }
-    var url = "data:image/png;base64," + base64.encode(raw)
-    cachedAssetDataUrls[relPath] = url
-    return url
+    return ""
+}
+
+method appIconBase64(): string {
+    return assets.embeddedAppIconBase64()
 }
 
 method voltLogoUrl(): string {

@@ -1,0 +1,431 @@
+package main
+
+import base64
+import bytes
+import crypto
+import json
+import os
+import path
+import test
+import src/accounts
+import src/core
+import src/launch
+import tests/harness
+
+// Online E2E & unit tests of src/accounts (and launch.launchMaskedCommand).
+// Pure Novus (`novusc test tests/online/accounts_test.nv`), using harness PNG fixtures.
+// Calls real Microsoft/Xbox/Minecraft endpoints with fake tokens to verify rejection handling.
+
+define class TrapOpen {
+    private string master: get, set
+    private string iv: get, set
+    private string data: get, set
+    private string mac: get, set
+
+    method run(): object {
+        return accounts.acOpen(master, iv, data, mac)
+    }
+}
+
+define class TrapSignIn {
+    private string token: get, set
+
+    method run(): object {
+        return accounts.acSignIn(token, "", 0)
+    }
+}
+
+define class TrapProfile {
+    private string token: get, set
+
+    method run(): object {
+        return accounts.acMinecraftProfile(token)
+    }
+}
+
+define class TrapUpload {
+    private string token: get, set
+    private string png: get, set
+
+    method run(): object {
+        var copy = accounts.acTempFile(".png")
+        os.writeFile(copy, png)
+        accounts.acUploadSkin(token, false, copy)
+        return true
+    }
+}
+
+define class TrapPng {
+    private string png: get, set
+
+    method run(): object {
+        accounts.acRequireSkinPng(png)
+        return true
+    }
+}
+
+define class TrapLaunchSession {
+    method run(): object {
+        return accounts.accountsLaunchSession()
+    }
+}
+
+define class TrapTexture {
+    private string url: get, set
+
+    method run(): object {
+        return accounts.acTextureDownload(url)
+    }
+}
+
+define class TrapStore {
+    private string op: get, set
+    private map<string, object> data: get, set
+
+    method run(): object {
+        return accounts.acChange(op, data)
+    }
+}
+
+define class TrapRoute {
+    private string verb: get, set
+    private array<string> segments: get, set
+    private map<string, object> body: get, set
+
+    method run(): object {
+        return accounts.route(verb, segments, {}, body)
+    }
+}
+
+define class TrapBuild {
+    private map<string, object> profile: get, set
+    private map<string, object> install: get, set
+
+    method run(): object {
+        return launch.launchBuildCommand(profile, install, "/usr/bin/java")
+    }
+}
+
+method codeOf(object task): string {
+    var outcome = core.runTrapped(task)
+    if (outcome.failed() == false) {
+        return ""
+    }
+    return "" + core.decodeFailure(outcome.error())["code"]
+}
+
+method failureOf(object task): string {
+    var outcome = core.runTrapped(task)
+    if (outcome.failed() == false) {
+        return ""
+    }
+    return "" + core.decodeFailure(outcome.error())["message"]
+}
+
+method resultOf(object task): object {
+    var outcome = core.runTrapped(task)
+    if (outcome.failed()) {
+        return core.none()
+    }
+    return outcome.result()
+}
+
+method placeholder(string name): string {
+    return "$" + "{" + name + "}"
+}
+
+method repeatByte(integer value, integer count): string {
+    var out = ""
+    var i = 0
+    while (i < count) {
+        out = out + bytes.putU8(value)
+        i = i + 1
+    }
+    return out
+}
+
+method listedAccount(array list, string id): map<string, object> {
+    for (entry in list) {
+        if (entry["id"] == id) {
+            return entry
+        }
+    }
+    return {}
+}
+
+method fakeMicrosoft(string id, string name, integer expiresIn, string refresh): map<string, object> {
+    var now = os.time()
+    return {
+        "type": "microsoft",
+        "id": id,
+        "name": name,
+        "xuid": "2535000000000001",
+        "userHash": "FAKEUHS",
+        "minecraftToken": "FAKEMCTOKEN-" + name,
+        "minecraftExpiresAt": now + expiresIn,
+        "microsoftToken": "FAKEMSTOKEN-" + name,
+        "microsoftExpiresAt": now + expiresIn,
+        "microsoftRefresh": refresh
+    }
+}
+
+method testAccountsCryptoSealAndNames() {
+    var hmac1 = accounts.acHmac(repeatByte(11, 20), "Hi There")
+    test.assertEqual(crypto.hex(hmac1), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7", "HMAC-SHA256 RFC 4231 case 1")
+    var hmac2 = accounts.acHmac("Jefe", "what do ya want for nothing?")
+    test.assertEqual(crypto.hex(hmac2), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843", "HMAC-SHA256 RFC 4231 case 2")
+    var challenge = accounts.acBase64Url(crypto.sha256("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"))
+    test.assertEqual(challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "PKCE S256 challenge RFC 7636 appendix B")
+    test.assertEqual(accounts.acOfflineId("Player"), "a01e3843-e521-3998-958a-f459800e4d11", "offline UUID of Player")
+    test.assertEqual(accounts.acDashless("a01e3843-e521-3998-958a-f459800e4d11"), "a01e3843e5213998958af459800e4d11", "dashed id to dashless")
+    test.assertTrue(accounts.acIsUuid("a01e3843-e521-3998-958a-f459800e4d11"), "uuid format accepts dashed UUID")
+    test.assertFalse(accounts.acIsUuid("a01e3843"), "uuid format rejects short id")
+
+    test.assertTrue(accounts.acValidOfflineName("Ab_"), "3 letters ok")
+    test.assertFalse(accounts.acValidOfflineName("ab"), "2 letters rejected")
+    test.assertFalse(accounts.acValidOfflineName("abcdefghijklmnopq"), "17 letters rejected")
+    test.assertFalse(accounts.acValidOfflineName("bad name"), "space rejected")
+    test.assertEqual(accounts.acNormalizeName("  Night   Knight "), "Night Knight", "skin name normalized")
+
+    var master = crypto.random(32)
+    var plain = "{\"minecraftToken\":\"SECRET-TOKEN-123\"}"
+    var sealed = accounts.acSeal(master, plain)
+    test.assertFalse(json.stringify(sealed).contains("SECRET-TOKEN"), "sealed payload hides plain text")
+    var opened = accounts.acOpen(master, sealed["iv"], sealed["data"], sealed["mac"])
+    test.assertEqual(opened, plain, "seal/open round trip")
+
+    var damaged = base64.decode(sealed["data"])
+    damaged = bytes.slice(damaged, 0, 1) + bytes.putU8(bytes.u8(damaged, 1) ^ 1) + bytes.slice(damaged, 2, bytes.size(damaged))
+    var tampered = failureOf(TrapOpen{master = master, iv = sealed["iv"], data = base64.encode(damaged), mac = sealed["mac"]})
+    test.assertContains(tampered, "integrity check", "tampered ciphertext fails MAC")
+    var wrong = failureOf(TrapOpen{master = crypto.random(32), iv = sealed["iv"], data = sealed["data"], mac = sealed["mac"]})
+    test.assertContains(wrong, "integrity check", "wrong key fails MAC")
+
+    var masked = launch.launchMaskedCommand(["java", "-Xmx2G", "--accessToken", "SECRETTOKEN", "--session", "token:SECRETTOKEN:0123abcd000040008000000000f00d", "-Dx=1"])
+    test.assertFalse(masked.contains("SECRETTOKEN"), "launch log hides access token and session")
+    test.assertEqual(masked, "java -Xmx2G --accessToken *** --session token:***:0123abcd000040008000000000f00d -Dx=1", "launch log keeps other args")
+}
+
+method testAccountsStoreSessionsAndOnlineEndpoints() {
+    var dataDir = test.tempDir("volt-accounts-online")
+    core.init(dataDir, false)
+    accounts.acCurrentForget()
+
+    var png64 = harness.makePngRgba(64, 64)
+    var png32 = harness.makePngRgba(64, 32)
+    var png128 = harness.makePngRgba(128, 128)
+
+    // --- account store
+    var initial = accounts.acChange("list", {})
+    test.assertEqual(initial["accounts"].length(), 1, "empty store lists default offline account")
+    test.assertEqual(initial["accounts"][0]["default"], true, "default account flagged")
+    test.assertEqual(initial["selectedId"], "a01e3843-e521-3998-958a-f459800e4d11", "default selected initially")
+    test.assertEqual(initial["accounts"][0]["usable"], false, "default offline unusable")
+    test.assertEqual(initial["offlineMode"], true, "offlineMode true initially")
+
+    var fakeId = "0123abcd-0000-4000-8000-00000000f00d"
+    accounts.acChange("save-microsoft", {"entry": fakeMicrosoft(fakeId, "FakeOne", 7200, "FAKEREFRESH-One"), "select": true})
+    var afterSave = accounts.acChange("list", {})
+    test.assertEqual(afterSave["selectedId"], fakeId, "Microsoft account saved and selected")
+    test.assertEqual(afterSave["offlineMode"], false, "offlineMode false after Microsoft save")
+    var storeText = os.readFile(path.join(dataDir, "accounts", "accounts.enc"))
+    test.assertFalse(storeText.contains("FAKEMCTOKEN"), "store has no plain mc token")
+    test.assertFalse(storeText.contains("FAKEREFRESH"), "store has no plain refresh token")
+    test.assertFalse(storeText.contains("FakeOne"), "store has no plain username")
+    test.assertTrue(json.isValid(storeText) && storeText.contains("\"mac\""), "store file is sealed JSON")
+    var current = accounts.acChange("current", {})
+    test.assertEqual(current["minecraftToken"], "FAKEMCTOKEN-FakeOne", "store round trip restores token")
+
+    var copyKey = os.readFile(path.join(dataDir, "accounts", "master.key"))
+    accounts.acChange("offline-mode", {"enabled": true})
+    test.assertEqual(accounts.acChange("list", {})["offlineMode"], true, "offline mode on selects default offline")
+    accounts.acChange("offline-mode", {"enabled": false})
+    test.assertEqual(accounts.acChange("list", {})["offlineMode"], false, "offline mode off selects Microsoft account")
+    var offlineAdded = accounts.acChange("add-offline", {"name": "Tester_9"})
+    test.assertEqual(offlineAdded["account"]["name"], "Tester_9", "offline account added")
+    test.assertEqual(offlineAdded["offlineMode"], true, "offline account selected")
+    var duplicate = failureOf(TrapStore{op = "add-offline", data = {"name": "Tester_9"}})
+    test.assertEqual(duplicate, "an account named 'Tester_9' already exists", "duplicate offline name conflict")
+    var removeDefault = failureOf(TrapStore{op = "remove", data = {"id": "a01e3843-e521-3998-958a-f459800e4d11"}})
+    test.assertContains(removeDefault, "cannot be removed", "default offline cannot be removed")
+
+    var accountsBefore = accounts.acChange("list", {})["accounts"].length()
+    var offlineRoute = failureOf(TrapRoute{verb = "POST", segments = ["accounts", "offline"], body = {"name": "Tester_2"}})
+    test.assertEqual(offlineRoute, "Offline accounts are disabled. Sign in with a Microsoft account.", "POST /api/accounts/offline disabled")
+    test.assertEqual(codeOf(TrapRoute{verb = "POST", segments = ["accounts", "offline"], body = {"name": "Tester_2"}}), "sign_in_required", "offline route error code")
+    var offlineModeRoute = failureOf(TrapRoute{verb = "POST", segments = ["accounts", "offline-mode"], body = {"enabled": true}})
+    test.assertEqual(offlineModeRoute, offlineRoute, "POST /api/accounts/offline-mode refused")
+    test.assertEqual(accounts.acChange("list", {})["accounts"].length(), accountsBefore, "refused offline requests add nothing")
+    accounts.acChange("logout", {})
+    var afterLogout = accounts.acChange("list", {})
+    test.assertEqual(afterLogout["accounts"].length(), 2, "logout removes Microsoft accounts only")
+    test.assertEqual(afterLogout["offlineMode"], true, "offlineMode true after logout")
+
+    // damaged store raises and is not overwritten
+    accounts.acChange("save-microsoft", {"entry": fakeMicrosoft(fakeId, "FakeOne", 7200, "FAKEREFRESH-One"), "select": true})
+    var goodStore = os.readFile(path.join(dataDir, "accounts", "accounts.enc"))
+    var brokenStore = goodStore.replace("\"data\": \"", "\"data\": \"A")
+    os.writeFile(path.join(dataDir, "accounts", "accounts.enc"), brokenStore)
+    test.assertNotEqual(failureOf(TrapStore{op = "list", data = {}}), "", "damaged store raises")
+    test.assertEqual(os.readFile(path.join(dataDir, "accounts", "accounts.enc")), brokenStore, "damaged store untouched")
+    os.writeFile(path.join(dataDir, "accounts", "accounts.enc"), goodStore)
+    test.assertEqual(accounts.acChange("list", {})["selectedId"], fakeId, "store readable again after restore")
+
+    // missing master key
+    os.remove(path.join(dataDir, "accounts", "master.key"))
+    test.assertContains(failureOf(TrapStore{op = "list", data = {}}), "account key is missing", "missing master key -> error")
+    os.writeFile(path.join(dataDir, "accounts", "master.key"), copyKey)
+    test.assertEqual(accounts.acChange("list", {})["selectedId"], fakeId, "store opens with restored key")
+    accounts.acChange("logout", {})
+
+    // --- launch session
+    accounts.acChange("select", {"id": "a01e3843-e521-3998-958a-f459800e4d11"})
+    test.assertEqual(failureOf(TrapLaunchSession{}), "Sign in with a Microsoft account before you launch.", "launch session offline refused")
+    test.assertEqual(codeOf(TrapLaunchSession{}), "sign_in_required", "launch session refusal code")
+    accounts.acChange("select", {"id": accounts.acOfflineId("Tester_9")})
+    test.assertNotEqual(failureOf(TrapLaunchSession{}), "", "stored offline account refused")
+
+    accounts.acChange("save-microsoft", {"entry": fakeMicrosoft(fakeId, "Fresh", 7200, "FAKEREFRESH-Fresh"), "select": true})
+    var session = accounts.accountsLaunchSession()
+    test.assertEqual(session["accessToken"], "FAKEMCTOKEN-Fresh", "fresh Microsoft token used")
+    test.assertEqual(session["userType"], "msa", "userType msa")
+    test.assertEqual(session["uuid"], accounts.acDashless(fakeId), "dashless uuid")
+
+    accounts.acChange("save-microsoft", {"entry": fakeMicrosoft(fakeId, "Expired", 10, "FAKEREFRESH-Expired"), "select": true})
+    var revoked = failureOf(TrapLaunchSession{})
+    test.assertTrue(revoked.contains("revoked") && revoked.contains("sign in again"), "revoked sign-in fails and prompts sign in: " + revoked)
+    var microsoftLeft = 0
+    for (entry in accounts.acChange("list", {})["accounts"]) {
+        if (entry["type"] == "microsoft") {
+            microsoftLeft = microsoftLeft + 1
+        }
+    }
+    test.assertEqual(microsoftLeft, 0, "revoked account removed from store")
+
+    accounts.acChange("save-microsoft", {"entry": fakeMicrosoft(fakeId, "NoRefresh", 10, ""), "select": true})
+    test.assertContains(failureOf(TrapLaunchSession{}), "expired", "expired without refresh fails")
+    accounts.acChange("logout", {})
+
+    // --- real endpoints with fake tokens
+    test.assertContains(failureOf(TrapSignIn{token = "FAKE"}), "Xbox Live", "Xbox Live rejects fake Microsoft token")
+    test.assertContains(failureOf(TrapProfile{token = "FAKE"}), "HTTP 401", "Minecraft profile rejects fake token (401)")
+    test.assertContains(failureOf(TrapUpload{token = "FAKE", png = png64}), "HTTP 401", "Mojang skin upload reaches endpoint (401)")
+
+    // --- skin images
+    test.assertEqual(failureOf(TrapPng{png = png64}), "", "64x64 skin accepted")
+    test.assertEqual(failureOf(TrapPng{png = png32}), "", "64x32 skin accepted")
+    test.assertContains(failureOf(TrapPng{png = png128}), "128x128", "128x128 skin rejected")
+    test.assertContains(failureOf(TrapPng{png = "GIF89a-not-a-png-file-at-all"}), "PNG", "non-PNG rejected")
+    var decoded = accounts.acDecodeImage("data:image/png;base64," + base64.encode(png64))
+    test.assertEqual(decoded, png64, "data URL prefix stripped before decoding")
+
+    // --- launch command uses selected account
+    var metaObj = {
+        "mainClass": "net.minecraft.client.main.Main",
+        "arguments": {"jvm": [], "game": ["--username", placeholder("auth_player_name"), "--uuid", placeholder("auth_uuid"), "--accessToken", placeholder("auth_access_token"), "--userType", placeholder("user_type"), "--xuid", placeholder("auth_xuid")]}
+    }
+    var install = {"meta": metaObj, "classpath": ["lib.jar"], "assetsDir": "/tmp/assets", "assetIndex": "16", "versionId": "1.21.1", "nativesDir": "/tmp/natives", "librariesDir": "/tmp/libs"}
+    var profile = {"id": "a1b2c3d4e5f6", "memoryMb": core.none(), "jvmArgs": ""}
+    accounts.acChange("save-microsoft", {"entry": fakeMicrosoft(fakeId, "Launch", 7200, "FAKEREFRESH-Launch"), "select": true})
+    var launched = launch.launchBuildCommand(profile, install, "/usr/bin/java")
+    var joined = launched.join(" ")
+    test.assertContains(joined, "--username Launch", "launch command has Microsoft name")
+    test.assertContains(joined, "--accessToken FAKEMCTOKEN-Launch", "launch command has Microsoft token")
+    test.assertContains(joined, "--userType msa", "launch command has userType msa")
+    test.assertContains(joined, "--uuid " + accounts.acDashless(fakeId), "launch command has dashless uuid")
+    test.assertFalse(launch.launchMaskedCommand(launched).contains("FAKEMCTOKEN"), "launch log hides token")
+    accounts.acChange("select", {"id": "a01e3843-e521-3998-958a-f459800e4d11"})
+    test.assertEqual(failureOf(TrapBuild{profile = profile, install = install}), "Sign in with a Microsoft account before you launch.", "launch command refused for offline")
+    accounts.acChange("logout", {})
+
+    // --- GET /api/accounts/skin
+    accounts.acChange("select", {"id": "a01e3843-e521-3998-958a-f459800e4d11"})
+    test.assertEqual(codeOf(TrapRoute{verb = "GET", segments = ["accounts", "skin"], body = {}}), "sign_in_required", "GET /api/accounts/skin without Microsoft -> sign_in_required")
+    test.assertEqual(failureOf(TrapRoute{verb = "GET", segments = ["accounts", "skin"], body = {}}), "Sign in with a Microsoft account to show your skin.", "skin refusal message")
+    test.assertNotEqual(codeOf(TrapRoute{verb = "POST", segments = ["accounts", "skin"], body = {}}), "", "POST /api/accounts/skin rejected")
+
+    accounts.acCurrentForget()
+    accounts.acChange("save-microsoft", {"entry": fakeMicrosoft(fakeId, "Upstream", 7200, "FAKEREFRESH-Upstream"), "select": true})
+    test.assertEqual(codeOf(TrapRoute{verb = "GET", segments = ["accounts", "skin"], body = {}}), "upstream", "GET /api/accounts/skin fake token -> upstream")
+    var upstreamText = failureOf(TrapRoute{verb = "GET", segments = ["accounts", "skin"], body = {}})
+    test.assertContains(upstreamText, "loading the Minecraft profile", "upstream message names failed step")
+    test.assertFalse(upstreamText.contains("FAKEMCTOKEN"), "upstream message holds no token")
+    test.assertTrue(core.isNull(accounts.acCacheGet(fakeId, os.time())), "failed fetch not cached")
+
+    var activeProfile = {
+        "id": "0123abcd000040008000000000f00d",
+        "name": "FakeOne",
+        "skins": [
+            {"id": "s-old", "state": "INACTIVE", "url": "https://textures.minecraft.net/texture/old", "variant": "CLASSIC"},
+            {"id": "s-new", "state": "ACTIVE", "url": "https://textures.minecraft.net/texture/new", "variant": "SLIM"}
+        ],
+        "capes": [{"id": "c1", "state": "ACTIVE", "url": "https://textures.minecraft.net/texture/cape", "alias": "Cape"}]
+    }
+    var answer = accounts.acSkinAnswer("FakeOne", fakeId, activeProfile, "https://textures.minecraft.net/texture/new", png64, "")
+    test.assertEqual(answer["name"], "FakeOne", "skin answer name")
+    test.assertEqual(answer["uuid"], fakeId, "skin answer uuid")
+    test.assertEqual(answer["model"], "slim", "skin answer active model slim")
+    test.assertEqual(answer["skinUrl"], "https://textures.minecraft.net/texture/new", "skin answer skinUrl")
+    var skinDataUrl = "" + answer["dataUrl"]
+    test.assertTrue(skinDataUrl.startsWith("data:image/png;base64,"), "dataUrl prefix")
+    test.assertEqual(base64.decode(skinDataUrl.replace("data:image/png;base64,", "")), png64, "dataUrl decodes to PNG")
+    test.assertTrue(core.isNull(answer["capeDataUrl"]), "no cape when none loaded")
+    var caped = accounts.acSkinAnswer("FakeOne", fakeId, activeProfile, "https://textures.minecraft.net/texture/new", png64, png128)
+    test.assertTrue(("" + caped["capeDataUrl"]).startsWith("data:image/png;base64,"), "capeDataUrl populated when loaded")
+    var idleProfile = {"id": "0123abcd000040008000000000f00d", "name": "FakeOne", "skins": [{"id": "s-old", "state": "INACTIVE", "url": "https://textures.minecraft.net/texture/old", "variant": "SLIM"}], "capes": []}
+    var idle = accounts.acSkinAnswer("FakeOne", fakeId, idleProfile, "", "", "")
+    test.assertTrue(core.isNull(idle["skinUrl"]) && core.isNull(idle["dataUrl"]) && core.isNull(idle["capeDataUrl"]), "no active skin -> nulls")
+    test.assertEqual(idle["model"], "slim", "idle model from listed skin")
+    var bare = accounts.acSkinAnswer("FakeOne", fakeId, {"id": "x", "name": "FakeOne", "skins": [], "capes": []}, "", "", "")
+    test.assertEqual(bare["model"], "classic", "bare profile classic model")
+    test.assertContains(failureOf(TrapTexture{url = "https://example.com/texture/abc"}), "unexpected skin address", "only textures.minecraft.net fetched")
+    test.assertEqual(codeOf(TrapTexture{url = "http://textures.minecraft.net/texture/abc"}), "upstream", "plain http refused")
+
+    accounts.acCurrentForget()
+    var now = os.time()
+    accounts.acCachePut(fakeId, answer, now)
+    test.assertFalse(core.isNull(accounts.acCacheGet(fakeId, now + 299)), "cache fresh for 5 minutes")
+    test.assertTrue(core.isNull(accounts.acCacheGet(fakeId, now + 300)), "cache expires at 5 minutes")
+    var cachedRoute = resultOf(TrapRoute{verb = "GET", segments = ["accounts", "skin"], body = {}})
+    test.assertFalse(core.isNull(cachedRoute), "cached route returns answer")
+    test.assertEqual(cachedRoute["status"], 200, "cached route 200")
+    test.assertEqual(cachedRoute["body"]["name"], "FakeOne", "cached route name")
+    accounts.acCurrentForget()
+    test.assertTrue(core.isNull(accounts.acCacheGet(fakeId, now)), "forget drops cache")
+
+    // --- GET /api/accounts
+    accounts.acChange("logout", {})
+    var listedOffline = resultOf(TrapRoute{verb = "GET", segments = ["accounts"], body = {}})
+    test.assertFalse(core.isNull(listedOffline), "GET /api/accounts offline succeeds")
+    test.assertEqual(listedOffline["status"], 200, "GET /api/accounts 200")
+    var offlineEntries = listedOffline["body"]["accounts"]
+    test.assertTrue(offlineEntries.length() >= 1, "at least one offline account listed")
+    for (entry in offlineEntries) {
+        test.assertTrue(entry.has("skinDataUrl") && entry.has("skinError"), "entry has skinDataUrl and skinError")
+        test.assertTrue(core.isNull(entry["skinDataUrl"]) && core.isNull(entry["skinError"]), "offline entry skin fields null")
+    }
+
+    accounts.acCurrentForget()
+    accounts.acChange("save-microsoft", {"entry": fakeMicrosoft(fakeId, "Listed", 7200, "FAKEREFRESH-Listed"), "select": true})
+    var failedList = resultOf(TrapRoute{verb = "GET", segments = ["accounts"], body = {}})
+    test.assertFalse(core.isNull(failedList), "failing Microsoft skin still lists")
+    test.assertEqual(failedList["status"], 200, "list status 200")
+    var failedEntry = listedAccount(failedList["body"]["accounts"], fakeId)
+    test.assertTrue(core.isNull(failedEntry["skinDataUrl"]), "failed skinDataUrl null")
+    var skinErrText = "" + failedEntry["skinError"]
+    test.assertTrue(skinErrText.startsWith("Skin unavailable: ") && skinErrText.length() <= 163, "short skinError")
+    test.assertTrue(core.isNull(accounts.acCacheGet(fakeId, os.time())), "failed skin not cached")
+
+    accounts.acCachePut(fakeId, answer, os.time())
+    accounts.acChange("save-microsoft", {"entry": fakeMicrosoft("1123abcd-0000-4000-8000-00000000f00d", "Unlisted", 7200, "FAKEREFRESH-Unlisted"), "select": false})
+    var mixed = resultOf(TrapRoute{verb = "GET", segments = ["accounts"], body = {}})
+    test.assertFalse(core.isNull(mixed), "mixed accounts list succeeds")
+    test.assertEqual(mixed["status"], 200, "mixed list 200")
+    var cachedEntry = listedAccount(mixed["body"]["accounts"], fakeId)
+    test.assertEqual(cachedEntry["skinDataUrl"], answer["dataUrl"], "cached skin listed")
+    test.assertTrue(core.isNull(cachedEntry["skinError"]), "cached skin has null error")
+    var otherEntry = listedAccount(mixed["body"]["accounts"], "1123abcd-0000-4000-8000-00000000f00d")
+    test.assertTrue(core.isNull(otherEntry["skinDataUrl"]) && core.isNull(otherEntry["skinError"]) == false, "other account has its own skinError")
+    accounts.acCurrentForget()
+    accounts.acChange("logout", {})
+}

@@ -1,0 +1,160 @@
+package server
+
+import bytes
+import io
+import math
+import net
+import os
+import thread
+import src/routes
+
+// Multi-threaded TCP listener with a bounded OS worker pool so concurrent
+// upstream CurseForge requests never block one another.
+
+private final READ_TIMEOUT_SECONDS = 15.0
+private final WRITE_TIMEOUT_SECONDS = 15.0
+private final CHANNEL_CAPACITY = 256
+
+method sendAll(integer clientFd, string payload) {
+    var total = bytes.size(payload)
+    var sent = 0
+    var deadline = os.monotonic() + WRITE_TIMEOUT_SECONDS
+    while (sent < total && os.monotonic() < deadline) {
+        var ready = net.pollWrite([clientFd], 500)
+        if (ready.length() == 0) {
+            continue
+        }
+        var written = net.send(clientFd, bytes.slice(payload, sent, total))
+        if (written > 0) {
+            sent = sent + written
+            continue
+        }
+        if (net.again() == false) {
+            return
+        }
+    }
+}
+
+method readFullRequest(integer clientFd): map<string, object> {
+    var chunks = []
+    var deadline = os.monotonic() + READ_TIMEOUT_SECONDS
+    while (os.monotonic() < deadline) {
+        var ready = net.poll([clientFd], 250)
+        if (ready.length() == 0) {
+            continue
+        }
+        var data = net.recv(clientFd, 65536)
+        if (bytes.size(data) == 0) {
+            if (net.again() == false) {
+                return {"state": "closed"}
+            }
+            continue
+        }
+        chunks.append(data)
+        var combined = bytes.join(chunks)
+        var parsed = parseRequest(combined)
+        if (parsed["state"] != "incomplete") {
+            return parsed
+        }
+    }
+    return {"state": "error", "status": 400, "message": "Request read timed out"}
+}
+
+method serveClient(integer clientFd, map<string, object> cfg) {
+    var started = os.monotonic()
+    var parsed = readFullRequest(clientFd)
+    var state = "" + parsed["state"]
+    if (state == "closed") {
+        net.close(clientFd)
+        return
+    }
+    if (state == "error") {
+        var errStatus = parsed["status"]
+        var errMsg = "" + parsed["message"]
+        sendAll(clientFd, jsonResponse(cfg, {}, errStatus, {"error": errMsg}))
+        net.close(clientFd)
+        return
+    }
+    var verb = "" + parsed["verb"]
+    var reqHeaders = parsed["headers"]
+    if (verb == "OPTIONS") {
+        sendAll(clientFd, preflightResponse(cfg, reqHeaders))
+        net.close(clientFd)
+        return
+    }
+    var answer = routes.handleRequest(cfg, verb, parsed["segments"], parsed["query"], "" + parsed["body"])
+    var status = answer["status"]
+    sendAll(clientFd, jsonResponse(cfg, reqHeaders, status, answer["body"]))
+    net.close(clientFd)
+    var ms = math.round((os.monotonic() - started) * 1000.0)
+    if (status >= 400 && status != 404) {
+        var bodyMap = answer["body"]
+        var errText = ""
+        if (typeOf(bodyMap) == "map" && bodyMap.has("error")) {
+            errText = " " + bodyMap["error"]
+        }
+        println "[bridge] " + status + " " + verb + " " + parsed["pathname"] + " (" + ms + "ms)" + errText
+        io.flush()
+    }
+}
+
+method workerLoop(integer queue, map<string, object> cfg) {
+    while (true) {
+        var item = thread.recv(queue)
+        if (thread.received() == false) {
+            return
+        }
+        serveClient(item, cfg)
+    }
+}
+
+// Binds host:port and runs until interrupted (SIGINT/SIGTERM). Returns exit code.
+method serve(map<string, object> cfg, bool runStartupCheck, object startupCheckFn): integer {
+    var host = "" + cfg["host"]
+    var port = cfg["port"]
+    var listener = net.listen(host, port)
+    if (listener < 0) {
+        println "[bridge] cannot listen on " + host + ":" + port + ": " + net.error()
+        io.flush()
+        return 1
+    }
+    os.catchInterrupt()
+    println "[bridge] CurseForge bridge listening on http://" + host + ":" + port
+    io.flush()
+
+    var queue = thread.channel(CHANNEL_CAPACITY)
+    var workerCount = cfg["workers"]
+    var workers = []
+    var i = 0
+    while (i < workerCount) {
+        workers.append(thread workerLoop(queue, cfg))
+        i = i + 1
+    }
+
+    if (runStartupCheck && startupCheckFn != null) {
+        thread startupCheckFn.run()
+    }
+
+    while (os.interrupted() == false) {
+        var ready = net.poll([listener], 200)
+        if (ready.length() == 0) {
+            continue
+        }
+        while (true) {
+            var clientFd = net.accept(listener)
+            if (clientFd < 0) {
+                break
+            }
+            if (thread.send(queue, clientFd) == false) {
+                net.close(clientFd)
+            }
+        }
+    }
+
+    println "[bridge] interrupt received, shutting down"
+    io.flush()
+    net.close(listener)
+    thread.close(queue)
+    thread.joinAll(workers)
+    return 0
+}

@@ -1,0 +1,109 @@
+package main
+
+import os
+import path
+import test
+import tests/harness
+
+// HTTP quick-play checks against `./volt-launcher --api-only` (replaces tests/launch/quickplay-test.sh).
+
+method createProfile(object srv, string name, string mc): string {
+    var resp = srv.post("/api/profiles", {"name": name, "minecraftVersion": mc, "loader": "vanilla"})
+    test.assertEqual(resp["status"], 201, "create profile " + name)
+    return "" + resp["body"]["id"]
+}
+
+method testQuickPlayHttpValidationAndJobs() {
+    var work = test.tempDir("volt-qp-http")
+    var dataDir = path.join(work, "data")
+    var srv = harness.startServer(dataDir, path.join(work, "backend.log"))
+    test.assertTrue(srv.started(), "backend started: " + srv.logText())
+
+    var p121 = createProfile(srv, "quick 1.21", "1.21.1")
+    var p121b = createProfile(srv, "quick world", "1.21.1")
+    var p116 = createProfile(srv, "quick 1.16", "1.16.5")
+    var pPlain = createProfile(srv, "quick plain", "1.21.1")
+
+    os.mkdir(path.join(dataDir, "profiles", p121, "saves", "Survival"))
+    os.mkdir(path.join(dataDir, "profiles", p121b, "saves", "My World"))
+    os.mkdir(path.join(dataDir, "profiles", p116, "saves", "Survival"))
+
+    var longSrv = harness.repeatText("a", 256)
+    var badCases = [
+        ["quickPlay not an object", {"quickPlay": "multiplayer"}],
+        ["mode missing", {"quickPlay": {}}],
+        ["mode unknown", {"quickPlay": {"mode": "realms", "server": "example.org"}}],
+        ["mode not text", {"quickPlay": {"mode": 1, "server": "example.org"}}],
+        ["multiplayer without server", {"quickPlay": {"mode": "multiplayer"}}],
+        ["server not text", {"quickPlay": {"mode": "multiplayer", "server": 5}}],
+        ["server empty", {"quickPlay": {"mode": "multiplayer", "server": ""}}],
+        ["server with space", {"quickPlay": {"mode": "multiplayer", "server": "example.org 25565"}}],
+        ["server with slash", {"quickPlay": {"mode": "multiplayer", "server": "example.org/25565"}}],
+        ["server with bad chars", {"quickPlay": {"mode": "multiplayer", "server": "exa*mple.org"}}],
+        ["server 256 chars", {"quickPlay": {"mode": "multiplayer", "server": longSrv}}],
+        ["port 0", {"quickPlay": {"mode": "multiplayer", "server": "example.org:0"}}],
+        ["port 65536", {"quickPlay": {"mode": "multiplayer", "server": "example.org:65536"}}],
+        ["port not a number", {"quickPlay": {"mode": "multiplayer", "server": "example.org:abc"}}],
+        ["port empty", {"quickPlay": {"mode": "multiplayer", "server": "example.org:"}}],
+        ["two colons", {"quickPlay": {"mode": "multiplayer", "server": "example.org:1:2"}}],
+        ["leading colon", {"quickPlay": {"mode": "multiplayer", "server": ":25565"}}],
+        ["IPv6 not closed", {"quickPlay": {"mode": "multiplayer", "server": "[::1:25565"}}],
+        ["singleplayer without world", {"quickPlay": {"mode": "singleplayer"}}],
+        ["world empty", {"quickPlay": {"mode": "singleplayer", "world": ""}}],
+        ["world with slash", {"quickPlay": {"mode": "singleplayer", "world": "a/b"}}],
+        ["world with backslash", {"quickPlay": {"mode": "singleplayer", "world": "a\\b"}}],
+        ["world ..", {"quickPlay": {"mode": "singleplayer", "world": ".."}}],
+        ["world .", {"quickPlay": {"mode": "singleplayer", "world": "."}}],
+        ["world not text", {"quickPlay": {"mode": "singleplayer", "world": 3}}]
+    ]
+    for (entry in badCases) {
+        var r = srv.post("/api/profiles/" + p121 + "/launch", entry[1])
+        test.assertTrue(r["status"] == 400 && harness.errCode(r) == "bad_request", "400: " + entry[0])
+    }
+
+    var rUnknown = srv.post("/api/profiles/aaaaaaaaaaaa/launch", {"quickPlay": {"mode": "multiplayer", "server": "example.org"}})
+    test.assertTrue(rUnknown["status"] == 404 && harness.errCode(rUnknown) == "not_found", "unknown profile -> 404")
+
+    var rMissingWorld = srv.post("/api/profiles/" + p121 + "/launch", {"quickPlay": {"mode": "singleplayer", "world": "Missing"}})
+    test.assertTrue(rMissingWorld["status"] == 404 && harness.errCode(rMissingWorld) == "not_found", "missing world -> 404")
+
+    var r116Sp = srv.post("/api/profiles/" + p116 + "/launch", {"quickPlay": {"mode": "singleplayer", "world": "Survival"}})
+    test.assertTrue(r116Sp["status"] == 422 && harness.errCode(r116Sp) == "unsupported", "1.16.5 singleplayer -> 422")
+    test.assertContains("" + r116Sp["raw"], "cannot open a world from the command line", "422 message explains")
+
+    var r116Missing = srv.post("/api/profiles/" + p116 + "/launch", {"quickPlay": {"mode": "singleplayer", "world": "Missing"}})
+    test.assertTrue(r116Missing["status"] == 422 && harness.errCode(r116Missing) == "unsupported", "422 precedes 404 on 1.16.5")
+
+    var signInErr = "Sign in with a Microsoft account before you launch."
+    var rA = srv.post("/api/profiles/" + p121 + "/launch", {"quickPlay": {"mode": "multiplayer", "server": "example.org:25565"}})
+    test.assertTrue(rA["status"] == 202 && rA["body"]["state"] == "running", "202 multiplayer 1.21.1")
+    var jobA = "" + rA["body"]["id"]
+
+    var rB = srv.post("/api/profiles/" + p121b + "/launch", {"quickPlay": {"mode": "singleplayer", "world": "My World"}})
+    test.assertTrue(rB["status"] == 202 && rB["body"]["state"] == "running", "202 singleplayer 1.21.1")
+    var jobB = "" + rB["body"]["id"]
+
+    var rC = srv.post("/api/profiles/" + p116 + "/launch", {"quickPlay": {"mode": "multiplayer", "server": "mc.example.org:19132"}})
+    test.assertTrue(rC["status"] == 202 && rC["body"]["state"] == "running", "202 multiplayer 1.16.5")
+    var jobC = "" + rC["body"]["id"]
+
+    var rD = srv.post("/api/profiles/" + pPlain + "/launch", "")
+    test.assertTrue(rD["status"] == 202 && rD["body"]["state"] == "running", "202 body-less launch")
+    var jobD = "" + rD["body"]["id"]
+
+    var finA = srv.waitJob(jobA, 20000)
+    test.assertEqual("" + finA["error"], signInErr, "job A reached sign-in check")
+    test.assertEqual("" + finA["title"], "Starte quick 1.21", "job A titled by profile")
+    test.assertEqual("" + srv.waitJob(jobB, 20000)["error"], signInErr, "job B reached sign-in check")
+    test.assertEqual("" + srv.waitJob(jobC, 20000)["error"], signInErr, "job C reached sign-in check")
+    test.assertEqual("" + srv.waitJob(jobD, 20000)["error"], signInErr, "job D reached sign-in check")
+
+    for (jid in [jobA, jobB, jobC, jobD]) {
+        srv.post("/api/jobs/" + jid + "/cancel", "")
+    }
+    var health = srv.get("/api/health")
+    test.assertTrue(health["status"] == 200 && health["body"]["status"] == "ok", "backend still healthy")
+
+    srv.stop()
+    os.removeAll(work)
+}

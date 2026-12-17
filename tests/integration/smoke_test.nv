@@ -1,0 +1,67 @@
+package main
+
+import json
+import os
+import path
+import test
+import tests/harness
+
+// Standalone host smoke test (replaces scripts/smoke.py):
+// 1. Copies volt-launcher into an isolated temp folder with NO public/ directory and runs --selftest
+//    to verify single-binary embedded Tailwind CSS and view rendering.
+// 2. Starts --api-only on a free loopback port and verifies /api/health, version, core GET endpoints,
+//    profile CRUD, and a switch-version job.
+
+method testStandaloneSelftestAndApiSmoke() {
+    var bin = harness.voltBinary()
+    test.assertTrue(os.isFile(bin), "volt-launcher binary exists at " + bin)
+
+    var work = test.tempDir("volt-smoke")
+    var standaloneDir = path.join(work, "standalone")
+    os.mkdir(standaloneDir)
+    var standaloneBin = path.join(standaloneDir, path.basename(bin))
+    os.copy(bin, standaloneBin)
+    if (os.platform() != "windows") {
+        os.chmod(standaloneBin, 493)
+    }
+
+    var selftestData = path.join(work, "selftest")
+    var stRes = os.spawnWith(standaloneBin, ["--selftest", "--data-dir", selftestData], {"cwd": standaloneDir})
+    var stOut = "" + stRes["stdout"]
+    test.assertEqual(stRes["code"], 0, "standalone --selftest exits 0: " + stRes["stderr"])
+    test.assertContains(stOut, "selftest: App=", "selftest rendered App view")
+    test.assertContains(stOut, "tailwind css (", "selftest reports Tailwind CSS size")
+    test.assertFalse(stOut.contains("tailwind css (0 bytes)"), "standalone binary has non-empty embedded Tailwind CSS")
+
+    var apiData = path.join(work, "api")
+    var srv = harness.startServer(apiData, path.join(work, "api.log"))
+    test.assertTrue(srv.started(), "api-only server started: " + srv.logText())
+
+    var health = srv.get("/api/health")
+    test.assertEqual(health["status"], 200, "GET /api/health -> 200")
+    var expectVer = os.env("VOLT_EXPECT_VERSION")
+    if (expectVer != "") {
+        test.assertEqual("" + health["body"]["version"], expectVer, "health version matches " + expectVer)
+    }
+
+    for (ep in ["/api/settings", "/api/profiles", "/api/providers", "/api/news/volt", "/api/syncpacks", "/api/java", "/api/accounts"]) {
+        test.assertEqual(srv.get(ep)["status"], 200, "GET " + ep + " -> 200")
+    }
+
+    var created = srv.post("/api/profiles", {"name": "CI Smoke", "minecraftVersion": "1.21.4", "loader": "fabric"})
+    test.assertEqual(created["status"], 201, "POST /api/profiles -> 201")
+    var profileId = "" + created["body"]["id"]
+
+    var patched = srv.patch("/api/profiles/" + profileId, {"memoryMb": 2048})
+    test.assertTrue(patched["status"] == 200 && patched["body"]["memoryMb"] == 2048, "PATCH profile memoryMb")
+
+    var sw = srv.post("/api/profiles/" + profileId + "/switch-version", {"minecraftVersion": "1.21.4", "loader": "vanilla"})
+    test.assertEqual(sw["status"], 202, "POST switch-version -> 202")
+    var swJob = srv.waitJob("" + sw["body"]["id"], 15000)
+    test.assertEqual(swJob["state"], "done", "switch-version job completed")
+
+    test.assertEqual(srv.del("/api/profiles/" + profileId)["status"], 200, "DELETE smoke profile -> 200")
+
+    srv.stop()
+    os.removeAll(work)
+}

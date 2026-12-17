@@ -1,7 +1,7 @@
-# Reusable build workflow for the unified native Novus VoltLauncher app.
-# Builds Linux (x64, arm64), Windows (x64, arm64), and macOS (arm64) binaries and installers,
-# uploading assets-<target> artifacts for release.yml (tag push) and beta.yml (push to master).
-# With `version`, project.nv, src/main.nv, and src/core/state.nv are updated before building.
+# Reusable build & bundle workflow for the unified native Novus VoltLauncher app.
+# Uses `novusc bundle` (Novus v0.1.0-pre.alpha.11+) with project.nv metadata & app icon
+# to build and package installers/archives for Linux (x64, arm64), Windows (x64, arm64),
+# and macOS (arm64), uploading assets-* artifacts for release.yml and beta.yml.
 
 name: Build
 
@@ -26,18 +26,16 @@ permissions:
 
 env:
   NOVUS_VERSION: v0.1.0-pre.alpha.11
-  ZIG_VERSION: 0.16.0
+  ZIG_VERSION: 0.14.1
 
 defaults:
   run:
     shell: bash
 
 jobs:
-  build-cross:
-    name: Build & Cross-Compile (Linux + Windows)
+  linux-x64-and-win-cross:
+    name: Bundle Linux x64 & Windows Cross (arm64 + x64 MSI)
     runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.ver.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
@@ -46,11 +44,19 @@ jobs:
         with:
           version: ${{ env.ZIG_VERSION }}
 
+      - name: Install bundling tools (wixl & appimagetool)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wixl
+          sudo curl -fsSL -o /usr/local/bin/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          sudo chmod +x /usr/local/bin/appimagetool
+
       - name: Cache Novus compiler
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/novus-bin
-          key: novus-${{ env.NOVUS_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+          key: novus-v2-${{ env.NOVUS_VERSION }}-${{ runner.os }}-${{ runner.arch }}
 
       - name: Install novusc
         env:
@@ -78,124 +84,62 @@ jobs:
           echo "Building VoltLauncher $VERSION"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Typecheck
-        run: novusc check --offline
-
-      - name: Build host binary and Tailwind CSS
+      - name: Typecheck, refresh embedded assets & smoke test
         run: |
+          novusc check --offline
           novusc build --offline -o volt-launcher
           ./volt-launcher --build-css
+          python3 scripts/embed-assets.py
+          novusc build --offline -o volt-launcher
+          VOLT_BIN=./volt-launcher VOLT_EXPECT_VERSION="${{ steps.ver.outputs.version }}" novusc test --timeout 120000 tests/integration/smoke_test.nv
 
-      - name: Run selftest and API smoke checks
-        run: python3 scripts/smoke.py --binary ./volt-launcher --expect-version "${{ steps.ver.outputs.version }}"
-
-      - name: Cross-compile Linux and Windows binaries
+      - name: Bundle Linux x64 (deb, rpm, AppImage, zip)
         run: |
-          mkdir -p dist/linux-x64 dist/linux-arm64 dist/win-x64 dist/win-arm64
-          novusc build --offline --target x86_64-linux-gnu.2.28  --cflags "-s" -o dist/linux-x64/volt-launcher
-          novusc build --offline --target aarch64-linux-gnu.2.28 --cflags "-s" -o dist/linux-arm64/volt-launcher
-          novusc build --offline --target x86_64-windows-gnu     --cflags "-s" -o dist/win-x64/volt-launcher.exe
-          novusc build --offline --target aarch64-windows-gnu    --cflags "-s" -o dist/win-arm64/volt-launcher.exe
-          rm -f dist/*/*.pdb
-          ls -lh dist/*/*
+          novusc bundle -f linux --arch x64 --target x86_64-linux-gnu.2.28 --cflags "-s" --offline --quiet -o upload-linux-x64
+          find upload-linux-x64 -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} +
+          ls -lh upload-linux-x64
 
-      - name: Pack compiled binaries and CSS
-        run: tar -czf dist-binaries.tar.gz dist public/app.css
+      - name: Bundle Windows x64 MSI & Windows arm64 (setup.exe, msi, msix, zip)
+        run: |
+          novusc bundle -f msi --arch x64 --target x86_64-windows-gnu --cflags "-s" --offline --quiet -o upload-win-cross
+          novusc bundle -f windows --arch arm64 --target aarch64-windows-gnu --cflags "-s" --offline --quiet -o upload-win-cross
+          find upload-win-cross -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} +
+          ls -lh upload-win-cross
 
       - uses: actions/upload-artifact@v4
         with:
-          name: dist-binaries
-          path: dist-binaries.tar.gz
+          name: assets-linux-x64
+          path: upload-linux-x64/*
           if-no-files-found: error
-
-  linux:
-    name: Package ${{ matrix.target }}
-    needs: build-cross
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-latest
-            target: linux-x64
-          - runner: ubuntu-24.04-arm
-            target: linux-arm64
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist-binaries
-
-      - name: Unpack binaries and CSS
-        run: tar -xzf dist-binaries.tar.gz
-
-      - name: Install Linux packaging tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y rpm libfuse2 || sudo apt-get install -y rpm
-
-      - name: Package Linux installers
-        run: |
-          bash scripts/package-linux.sh \
-            "${{ matrix.target }}" \
-            "${{ needs.build-cross.outputs.version }}" \
-            "dist/${{ matrix.target }}/volt-launcher" \
-            upload
-          ls -lh upload
 
       - uses: actions/upload-artifact@v4
         with:
-          name: assets-${{ matrix.target }}
-          path: upload/*
+          name: assets-win-cross
+          path: upload-win-cross/*
           if-no-files-found: error
 
-  windows:
-    name: Package Windows (x64 + arm64)
-    needs: build-cross
-    runs-on: windows-latest
+  linux-arm64:
+    name: Bundle Linux arm64
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/download-artifact@v4
+      - name: Install zig
+        uses: mlugg/setup-zig@v2
         with:
-          name: dist-binaries
+          version: ${{ env.ZIG_VERSION }}
 
-      - name: Unpack binaries and CSS
-        run: tar -xzf dist-binaries.tar.gz
-
-      - name: Package Windows installers
-        shell: pwsh
+      - name: Install appimagetool (aarch64)
         run: |
-          ./scripts/package-windows.ps1 -Target win-x64   -Version "${{ needs.build-cross.outputs.version }}" -Binary dist/win-x64/volt-launcher.exe   -OutDir upload
-          ./scripts/package-windows.ps1 -Target win-arm64 -Version "${{ needs.build-cross.outputs.version }}" -Binary dist/win-arm64/volt-launcher.exe -OutDir upload
-          Get-ChildItem upload
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: assets-windows
-          path: upload/*
-          if-no-files-found: error
-
-  mac:
-    name: Build & Package macOS (arm64)
-    needs: build-cross
-    runs-on: macos-14
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist-binaries
-
-      - name: Unpack prebuilt Tailwind CSS
-        run: tar -xzf dist-binaries.tar.gz public/app.css
+          sudo curl -fsSL -o /usr/local/bin/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-aarch64.AppImage
+          sudo chmod +x /usr/local/bin/appimagetool
 
       - name: Cache Novus compiler
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/novus-bin
-          key: novus-${{ env.NOVUS_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+          key: novus-v2-${{ env.NOVUS_VERSION }}-${{ runner.os }}-${{ runner.arch }}
 
       - name: Install novusc
         env:
@@ -213,27 +157,149 @@ jobs:
       - name: Fetch Novus dependencies
         run: novusc deps
 
-      - name: Apply build version
-        run: python3 scripts/set-version.py --set "${{ needs.build-cross.outputs.version }}"
-
-      - name: Build native macOS binary
+      - name: Resolve and apply build version
+        id: ver
         run: |
-          mkdir -p dist/mac-arm64
-          novusc build --offline -o dist/mac-arm64/volt-launcher
+          if [ -n "${{ inputs.version }}" ]; then
+            python3 scripts/set-version.py --set "${{ inputs.version }}"
+          fi
+          VERSION="$(python3 scripts/set-version.py --get)"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Smoke test macOS binary
-        run: python3 scripts/smoke.py --binary dist/mac-arm64/volt-launcher --expect-version "${{ needs.build-cross.outputs.version }}"
-
-      - name: Package macOS app, zip, and dmg
+      - name: Smoke test Linux arm64 binary
         run: |
-          bash scripts/package-macos.sh \
-            "${{ needs.build-cross.outputs.version }}" \
-            dist/mac-arm64/volt-launcher \
-            upload
+          novusc build --offline -o volt-launcher
+          VOLT_BIN=./volt-launcher VOLT_EXPECT_VERSION="${{ steps.ver.outputs.version }}" novusc test --timeout 120000 tests/integration/smoke_test.nv
+
+      - name: Bundle Linux arm64 (deb, rpm, AppImage, zip)
+        run: |
+          novusc bundle -f linux --arch arm64 --target aarch64-linux-gnu.2.28 --cflags "-s" --offline --quiet -o upload
+          find upload -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} +
           ls -lh upload
 
       - uses: actions/upload-artifact@v4
         with:
-          name: assets-mac
+          name: assets-linux-arm64
+          path: upload/*
+          if-no-files-found: error
+
+  windows-x64:
+    name: Bundle Windows x64 (native gcc + PE icon)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSYS2 (ucrt64 gcc + windres)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-gcc
+
+      - name: Add MSYS2 UCRT64 to PATH
+        run: |
+          echo "C:\msys64\ucrt64\bin" >> "$GITHUB_PATH"
+
+      - name: Cache Novus compiler
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/novus-bin
+          key: novus-v2-${{ env.NOVUS_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install novusc
+        env:
+          NOVUS_BIN_DIR: ${{ runner.temp }}/novus-bin
+        run: |
+          bash scripts/install-novus.sh
+          echo "$NOVUS_BIN_DIR" >> "$GITHUB_PATH"
+
+      - name: Cache Novus dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.novus/deps
+          key: novus-deps-${{ hashFiles('project.nv') }}
+
+      - name: Fetch Novus dependencies
+        run: novusc deps
+
+      - name: Resolve and apply build version
+        id: ver
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            python scripts/set-version.py --set "${{ inputs.version }}"
+          fi
+          VERSION="$(python scripts/set-version.py --get)"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke test Windows x64 binary
+        run: |
+          gcc --version
+          windres --version
+          novusc build --offline -o volt-launcher.exe
+          VOLT_BIN=./volt-launcher.exe VOLT_EXPECT_VERSION="${{ steps.ver.outputs.version }}" novusc test --timeout 120000 tests/integration/smoke_test.nv
+
+      - name: Bundle Windows x64 (setup.exe, msix, zip)
+        run: |
+          novusc bundle -f exe,msix,windows-zip --arch x64 --cflags "-s" --offline --quiet -o upload
+          find upload -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} +
+          ls -lh upload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assets-windows-x64
+          path: upload/*
+          if-no-files-found: error
+
+  macos-arm64:
+    name: Bundle macOS arm64
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Novus compiler
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/novus-bin
+          key: novus-v2-${{ env.NOVUS_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install novusc
+        env:
+          NOVUS_BIN_DIR: ${{ runner.temp }}/novus-bin
+        run: |
+          bash scripts/install-novus.sh
+          echo "$NOVUS_BIN_DIR" >> "$GITHUB_PATH"
+
+      - name: Cache Novus dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.novus/deps
+          key: novus-deps-${{ hashFiles('project.nv') }}
+
+      - name: Fetch Novus dependencies
+        run: novusc deps
+
+      - name: Resolve and apply build version
+        id: ver
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            python3 scripts/set-version.py --set "${{ inputs.version }}"
+          fi
+          VERSION="$(python3 scripts/set-version.py --get)"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke test macOS arm64 binary
+        run: |
+          novusc build --offline -o volt-launcher
+          VOLT_BIN=./volt-launcher VOLT_EXPECT_VERSION="${{ steps.ver.outputs.version }}" novusc test --timeout 120000 tests/integration/smoke_test.nv
+
+      - name: Bundle macOS arm64 (pkg, dmg, zip)
+        run: |
+          novusc bundle -f macos --arch arm64 --offline --quiet -o upload
+          find upload -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} +
+          ls -lh upload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assets-macos-arm64
           path: upload/*
           if-no-files-found: error

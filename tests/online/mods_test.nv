@@ -1,0 +1,350 @@
+package main
+
+import crypto
+import http
+import json
+import os
+import path
+import test
+import tests/harness
+
+// Online E2E test of the mods module against real pinned jars and the live Modrinth API:
+// scan, metadata parsing (Fabric/Quilt/Forge/NeoForge/mcmod.info/${file.jarVersion}),
+// identify, check-updates, validation, toggle, update, sha1 mismatch refusal, cancel,
+// update-all, delete, and restart persistence.
+
+method findMod(array mods, string fileName): map<string, object> {
+    for (item in mods) {
+        if ("" + item["fileName"] == fileName) {
+            return item
+        }
+    }
+    return {}
+}
+
+method runJob(object srv, string verb, string endpoint): map<string, object> {
+    var start = srv.req(verb, endpoint, "")
+    test.assertEqual(start["status"], 202, verb + " " + endpoint + " -> 202 (got " + start["raw"] + ")")
+    return srv.waitJob("" + start["body"]["id"], 120000)
+}
+
+method ensurePinnedJars(string cacheDir): array<map<string, string>> {
+    var pinned = [
+        {
+            "name": "sodium-fabric-0.8.12+mc1.21.1.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/KIRFiWG4/sodium-fabric-0.8.12%2Bmc1.21.1.jar",
+            "sha1": "70381d969eb63c0aa09dc581ef4b9a79782c0123"
+        },
+        {
+            "name": "fabric-api-0.116.16+1.21.1.jar",
+            "url": "https://cdn.modrinth.com/data/P7dR8mSH/versions/fpB2VatZ/fabric-api-0.116.16%2B1.21.1.jar",
+            "sha1": "07fcbd957f45592ac3ac63161b0bf4f0b724c665"
+        },
+        {
+            "name": "modmenu-11.0.4.jar",
+            "url": "https://cdn.modrinth.com/data/mOgUt4GM/versions/v6Xx3fbU/modmenu-11.0.4.jar",
+            "sha1": "8af1b0b9ee18eab5cd5e5c97c497f0e473c49e9a"
+        },
+        {
+            "name": "jei-1.20.1-forge-15.0.0.12.jar",
+            "url": "https://cdn.modrinth.com/data/u6dRKJwZ/versions/aVZJ3vwP/jei-1.20.1-forge-15.0.0.12.jar",
+            "sha1": "91aa3d030b71728ef4e4d37e520248fd9db7006b"
+        },
+        {
+            "name": "jei-1.21.1-neoforge-19.8.4.110.jar",
+            "url": "https://cdn.modrinth.com/data/u6dRKJwZ/versions/ubPZrmHu/jei-1.21.1-neoforge-19.8.4.110.jar",
+            "sha1": "84a1041d37efa178f909a473fab74579a49a5f02"
+        },
+        {
+            "name": "jei_1.12.1-4.7.8.95.jar",
+            "url": "https://cdn.modrinth.com/data/u6dRKJwZ/versions/WgEQQvWl/jei_1.12.1-4.7.8.95.jar",
+            "sha1": "64669d5ecbb360c2b72f5502ca2997793f8f69af"
+        },
+        {
+            "name": "qfapi-7.0.2_qsl-6.0.3_fapi-0.83.0_mc-1.20.1.jar",
+            "url": "https://cdn.modrinth.com/data/qvIfYCYJ/versions/uw5SkGdQ/qfapi-7.0.2_qsl-6.0.3_fapi-0.83.0_mc-1.20.1.jar",
+            "sha1": "4d9de51f9b9746fe2d173cbfd7df34cb41ce6de6"
+        }
+    ]
+    os.mkdir(cacheDir)
+    for (entry in pinned) {
+        var dest = path.join(cacheDir, entry["name"])
+        if (os.isFile(dest) == false || harness.fileSha1(dest) != entry["sha1"]) {
+            test.assertTrue(http.download(entry["url"], dest), "download " + entry["name"])
+            test.assertEqual(harness.fileSha1(dest), entry["sha1"], "sha1 matches for " + entry["name"])
+        }
+    }
+    return pinned
+}
+
+method tamperFabricApiSha(string storePath) {
+    var store = json.parse(os.readFile(storePath))
+    store["mods"]["07fcbd957f45592ac3ac63161b0bf4f0b724c665"]["update"]["sha1"] = harness.repeatText("0", 40)
+    os.writeFile(storePath, json.pretty(store))
+}
+
+method testModsScanIdentifyUpdateDeleteAndPersistence() {
+    var cacheDir = os.env("VOLT_TEST_JARS")
+    if (cacheDir == "") {
+        var tmpBase = os.env("TMPDIR")
+        if (tmpBase == "") {
+            tmpBase = os.env("TEMP")
+        }
+        if (tmpBase == "") {
+            tmpBase = "/tmp"
+        }
+        cacheDir = path.join(tmpBase, "volt-mods-jars")
+    }
+    var pinned = ensurePinnedJars(cacheDir)
+
+    var work = test.tempDir("volt-mods-online")
+    var dataDir = path.join(work, "data")
+    var srv = harness.startServer(dataDir, path.join(work, "backend.log"))
+    test.assertTrue(srv.started(), "mods backend started: " + srv.logText())
+
+    var created = srv.post("/api/profiles", {
+        "name": "Mods",
+        "minecraftVersion": "1.21.1",
+        "loader": "fabric",
+        "loaderVersion": "0.16.5"
+    })
+    test.assertEqual(created["status"], 201, "create profile -> 201")
+    var pid = "" + created["body"]["id"]
+    var modsDir = path.join(dataDir, "profiles", pid, "mods")
+    var storePath = path.join(dataDir, "profiles", pid, ".volt", "mods.json")
+
+    var empty = srv.get("/api/profiles/" + pid + "/mods")
+    test.assertEqual(empty["status"], 200, "empty profile -> 200")
+    test.assertEqual(empty["body"].length(), 0, "empty profile -> []")
+    test.assertTrue(os.isDir(modsDir), "mods/ created on demand")
+
+    // Populate mods/
+    for (entry in pinned) {
+        os.copy(path.join(cacheDir, entry["name"]), path.join(modsDir, entry["name"]))
+    }
+    os.copy(path.join(modsDir, "modmenu-11.0.4.jar"), path.join(modsDir, "modmenu-copy.jar.disabled"))
+    os.writeFile(path.join(modsDir, "broken.jar"), crypto.random(5000))
+    os.writeFile(path.join(modsDir, "readme.txt"), "not a mod\n")
+    os.mkdir(path.join(modsDir, "subdir.jar"))
+    harness.writeZip(path.join(modsDir, "jarversion-test.jar"), [
+        harness.zipEntry("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\r\nImplementation-Version: 2.3.4\r\n"),
+        harness.zipEntry("META-INF/mods.toml", "modLoader=\"javafml\"\nloaderVersion=\"[47,)\"\nlicense=\"MIT\"\n[[mods]]\nmodId=\"jvtest\"\nversion=\"$" + "{file.jarVersion}\"\ndisplayName=\"Jar Version Test\"\n")
+    ])
+
+    // --- scan
+    var scanResp = srv.get("/api/profiles/" + pid + "/mods")
+    test.assertEqual(scanResp["status"], 200, "scan -> 200")
+    var scanned = scanResp["body"]
+    test.assertEqual(scanned.length(), 10, "scan lists 10 jars")
+    test.assertEqual(findMod(scanned, "readme.txt").length(), 0, "readme.txt ignored")
+    test.assertEqual(findMod(scanned, "subdir.jar").length(), 0, "subdir.jar ignored")
+
+    for (fname in os.listDir(modsDir)) {
+        if (fname.endsWith(".jar") || fname.endsWith(".jar.disabled")) {
+            var full = path.join(modsDir, fname)
+            if (os.isFile(full)) {
+                var item = findMod(scanned, fname)
+                test.assertEqual("" + item["sha1"], harness.fileSha1(full), "sha1 matches for " + fname)
+                test.assertEqual(item["size"], os.fileSize(full), "size matches for " + fname)
+            }
+        }
+    }
+
+    var sodiumMeta = findMod(scanned, "sodium-fabric-0.8.12+mc1.21.1.jar")["metadata"]
+    test.assertEqual("" + sodiumMeta["loader"], "fabric", "sodium loader fabric")
+    test.assertEqual("" + sodiumMeta["modId"], "sodium", "sodium modId")
+    test.assertEqual("" + sodiumMeta["name"], "Sodium", "sodium name")
+    test.assertEqual("" + sodiumMeta["version"], "0.8.12+mc1.21.1", "sodium version")
+
+    var qfapiMeta = findMod(scanned, "qfapi-7.0.2_qsl-6.0.3_fapi-0.83.0_mc-1.20.1.jar")["metadata"]
+    test.assertEqual("" + qfapiMeta["loader"], "quilt", "qfapi loader quilt")
+    test.assertEqual("" + qfapiMeta["modId"], "quilted_fabric_api", "qfapi modId")
+
+    var forgeMeta = findMod(scanned, "jei-1.20.1-forge-15.0.0.12.jar")["metadata"]
+    test.assertEqual("" + forgeMeta["loader"], "forge", "jei 1.20.1 loader forge")
+    test.assertEqual("" + forgeMeta["version"], "15.0.0.12", "jei 1.20.1 version")
+    test.assertEqual("" + forgeMeta["name"], "Just Enough Items", "jei 1.20.1 name")
+
+    var neoMeta = findMod(scanned, "jei-1.21.1-neoforge-19.8.4.110.jar")["metadata"]
+    test.assertEqual("" + neoMeta["loader"], "neoforge", "jei neoforge loader")
+    test.assertEqual("" + neoMeta["modId"], "jei", "jei neoforge modId")
+
+    var legacyMeta = findMod(scanned, "jei_1.12.1-4.7.8.95.jar")["metadata"]
+    test.assertEqual("" + legacyMeta["loader"], "forge", "mcmod.info loader forge")
+    test.assertEqual("" + legacyMeta["modId"], "jei", "mcmod.info modId")
+    test.assertEqual("" + legacyMeta["name"], "Just Enough Items", "mcmod.info name")
+    test.assertEqual("" + legacyMeta["version"], "4.7.8.95", "mcmod.info version")
+
+    var jvMeta = findMod(scanned, "jarversion-test.jar")["metadata"]
+    test.assertEqual("" + jvMeta["version"], "2.3.4", "jarVersion resolved from manifest")
+    test.assertEqual("" + jvMeta["modId"], "jvtest", "jvtest modId")
+
+    var brokenMod = findMod(scanned, "broken.jar")
+    test.assertEqual("" + brokenMod["metadata"]["loader"], "unknown", "broken jar loader unknown")
+    test.assertTrue(brokenMod["source"] == null, "broken jar source null")
+    test.assertEqual(findMod(scanned, "modmenu-copy.jar.disabled")["enabled"], false, ".jar.disabled enabled false")
+    test.assertEqual(findMod(scanned, "modmenu-11.0.4.jar")["enabled"], true, ".jar enabled true")
+    for (m in scanned) {
+        test.assertTrue(m["source"] == null && m["update"] == null, "source/update null before identify")
+    }
+
+    // --- identify
+    var jId = runJob(srv, "POST", "/api/profiles/" + pid + "/mods/identify")
+    test.assertEqual("" + jId["state"], "done", "identify job done")
+    test.assertEqual("" + jId["kind"], "mods-identify", "identify job kind")
+    test.assertEqual(jId["result"]["total"], 10, "identify total 10")
+    test.assertEqual(jId["result"]["identified"], 8, "identify identified 8")
+    test.assertEqual(jId["result"]["unknown"], 2, "identify unknown 2")
+    test.assertTrue(os.isFile(storePath), "mods.json written")
+
+    var afterId = srv.get("/api/profiles/" + pid + "/mods")["body"]
+    var sodSrc = findMod(afterId, "sodium-fabric-0.8.12+mc1.21.1.jar")["source"]
+    test.assertEqual("" + sodSrc["provider"], "modrinth", "sodium provider modrinth")
+    test.assertEqual("" + sodSrc["projectId"], "AANobbMI", "sodium projectId")
+    test.assertEqual("" + sodSrc["versionId"], "KIRFiWG4", "sodium versionId")
+    test.assertEqual("" + sodSrc["name"], "Sodium", "sodium name")
+    test.assertEqual("" + findMod(afterId, "modmenu-copy.jar.disabled")["source"]["projectId"], "mOgUt4GM", "disabled copy shares source")
+    test.assertTrue(findMod(afterId, "broken.jar")["source"] == null && findMod(afterId, "jarversion-test.jar")["source"] == null, "unknown jars keep source null")
+
+    // --- check-updates + busy check
+    var cuStart = srv.post("/api/profiles/" + pid + "/mods/check-updates", "")
+    test.assertEqual(cuStart["status"], 202, "check-updates starts 202")
+    var cuId = "" + cuStart["body"]["id"]
+    var busy = srv.post("/api/profiles/" + pid + "/mods/identify", "")
+    test.assertTrue(busy["status"] == 409 || busy["status"] == 202, "second mods job 409 (or 202 if finished)")
+    if (busy["status"] == 202) {
+        srv.waitJob("" + busy["body"]["id"], 60000)
+    }
+    var jCu = srv.waitJob(cuId, 120000)
+    test.assertEqual("" + jCu["state"], "done", "check-updates job done")
+    test.assertEqual(jCu["result"]["checked"], 7, "check-updates checked 7")
+    test.assertTrue(jCu["result"]["updates"] >= 4, "check-updates found >= 4 updates")
+
+    var afterCu = srv.get("/api/profiles/" + pid + "/mods")["body"]
+    var sodUpd = findMod(afterCu, "sodium-fabric-0.8.12+mc1.21.1.jar")["update"]
+    test.assertTrue(sodUpd != null, "sodium update offered")
+    test.assertTrue(("" + sodUpd["fileName"]).startsWith("sodium-fabric-"), "sodium update filename prefix")
+    test.assertNotEqual("" + sodUpd["fileName"], "sodium-fabric-0.8.12+mc1.21.1.jar", "sodium update differs from current")
+    test.assertEqual(("" + sodUpd["sha1"]).length(), 40, "sodium update sha1 length 40")
+    test.assertTrue(("" + sodUpd["url"]).startsWith("https://"), "sodium update https url")
+    test.assertTrue(findMod(afterCu, "qfapi-7.0.2_qsl-6.0.3_fapi-0.83.0_mc-1.20.1.jar")["update"] == null, "1.20.1-only mod has no update")
+    test.assertTrue(findMod(afterCu, "broken.jar")["update"] == null, "broken mod update null")
+
+    var mmUpd = findMod(afterCu, "modmenu-copy.jar.disabled")["update"]
+    var mmNewName = "" + mmUpd["fileName"]
+    var mmNewSha = "" + mmUpd["sha1"]
+
+    // --- validation
+    test.assertEqual(srv.post("/api/profiles/" + pid + "/mods/..%2Fprofiles.json/toggle", "")["status"], 400, "../ -> 400")
+    test.assertEqual(srv.post("/api/profiles/" + pid + "/mods/a%2Fb.jar/toggle", "")["status"], 400, "/ -> 400")
+    test.assertEqual(srv.post("/api/profiles/" + pid + "/mods/a%5Cb.jar/toggle", "")["status"], 400, "backslash -> 400")
+    test.assertEqual(srv.del("/api/profiles/" + pid + "/mods/readme.txt")["status"], 400, "non-jar delete -> 400")
+    test.assertEqual(srv.del("/api/profiles/" + pid + "/mods/missing.jar")["status"], 404, "missing delete -> 404")
+    test.assertEqual(srv.post("/api/profiles/" + pid + "/mods/missing.jar/toggle", "")["status"], 404, "missing toggle -> 404")
+    test.assertEqual(srv.post("/api/profiles/" + pid + "/mods/missing.jar/update", "")["status"], 404, "missing update -> 404")
+    test.assertEqual(srv.post("/api/profiles/" + pid + "/mods/broken.jar/update", "")["status"], 409, "no update known -> 409")
+    test.assertEqual(srv.post("/api/profiles/" + pid + "/mods/broken.jar/nope", "")["status"], 404, "unknown sub-route -> 404")
+    test.assertEqual(srv.get("/api/profiles/" + pid + "/mods/identify")["status"], 405, "wrong method -> 405")
+    test.assertEqual(srv.get("/api/profiles/000000000000/mods")["status"], 404, "unknown profile -> 404")
+    test.assertTrue(os.isFile(path.join(dataDir, "profiles.json")), "profiles.json untouched")
+
+    // --- toggle
+    var togOff = srv.post("/api/profiles/" + pid + "/mods/sodium-fabric-0.8.12%2Bmc1.21.1.jar/toggle", "")
+    test.assertEqual("" + togOff["body"]["fileName"], "sodium-fabric-0.8.12+mc1.21.1.jar.disabled", "toggle disabled filename")
+    test.assertEqual(togOff["body"]["enabled"], false, "toggle disabled flag")
+    test.assertEqual("" + togOff["body"]["source"]["projectId"], "AANobbMI", "toggle keeps source")
+    test.assertTrue(os.isFile(path.join(modsDir, "sodium-fabric-0.8.12+mc1.21.1.jar.disabled")), "renamed on disk")
+
+    var togOn = srv.post("/api/profiles/" + pid + "/mods/sodium-fabric-0.8.12%2Bmc1.21.1.jar.disabled/toggle", "")
+    test.assertEqual("" + togOn["body"]["fileName"], "sodium-fabric-0.8.12+mc1.21.1.jar", "toggle back filename")
+    test.assertEqual(togOn["body"]["enabled"], true, "toggle back enabled")
+    test.assertTrue(togOn["body"]["update"] != null, "toggle back keeps update")
+
+    os.copy(path.join(modsDir, "broken.jar"), path.join(modsDir, "broken.jar.disabled"))
+    test.assertEqual(srv.post("/api/profiles/" + pid + "/mods/broken.jar/toggle", "")["status"], 409, "toggle collision -> 409")
+    os.remove(path.join(modsDir, "broken.jar.disabled"))
+
+    // --- update one (disabled copy stays disabled)
+    var jUpdOne = runJob(srv, "POST", "/api/profiles/" + pid + "/mods/modmenu-copy.jar.disabled/update")
+    test.assertEqual("" + jUpdOne["state"], "done", "update one done")
+    test.assertEqual("" + jUpdOne["result"]["fileName"], mmNewName + ".disabled", "updated disabled filename")
+    test.assertEqual(jUpdOne["result"]["enabled"], false, "updated disabled stays disabled")
+    test.assertEqual(harness.fileSha1(path.join(modsDir, mmNewName + ".disabled")), mmNewSha, "updated file sha1 matches")
+    test.assertFalse(os.exists(path.join(modsDir, "modmenu-copy.jar.disabled")), "old file gone")
+    var hasBackup = false
+    var backupDir = path.join(modsDir, ".volt-backup")
+    if (os.isDir(backupDir)) {
+        for (bf in os.listDir(backupDir)) {
+            if (bf.startsWith("modmenu-copy.jar.disabled.")) {
+                hasBackup = true
+            }
+        }
+    }
+    test.assertTrue(hasBackup, "old file moved to .volt-backup")
+
+    var afterOne = srv.get("/api/profiles/" + pid + "/mods")["body"]
+    var updatedMm = findMod(afterOne, mmNewName + ".disabled")
+    test.assertTrue(updatedMm["source"]["versionNumber"] != null && updatedMm["update"] == null, "updated mod has new source and null update")
+    test.assertTrue(findMod(afterOne, "modmenu-11.0.4.jar")["update"] != null, "enabled copy still has update")
+
+    // --- sha1 mismatch refused
+    tamperFabricApiSha(storePath)
+    var jMismatch = runJob(srv, "POST", "/api/profiles/" + pid + "/mods/fabric-api-0.116.16%2B1.21.1.jar/update")
+    test.assertEqual("" + jMismatch["state"], "failed", "sha1 mismatch fails job")
+    test.assertContains("" + jMismatch["error"], "sha1 mismatch", "sha1 mismatch error text")
+    test.assertEqual(harness.fileSha1(path.join(modsDir, "fabric-api-0.116.16+1.21.1.jar")), "07fcbd957f45592ac3ac63161b0bf4f0b724c665", "old jar untouched")
+    for (entry in os.listDir(modsDir)) {
+        test.assertFalse(entry.contains("volt-download"), "no temp file left: " + entry)
+    }
+
+    // --- cancel
+    var cancelStart = srv.post("/api/profiles/" + pid + "/mods/check-updates", "")
+    var cancelId = "" + cancelStart["body"]["id"]
+    srv.post("/api/jobs/" + cancelId + "/cancel", "")
+    var jCancel = srv.waitJob(cancelId, 60000)
+    test.assertTrue(("" + jCancel["state"]) == "cancelled" || ("" + jCancel["state"]) == "done", "cancelled job finishes cleanly")
+    var jAfterCancel = runJob(srv, "POST", "/api/profiles/" + pid + "/mods/check-updates")
+    test.assertEqual("" + jAfterCancel["state"], "done", "profile usable after cancel")
+
+    // --- update-all with one tampered sha1
+    tamperFabricApiSha(storePath)
+    var jAll = runJob(srv, "POST", "/api/profiles/" + pid + "/mods/update-all")
+    test.assertEqual("" + jAll["state"], "done", "update-all job done")
+    test.assertTrue(jAll["result"]["updated"].length() >= 3, "update-all updated >= 3 mods")
+    var fabricFailed = false
+    for (f in jAll["result"]["failed"]) {
+        if ("" + f["fileName"] == "fabric-api-0.116.16+1.21.1.jar" && ("" + f["error"]).contains("sha1 mismatch")) {
+            fabricFailed = true
+        }
+    }
+    test.assertTrue(fabricFailed, "update-all reports fabric-api sha1 mismatch")
+
+    var afterAll = srv.get("/api/profiles/" + pid + "/mods")["body"]
+    test.assertEqual(findMod(afterAll, "sodium-fabric-0.8.12+mc1.21.1.jar").length(), 0, "old sodium removed")
+    var hasNewSodium = false
+    for (m in afterAll) {
+        if (("" + m["fileName"]).startsWith("sodium-fabric-") && m["source"] != null && m["update"] == null) {
+            hasNewSodium = true
+        }
+    }
+    test.assertTrue(hasNewSodium, "new sodium installed with source and null update")
+
+    // --- delete
+    var neoSha = "84a1041d37efa178f909a473fab74579a49a5f02"
+    test.assertContains(os.readFile(storePath), neoSha, "store has neoforge jar hash")
+    var delNeo = srv.del("/api/profiles/" + pid + "/mods/jei-1.21.1-neoforge-19.8.4.110.jar")
+    test.assertEqual(delNeo["status"], 200, "delete neoforge jar -> 200")
+    test.assertEqual("" + delNeo["body"]["deleted"], "jei-1.21.1-neoforge-19.8.4.110.jar", "delete response body")
+    test.assertFalse(os.exists(path.join(modsDir, "jei-1.21.1-neoforge-19.8.4.110.jar")), "file removed")
+    test.assertFalse(os.readFile(storePath).contains(neoSha), "cache entry removed")
+    test.assertEqual(srv.del("/api/profiles/" + pid + "/mods/jei-1.21.1-neoforge-19.8.4.110.jar")["status"], 404, "delete again -> 404")
+
+    // --- persistence across restart
+    var beforeRestart = srv.get("/api/profiles/" + pid + "/mods")["raw"]
+    srv.stop()
+    var srv2 = harness.startServer(dataDir, path.join(work, "backend2.log"))
+    test.assertTrue(srv2.started(), "restarted backend started")
+    var afterRestart = srv2.get("/api/profiles/" + pid + "/mods")["raw"]
+    test.assertEqual(afterRestart, beforeRestart, "mod sources survive restart")
+    srv2.stop()
+}

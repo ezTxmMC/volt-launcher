@@ -1,0 +1,225 @@
+package routes
+
+import crypto
+import json
+import src/config
+import src/curseforge
+
+// Routes mirroring CurseForge's v1 API so the bridge stays thin and stable.
+// All normalisation happens in VoltLauncher; the bridge adds authentication,
+// caching, CORS, /health, /v1/files/:fileId and inlined descriptionHtml.
+
+private final SEARCH_PARAMS = [
+    "gameId",
+    "classId",
+    "categoryId",
+    "categoryIds",
+    "gameVersion",
+    "gameVersions",
+    "searchFilter",
+    "sortField",
+    "sortOrder",
+    "modLoaderType",
+    "modLoaderTypes",
+    "gameVersionTypeId",
+    "authorId",
+    "primaryAuthorId",
+    "slug",
+    "index",
+    "pageSize"
+]
+
+private final FILE_PARAMS = [
+    "gameVersion",
+    "modLoaderType",
+    "gameVersionTypeId",
+    "index",
+    "pageSize"
+]
+
+private final CATEGORY_PARAMS = [
+    "gameId",
+    "classId",
+    "classesOnly"
+]
+
+method urlEncode(string text): string {
+    var safe = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~"
+    var out = ""
+    var i = 0
+    while (i < text.length()) {
+        var ch = text.charAt(i)
+        if (safe.contains(ch)) {
+            out = out + ch
+        } else { // pureline:allow-else
+            out = out + "%" + crypto.hex(ch).toUpper()
+        }
+        i = i + 1
+    }
+    return out
+}
+
+method forwardQuery(map<string, string> query, array<string> allowed): string {
+    var parts = []
+    for (name in allowed) {
+        if (query.has(name) && query[name] != "") {
+            parts.append(urlEncode(name) + "=" + urlEncode(query[name]))
+        }
+    }
+    if (parts.length() == 0) {
+        return ""
+    }
+    return "?" + parts.join("&")
+}
+
+method jsonAnswer(integer status, object payload): map<string, object> {
+    return {"status": status, "body": payload}
+}
+
+method errorAnswer(integer status, string message): map<string, object> {
+    return {"status": status, "body": {"error": message}}
+}
+
+method fromUpstream(map<string, object> upstream): map<string, object> {
+    if (upstream["ok"] == true) {
+        return jsonAnswer(200, upstream["data"])
+    }
+    return errorAnswer(upstream["status"], "" + upstream["error"])
+}
+
+method parseJsonBody(string rawBody): object {
+    if (rawBody.trim() == "") {
+        return null
+    }
+    if (json.isValid(rawBody) == false) {
+        return null
+    }
+    return json.parse(rawBody)
+}
+
+method requireNonEmptyArray(string rawBody, string field): map<string, object> {
+    var parsed = parseJsonBody(rawBody)
+    if (typeOf(parsed) != "map" || parsed.has(field) == false) {
+        return {"ok": false, "items": []}
+    }
+    var value = parsed[field]
+    if (typeOf(value) != "array" || value.length() == 0) {
+        return {"ok": false, "items": []}
+    }
+    return {"ok": true, "items": value}
+}
+
+method handleHealth(map<string, object> cfg): map<string, object> {
+    var keyStatus = curseforge.checkApiKey(cfg)
+    var payload = {
+        "ok": true,
+        "service": "volt-curseforge-bridge",
+        "curseforge": keyStatus["ok"]
+    }
+    if (keyStatus["ok"] == false) {
+        payload["reason"] = keyStatus["reason"]
+    }
+    return jsonAnswer(200, payload)
+}
+
+method handleSingleFile(map<string, object> cfg, string rawFileId): map<string, object> {
+    if (config.isDigits(rawFileId) == false || rawFileId.length() > 15) {
+        return errorAnswer(400, "fileId must be numeric")
+    }
+    var fileId = parseInt(rawFileId)
+    var upstream = curseforge.callCurseForge(cfg, "POST", "/v1/mods/files", {"fileIds": [fileId]}, true)
+    if (upstream["ok"] == false) {
+        return fromUpstream(upstream)
+    }
+    var payload = upstream["data"]
+    if (typeOf(payload) == "map" && payload.has("data") && typeOf(payload["data"]) == "array" && payload["data"].length() > 0) {
+        return jsonAnswer(200, {"data": payload["data"][0]})
+    }
+    return errorAnswer(404, "No CurseForge file with id " + fileId)
+}
+
+method handleModDetail(map<string, object> cfg, string modId): map<string, object> {
+    var encodedId = urlEncode(modId)
+    var modResp = curseforge.callCurseForge(cfg, "GET", "/v1/mods/" + encodedId, null, true)
+    if (modResp["ok"] == false) {
+        return fromUpstream(modResp)
+    }
+    // Deep copy before attaching descriptionHtml so cached maps stay immutable across threads.
+    var cloned = json.parse(json.stringify(modResp["data"]))
+    var descResp = curseforge.callCurseForge(cfg, "GET", "/v1/mods/" + encodedId + "/description", null, true)
+    if (descResp["ok"] == true && typeOf(cloned) == "map" && cloned.has("data") && typeOf(cloned["data"]) == "map") {
+        var descPayload = descResp["data"]
+        if (typeOf(descPayload) == "map" && descPayload.has("data") && typeOf(descPayload["data"]) == "string") {
+            cloned["data"]["descriptionHtml"] = descPayload["data"]
+        }
+    }
+    return jsonAnswer(200, cloned)
+}
+
+method handlePostBulk(map<string, object> cfg, string endpoint, string field, string rawBody): map<string, object> {
+    var checked = requireNonEmptyArray(rawBody, field)
+    if (checked["ok"] == false) {
+        return errorAnswer(400, "Body must contain a non-empty \"" + field + "\" array")
+    }
+    var payload = {}
+    payload[field] = checked["items"]
+    return fromUpstream(curseforge.callCurseForge(cfg, "POST", endpoint, payload, true))
+}
+
+method dispatchGet(map<string, object> cfg, array<string> segments, map<string, string> query): map<string, object> {
+    var count = segments.length()
+    if (count == 1 && segments[0] == "health") {
+        return handleHealth(cfg)
+    }
+    if (count < 2 || segments[0] != "v1") {
+        return errorAnswer(404, "Not found")
+    }
+    if (count == 2 && segments[1] == "categories") {
+        return fromUpstream(curseforge.callCurseForge(cfg, "GET", "/v1/categories" + forwardQuery(query, CATEGORY_PARAMS), null, true))
+    }
+    if (count == 3 && segments[1] == "mods" && segments[2] == "search") {
+        return fromUpstream(curseforge.callCurseForge(cfg, "GET", "/v1/mods/search" + forwardQuery(query, SEARCH_PARAMS), null, true))
+    }
+    if (count == 3 && segments[1] == "files") {
+        return handleSingleFile(cfg, segments[2])
+    }
+    if (count == 3 && segments[1] == "mods") {
+        return handleModDetail(cfg, segments[2])
+    }
+    if (count == 4 && segments[1] == "mods" && segments[3] == "files") {
+        var pathUrl = "/v1/mods/" + urlEncode(segments[2]) + "/files" + forwardQuery(query, FILE_PARAMS)
+        return fromUpstream(curseforge.callCurseForge(cfg, "GET", pathUrl, null, true))
+    }
+    if (count == 5 && segments[1] == "mods" && segments[3] == "files") {
+        var fileUrl = "/v1/mods/" + urlEncode(segments[2]) + "/files/" + urlEncode(segments[4])
+        return fromUpstream(curseforge.callCurseForge(cfg, "GET", fileUrl, null, true))
+    }
+    return errorAnswer(404, "Not found")
+}
+
+method dispatchPost(map<string, object> cfg, array<string> segments, string rawBody): map<string, object> {
+    var count = segments.length()
+    if (count < 2 || segments[0] != "v1") {
+        return errorAnswer(404, "Not found")
+    }
+    if (count == 3 && segments[1] == "mods" && segments[2] == "files") {
+        return handlePostBulk(cfg, "/v1/mods/files", "fileIds", rawBody)
+    }
+    if (count == 2 && segments[1] == "fingerprints") {
+        return handlePostBulk(cfg, "/v1/fingerprints", "fingerprints", rawBody)
+    }
+    if (count == 2 && segments[1] == "mods") {
+        return handlePostBulk(cfg, "/v1/mods", "modIds", rawBody)
+    }
+    return errorAnswer(404, "Not found")
+}
+
+method handleRequest(map<string, object> cfg, string verb, array<string> segments, map<string, string> query, string rawBody): map<string, object> {
+    if (verb == "GET") {
+        return dispatchGet(cfg, segments, query)
+    }
+    if (verb == "POST") {
+        return dispatchPost(cfg, segments, rawBody)
+    }
+    return errorAnswer(404, "Not found")
+}

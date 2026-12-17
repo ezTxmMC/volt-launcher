@@ -1,0 +1,92 @@
+package curseforge
+
+import os
+import thread
+
+// Thread-safe bounded in-memory TTL cache for CurseForge API responses.
+
+private final MAX_CACHE_ENTRIES = 500
+
+var cacheLock = thread.mutex()
+var cacheStore = {}
+var cacheOrder = []
+var cacheHead = 0
+
+method cacheRead(string key): object {
+    var now = os.monotonic()
+    var hit = null
+    sync (cacheLock) {
+        if (cacheStore.has(key)) {
+            var entry = cacheStore[key]
+            if (now <= entry["expiresAt"]) {
+                hit = entry["value"]
+            } else { // pureline:allow-else
+                cacheStore.remove(key)
+            }
+        }
+    }
+    return hit
+}
+
+method compactOrderLocked() {
+    var active = []
+    var i = cacheHead
+    while (i < cacheOrder.length()) {
+        var key = "" + cacheOrder[i]
+        if (cacheStore.has(key)) {
+            active.append(key)
+        }
+        i = i + 1
+    }
+    cacheOrder = active
+    cacheHead = 0
+}
+
+method evictOldestLocked() {
+    while (cacheStore.length() > MAX_CACHE_ENTRIES && cacheHead < cacheOrder.length()) {
+        var oldest = "" + cacheOrder[cacheHead]
+        cacheHead = cacheHead + 1
+        if (cacheStore.has(oldest)) {
+            cacheStore.remove(oldest)
+        }
+    }
+    if (cacheHead >= MAX_CACHE_ENTRIES) {
+        compactOrderLocked()
+    }
+}
+
+method cacheWrite(string key, object value, integer ttlMs) {
+    if (ttlMs <= 0) {
+        return
+    }
+    var expiresAt = os.monotonic() + (ttlMs / 1000.0)
+    sync (cacheLock) {
+        var existed = cacheStore.has(key)
+        cacheStore[key] = {"value": value, "expiresAt": expiresAt}
+        if (existed == false) {
+            cacheOrder.append(key)
+        }
+        if (cacheStore.length() > MAX_CACHE_ENTRIES) {
+            evictOldestLocked()
+        }
+        if (cacheOrder.length() > MAX_CACHE_ENTRIES * 2) {
+            compactOrderLocked()
+        }
+    }
+}
+
+method cacheSize(): integer {
+    var count = 0
+    sync (cacheLock) {
+        count = cacheStore.length()
+    }
+    return count
+}
+
+method cacheClear() {
+    sync (cacheLock) {
+        cacheStore = {}
+        cacheOrder = []
+        cacheHead = 0
+    }
+}

@@ -19,7 +19,7 @@ final MODRINTH_BATCH = 100
 var httpLock = thread.mutex()
 
 method userAgent(): string {
-    return "VoltLauncher-next/" + core.version() + " (https://github.com/ezTxmMC/VoltLauncher)"
+    return "VoltLauncher/" + core.version() + " (https://github.com/ezTxmMC/volt-launcher)"
 }
 
 method rawRequest(string verb, string url, object body): map<string, object> {

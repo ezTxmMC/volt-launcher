@@ -35,7 +35,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/novus-bin
-          key: novus-lsp-${{ env.NOVUS_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+          key: novus-v2-lsp-${{ env.NOVUS_VERSION }}-${{ runner.os }}-${{ runner.arch }}
 
       - name: Install novusc and novus-lsp
         env:
@@ -62,21 +62,25 @@ jobs:
       - name: Build native executable
         run: novusc build --offline -o volt-launcher
 
-      - name: Build Tailwind CSS
-        run: ./volt-launcher --build-css
+      - name: Build Tailwind CSS and verify embedded assets
+        run: |
+          ./volt-launcher --build-css
+          python3 scripts/embed-assets.py
+          novusc build --offline -o volt-launcher
 
-      - name: Run selftest and API smoke checks
+      - name: Run Novus unit and integration tests
         run: |
           VERSION="$(python3 scripts/set-version.py --get)"
-          python3 scripts/smoke.py --binary ./volt-launcher --expect-version "$VERSION"
+          VOLT_BIN=./volt-launcher VOLT_EXPECT_VERSION="$VERSION" novusc test -j 4 --timeout 120000 tests/unit tests/integration
 
-      - name: Run unit and integration test suites
+      - name: Check, build and test standalone CurseForge bridge
         run: |
-          bash tests/system/run.sh
-          bash tests/logo/run.sh
-          bash tests/providers/run.sh
-          bash tests/launch/quickplay-test.sh ./volt-launcher
-          bash tests/profilemgmt/profile-test.sh ./volt-launcher
-          bash tests/synced/run.sh ./volt-launcher
-          bash tests/syncpacks/run.sh
-          bash tests/imports/run.sh
+          cd volt-bridge
+          novusc check --offline
+          novusc build --offline
+          novusc test -v
+
+      - name: Verify novusc bundle (deb, rpm, zip)
+        run: |
+          novusc bundle -f deb,rpm,linux-zip --offline --quiet -o dist-ci
+          ls -lh dist-ci

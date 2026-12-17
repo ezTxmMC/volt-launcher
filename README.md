@@ -12,12 +12,12 @@ from Modrinth, CurseForge, Technic and FTB.
 
 | Path | Contents |
 | --- | --- |
-| `project.nv` | Novus project manifest (`main "src/main.nv"`, `mode "window"`, `nvh-tailwindcss` dependency). |
+| `project.nv` | Novus project manifest (`main "src/main.nv"`, `mode "window"`, app `icon`, bundle metadata, `nvh-tailwindcss` dependency). |
 | `src/` | Unified Novus source tree: `main.nv` entry point, all backend packages (`core`, `accounts`, `launch`, `mods`, `providers`, `gamedata`, `syncpacks`, `profilemgmt`, `imports`, `logo`, `migration`, `system`, `server`), and the `.nvh` UI (`src/ui/`). |
 | `styles/app.css` | Tailwind CSS 4.3 theme & design tokens compiled via `nvh-tailwindcss`. |
 | `public/` | Static assets (`assets/`) and compiled Tailwind stylesheet (`app.css`). |
-| `bridge/` | Optional Node service that holds the CurseForge developer API key. |
-| `docs/` | Architecture, API contract, import formats. |
+| `tests/` | Pure-Novus test suites (`tests/unit/`, `tests/integration/`, `tests/online/`) powered by `novusc test`. |
+| `volt-bridge/` | Standalone native Novus service (`volt-bridge`) that holds the CurseForge developer API key. |
 
 ## Quick Start (Direktstart)
 
@@ -30,6 +30,15 @@ novusc run
 # Or build a standalone native executable and start it
 novusc build
 ./volt-launcher
+
+# Package OS installers & portable archives via novusc bundle (deb, rpm, AppImage, exe, msi, msix, pkg, dmg, zip)
+novusc bundle -f desktop -o dist
+
+# Run all offline Novus unit & integration tests
+novusc test -j 4 tests/unit tests/integration
+
+# Run live online E2E tests (Modrinth / Mojang / Forge / Microsoft endpoints)
+novusc test tests/online
 ```
 
 ### CLI Options
@@ -46,6 +55,6 @@ novusc build
 
 ## CurseForge Bridge
 
-CurseForge requires a developer key that does not belong in a client. Put the key in `bridge/.env` and start
-the bridge with `npm start` inside `bridge/`. Default address: `http://localhost:8787`. Without the bridge,
+CurseForge requires a developer key that does not belong in a client. Put the key in `volt-bridge/.env` and start
+the standalone Novus bridge with `novusc run` (or `novusc build && ./volt-bridge`) inside `volt-bridge/`. Default address: `http://localhost:8787`. Without the bridge,
 Modrinth, Technic and FTB remain fully usable.

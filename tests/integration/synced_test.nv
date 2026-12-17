@@ -1,0 +1,265 @@
+package main
+
+import json
+import os
+import path
+import test
+import tests/harness
+
+// Synced folders & synced files checks (replaces tests/synced/run.sh).
+// Tests POSIX symlink semantics on Linux/macOS (skips on Windows).
+
+method profileCount(object srv): integer {
+    var resp = srv.get("/api/profiles")
+    if (typeOf(resp["body"]) != "array") {
+        return -1
+    }
+    return resp["body"].length()
+}
+
+method testSyncedFoldersAndFiles() {
+    if (os.platform() == "windows") {
+        test.skip("POSIX symlink synced folder checks run on Linux/macOS")
+        return
+    }
+    var work = test.tempDir("volt-synced")
+    var data = path.join(work, "data")
+    os.mkdir(path.join(data, "profiles", "0123456789ab"))
+    harness.writeTextFile(path.join(data, "profiles.json"), "[{\"id\":\"0123456789ab\",\"name\":\"Legacy\",\"minecraftVersion\":\"1.20.1\",\"loader\":\"vanilla\"}]")
+
+    var srv = harness.startServer(data, path.join(work, "s1.log"))
+    test.assertTrue(srv.started(), "server started")
+
+    // Create with shared folder
+    var rAlpha = srv.post("/api/profiles", {"name": "Alpha", "minecraftVersion": "1.21.1", "loader": "fabric", "loaderVersion": "0.16.5", "synced": ["saves"]})
+    test.assertEqual(rAlpha["status"], 201, "create with synced -> 201")
+    var alpha = "" + rAlpha["body"]["id"]
+    test.assertEqual(json.stringify(rAlpha["body"]["synced"]), "[\"saves\"]", "create returns synced array")
+    test.assertTrue(os.isDir(path.join(data, "synced", "saves")), "shared folder created")
+    test.assertTrue(harness.isSymlinkTo(path.join(data, "profiles", alpha, "saves"), path.join(data, "synced", "saves")), "link points to synced/saves")
+    os.writeFile(path.join(data, "profiles", alpha, "saves", "world.txt"), "from alpha\n")
+    test.assertTrue(os.isFile(path.join(data, "synced", "saves", "world.txt")), "file appears in shared folder")
+
+    // Second profile shares folder
+    var rBeta = srv.post("/api/profiles", {"name": "Beta", "minecraftVersion": "1.21.1", "loader": "vanilla", "synced": ["saves"]})
+    test.assertEqual(rBeta["status"], 201, "second profile -> 201")
+    var beta = "" + rBeta["body"]["id"]
+    test.assertTrue(harness.isSymlinkTo(path.join(data, "profiles", beta, "saves"), path.join(data, "synced", "saves")), "beta links same folder")
+    test.assertEqual(os.readFile(path.join(data, "profiles", beta, "saves", "world.txt")).trim(), "from alpha", "beta sees alpha file")
+    os.writeFile(path.join(data, "profiles", beta, "saves", "beta.txt"), "from beta\n")
+    test.assertTrue(os.isFile(path.join(data, "synced", "saves", "beta.txt")), "beta file shared")
+
+    // GET & PATCH validation
+    test.assertEqual(json.stringify(srv.get("/api/profiles/" + beta)["body"]["synced"]), "[\"saves\"]", "GET shows synced")
+    var pBad1 = srv.patch("/api/profiles/" + beta, {"synced": ["mods"]})
+    test.assertTrue(pBad1["status"] == 400 && harness.errCode(pBad1) == "bad_request", "PATCH unknown key -> 400")
+    var pBad2 = srv.patch("/api/profiles/" + beta, {"synced": ["saves", "saves"]})
+    test.assertTrue(pBad2["status"] == 400 && harness.errCode(pBad2) == "bad_request", "PATCH duplicate key -> 400")
+    test.assertEqual(srv.patch("/api/profiles/" + beta, {"synced": "saves"})["status"], 400, "PATCH non-array -> 400")
+    test.assertEqual(srv.patch("/api/profiles/" + beta, {"synced": null})["status"], 400, "PATCH null -> 400")
+    var pBadBoth = srv.patch("/api/profiles/" + beta, {"synced": [], "gameDirectory": path.join(work, "x")})
+    test.assertTrue(pBadBoth["status"] == 400 && ("" + pBadBoth["raw"]).contains("separate requests"), "PATCH synced + gameDirectory -> 400")
+    test.assertTrue(json.stringify(srv.get("/api/profiles/" + beta)["body"]["synced"]) == "[\"saves\"]" &&
+        harness.isSymlinkTo(path.join(data, "profiles", beta, "saves"), path.join(data, "synced", "saves")), "rejected PATCHes changed nothing")
+    test.assertEqual(json.stringify(srv.patch("/api/profiles/" + beta, {"name": "Beta 2"})["body"]["synced"]), "[\"saves\"]", "PATCH other fields keeps synced")
+
+    // Delete first profile keeps shared folder
+    test.assertEqual(srv.del("/api/profiles/" + alpha)["status"], 200, "DELETE alpha -> 200")
+    test.assertTrue(os.isFile(path.join(data, "synced", "saves", "world.txt")), "shared file survives delete")
+    test.assertFalse(os.exists(path.join(data, "profiles", alpha)), "alpha folder gone")
+    test.assertEqual(os.readFile(path.join(data, "profiles", beta, "saves", "world.txt")).trim(), "from alpha", "beta still sees file")
+    test.assertTrue(os.isFile(path.join(data, "profiles", beta, "saves", "beta.txt")), "beta still sees beta.txt")
+
+    // Create validation
+    var beforeCount = profileCount(srv)
+    test.assertEqual(srv.post("/api/profiles", {"name": "Bad", "minecraftVersion": "1.21.1", "loader": "vanilla", "synced": ["mods"]})["status"], 400, "unknown key -> 400")
+    test.assertEqual(srv.post("/api/profiles", {"name": "Bad", "minecraftVersion": "1.21.1", "loader": "vanilla", "synced": ["saves", "saves"]})["status"], 400, "duplicate key -> 400")
+    test.assertEqual(srv.post("/api/profiles", {"name": "Bad", "minecraftVersion": "1.21.1", "loader": "vanilla", "synced": "saves"})["status"], 400, "non-array -> 400")
+    test.assertEqual(srv.post("/api/profiles", {"name": "Bad", "minecraftVersion": "1.21.1", "loader": "vanilla", "synced": [1]})["status"], 400, "non-string -> 400")
+    test.assertEqual(profileCount(srv), beforeCount, "rejected creates add no profile")
+
+    // Custom gameDirectory conflict (409) & success
+    harness.writeTextFile(path.join(work, "custom", "saves", "keep.txt"), "mine\n")
+    var rGamma = srv.post("/api/profiles", {"name": "Gamma", "minecraftVersion": "1.21.1", "loader": "vanilla", "gameDirectory": path.join(work, "custom"), "synced": ["saves"]})
+    test.assertTrue(rGamma["status"] == 409 && harness.errCode(rGamma) == "conflict", "existing real folder -> 409")
+    test.assertContains("" + rGamma["raw"], "the folder saves already exists in the new profile", "409 names folder")
+    test.assertTrue(os.isDir(path.join(work, "custom", "saves")) && os.isSymlink(path.join(work, "custom", "saves")) == false && os.isFile(path.join(work, "custom", "saves", "keep.txt")), "existing folder kept")
+    test.assertEqual(profileCount(srv), beforeCount, "409 adds no profile")
+
+    os.mkdir(path.join(work, "custom2"))
+    var rDelta = srv.post("/api/profiles", {"name": "Delta", "minecraftVersion": "1.21.1", "loader": "vanilla", "gameDirectory": path.join(work, "custom2"), "synced": ["config"]})
+    test.assertEqual(rDelta["status"], 201, "custom gameDir with synced -> 201")
+    var delta = "" + rDelta["body"]["id"]
+    test.assertTrue(harness.isSymlinkTo(path.join(work, "custom2", "config"), path.join(data, "synced", "config")), "custom dir gets link")
+    os.writeFile(path.join(work, "custom2", "config", "a.cfg"), "cfg\n")
+    srv.del("/api/profiles/" + delta)
+    test.assertFalse(os.exists(path.join(work, "custom2", "config")) || os.isSymlink(path.join(work, "custom2", "config")), "delete removes custom link")
+    test.assertTrue(os.isFile(path.join(data, "synced", "config", "a.cfg")), "shared config survives")
+
+    // Legacy profile without synced field
+    test.assertEqual(json.stringify(srv.get("/api/profiles/0123456789ab")["body"]["synced"]), "[]", "legacy profile synced is []")
+    test.assertEqual(srv.del("/api/profiles/0123456789ab")["status"], 200, "legacy profile deletes")
+
+    // Restart persistence
+    srv.stop()
+    srv = harness.startServer(data, path.join(work, "s2.log"))
+    test.assertTrue(srv.started(), "restarted server")
+    test.assertEqual(json.stringify(srv.get("/api/profiles/" + beta)["body"]["synced"]), "[\"saves\"]", "synced persists across restart")
+    test.assertTrue(harness.isSymlinkTo(path.join(data, "profiles", beta, "saves"), path.join(data, "synced", "saves")), "link persists")
+    test.assertEqual(srv.del("/api/profiles/" + beta)["status"], 200, "delete after restart -> 200")
+    test.assertTrue(os.isFile(path.join(data, "synced", "saves", "world.txt")), "shared file survives")
+
+    // Enable merges into shared + conflicts; disable copies back
+    var rMerge = srv.post("/api/profiles", {"name": "Merge", "minecraftVersion": "1.21.1", "loader": "vanilla"})
+    var mergeId = "" + rMerge["body"]["id"]
+    var mg = path.join(data, "profiles", mergeId)
+    harness.writeTextFile(path.join(mg, "saves", "Fresh World", "level.dat"), "fresh\n")
+    harness.writeTextFile(path.join(mg, "saves", "Shared World", "level.dat"), "profile copy\n")
+    harness.writeTextFile(path.join(data, "synced", "saves", "Shared World", "level.dat"), "shared copy\n")
+
+    var rEn = srv.patch("/api/profiles/" + mergeId, {"synced": ["saves"]})
+    test.assertEqual(rEn["status"], 200, "enable saves -> 200")
+    test.assertContains("" + rEn["raw"], "\"syncReport\":[{\"action\":\"enable\",\"conflicts\":1,\"key\":\"saves\",\"moved\":1,\"status\":\"ok\"}]", "enable syncReport counts")
+    test.assertTrue(os.isFile(path.join(data, "synced", "saves", "Fresh World", "level.dat")), "fresh world moved")
+    test.assertTrue(harness.isSymlinkTo(path.join(mg, "saves"), path.join(data, "synced", "saves")), "saves linked")
+    test.assertEqual(os.readFile(path.join(data, "synced", "saves", "Shared World", "level.dat")).trim(), "shared copy", "shared copy kept")
+    test.assertEqual(os.readFile(path.join(mg, ".volt-sync-conflicts", "saves", "Shared World", "level.dat")).trim(), "profile copy", "conflict moved aside")
+    test.assertEqual(os.readFile(path.join(mg, "saves", "Fresh World", "level.dat")).trim(), "fresh", "moved world readable via link")
+
+    var sharedCount = os.listDir(path.join(data, "synced", "saves")).length()
+    var rDis = srv.patch("/api/profiles/" + mergeId, {"synced": []})
+    test.assertEqual(rDis["status"], 200, "disable saves -> 200")
+    test.assertContains("" + rDis["raw"], "\"syncReport\":[{\"action\":\"disable\",\"copied\":" + sharedCount + ",\"key\":\"saves\",\"status\":\"ok\"}]", "disable syncReport copies all")
+    test.assertTrue(os.isDir(path.join(mg, "saves")) && os.isSymlink(path.join(mg, "saves")) == false, "saves is real folder again")
+    test.assertEqual(os.readFile(path.join(mg, "saves", "Fresh World", "level.dat")).trim(), "fresh", "copy has fresh world")
+    test.assertEqual(os.readFile(path.join(mg, "saves", "Shared World", "level.dat")).trim(), "shared copy", "copy has shared world")
+    test.assertTrue(os.isFile(path.join(mg, ".volt-sync-conflicts", "saves", "Shared World", "level.dat")), "conflicts untouched")
+
+    // Copy failure on symlink inside shared dir
+    var rBroken = srv.post("/api/profiles", {"name": "Broken copy", "minecraftVersion": "1.21.1", "loader": "vanilla", "synced": ["screenshots"]})
+    var brokenId = "" + rBroken["body"]["id"]
+    harness.makeSymlink(work, path.join(data, "synced", "screenshots", "broken-link"))
+    var rBrokenDis = srv.patch("/api/profiles/" + brokenId, {"synced": []})
+    test.assertEqual(rBrokenDis["status"], 200, "copy failure answers 200")
+    test.assertContains("" + rBrokenDis["raw"], "\"status\":\"failed\"", "entry reported failed")
+    test.assertContains("" + rBrokenDis["raw"], "\"failed\":[{\"name\":\"broken-link\",\"reason\":\"a link is not copied\"}]", "failed entry name & reason")
+    test.assertEqual(json.stringify(rBrokenDis["body"]["synced"]), "[\"screenshots\"]", "key stays enabled")
+    test.assertTrue(harness.isSymlinkTo(path.join(data, "profiles", brokenId, "screenshots"), path.join(data, "synced", "screenshots")), "link restored")
+
+    // 409 refusals: foreign link & real folder where link expected
+    var rElse = srv.post("/api/profiles", {"name": "Elsewhere", "minecraftVersion": "1.21.1", "loader": "vanilla"})
+    var elseId = "" + rElse["body"]["id"]
+    os.mkdir(path.join(work, "elsewhere"))
+    harness.makeSymlink(path.join(work, "elsewhere"), path.join(data, "profiles", elseId, "config"))
+    var rForeign = srv.patch("/api/profiles/" + elseId, {"synced": ["config"]})
+    test.assertTrue(rForeign["status"] == 409 && ("" + rForeign["raw"]).contains("the folder config is a link to another place"), "foreign link -> 409")
+    test.assertTrue(harness.isSymlinkTo(path.join(data, "profiles", elseId, "config"), path.join(work, "elsewhere")), "foreign link kept")
+
+    var rReal = srv.post("/api/profiles", {"name": "Real folder", "minecraftVersion": "1.21.1", "loader": "vanilla", "synced": ["config"]})
+    var realId = "" + rReal["body"]["id"]
+    os.remove(path.join(data, "profiles", realId, "config"))
+    os.mkdir(path.join(data, "profiles", realId, "config"))
+    var rRealDis = srv.patch("/api/profiles/" + realId, {"synced": []})
+    test.assertTrue(rRealDis["status"] == 409 && ("" + rRealDis["raw"]).contains("the folder config is not a link to the shared folder"), "real folder on disable -> 409")
+
+    // Synced files: options.txt & servers.dat
+    var optShared = path.join(data, "synced", "options.txt")
+    var srvShared = path.join(data, "synced", "servers.dat")
+    var optId = "" + srv.post("/api/profiles", {"name": "Opt", "minecraftVersion": "1.21.1", "loader": "vanilla"})["body"]["id"]
+    var og = path.join(data, "profiles", optId)
+    os.writeFile(path.join(og, "options.txt"), "fov:70\n")
+    var rOptEn = srv.patch("/api/profiles/" + optId, {"synced": ["options"]})
+    test.assertEqual(rOptEn["status"], 200, "enable options -> 200")
+    test.assertContains("" + rOptEn["raw"], "\"syncReport\":[{\"action\":\"enable\",\"conflicts\":0,\"createdEmpty\":false,\"key\":\"options\",\"moved\":1,\"status\":\"ok\"}]", "options moved 1")
+    test.assertEqual(os.readFile(optShared).trim(), "fov:70", "shared options has content")
+    test.assertTrue(harness.isSymlinkTo(path.join(og, "options.txt"), optShared), "options.txt linked")
+
+    var opt2 = "" + srv.post("/api/profiles", {"name": "Opt 2", "minecraftVersion": "1.21.1", "loader": "vanilla"})["body"]["id"]
+    var rOpt2 = srv.patch("/api/profiles/" + opt2, {"synced": ["options"]})
+    test.assertContains("" + rOpt2["raw"], "\"moved\":0", "opt2 moved 0")
+    test.assertEqual(os.readFile(path.join(data, "profiles", opt2, "options.txt")).trim(), "fov:70", "opt2 reads shared")
+    os.writeFile(path.join(data, "profiles", opt2, "options.txt"), "fov:90\n")
+    test.assertEqual(os.readFile(optShared).trim(), "fov:90", "write through link reaches shared")
+
+    var rOptDis = srv.patch("/api/profiles/" + optId, {"synced": []})
+    test.assertContains("" + rOptDis["raw"], "\"copied\":1", "disable options copied 1")
+    test.assertTrue(os.isFile(path.join(og, "options.txt")) && os.isSymlink(path.join(og, "options.txt")) == false && os.readFile(path.join(og, "options.txt")).trim() == "fov:90", "real copy returned")
+
+    // File conflict
+    os.writeFile(srvShared, "shared servers\n")
+    var srvId = "" + srv.post("/api/profiles", {"name": "Srv", "minecraftVersion": "1.21.1", "loader": "vanilla"})["body"]["id"]
+    var sg = path.join(data, "profiles", srvId)
+    os.writeFile(path.join(sg, "servers.dat"), "own servers\n")
+    var rSrvEn = srv.patch("/api/profiles/" + srvId, {"synced": ["servers"]})
+    test.assertContains("" + rSrvEn["raw"], "\"conflicts\":1", "file conflict reported")
+    test.assertEqual(os.readFile(srvShared).trim(), "shared servers", "shared servers kept")
+    test.assertEqual(os.readFile(path.join(sg, ".volt-sync-conflicts", "servers.dat")).trim(), "own servers", "own servers aside")
+    var rSrvDis = srv.patch("/api/profiles/" + srvId, {"synced": []})
+    test.assertTrue(rSrvDis["status"] == 200 && os.isSymlink(path.join(sg, "servers.dat")) == false && os.readFile(path.join(sg, "servers.dat")).trim() == "shared servers", "disable gives shared file back")
+
+    // Empty shared file created
+    os.remove(srvShared)
+    var emptyId = "" + srv.post("/api/profiles", {"name": "Empty", "minecraftVersion": "1.21.1", "loader": "vanilla"})["body"]["id"]
+    var rEmpty = srv.patch("/api/profiles/" + emptyId, {"synced": ["servers"]})
+    test.assertContains("" + rEmpty["raw"], "\"createdEmpty\":true", "createdEmpty true")
+    test.assertTrue(os.isFile(srvShared) && os.fileSize(srvShared) == 0, "empty shared file created")
+
+    // File copy failure when shared file is a symlink
+    var optReal = path.join(work, "opt-real")
+    os.rename(optShared, optReal)
+    harness.makeSymlink(optReal, optShared)
+    var rFileFail = srv.patch("/api/profiles/" + opt2, {"synced": []})
+    test.assertContains("" + rFileFail["raw"], "\"name\":\"options.txt\",\"reason\":\"a link is not copied\"", "file link copy refused")
+    test.assertEqual(json.stringify(rFileFail["body"]["synced"]), "[\"options\"]", "options key stays enabled")
+    os.remove(optShared)
+    os.rename(optReal, optShared)
+
+    // Custom dir existing file 409 & create with both file keys
+    harness.writeTextFile(path.join(work, "custom3", "options.txt"), "mine\n")
+    var rFiled = srv.post("/api/profiles", {"name": "Filed", "minecraftVersion": "1.21.1", "loader": "vanilla", "gameDirectory": path.join(work, "custom3"), "synced": ["options"]})
+    test.assertTrue(rFiled["status"] == 409 && ("" + rFiled["raw"]).contains("the file options.txt already exists"), "existing game file -> 409")
+    var rBoth = srv.post("/api/profiles", {"name": "Both", "minecraftVersion": "1.21.1", "loader": "vanilla", "synced": ["options", "servers"]})
+    var bothId = "" + rBoth["body"]["id"]
+    test.assertTrue(rBoth["status"] == 201 && harness.isSymlinkTo(path.join(data, "profiles", bothId, "options.txt"), optShared) && harness.isSymlinkTo(path.join(data, "profiles", bothId, "servers.dat"), srvShared), "both file keys linked")
+    srv.del("/api/profiles/" + bothId)
+    test.assertTrue(os.isFile(optShared) && os.isFile(srvShared), "deleting profile keeps shared files")
+    srv.stop()
+
+    // Rollback & undo when shared dir cannot be created or ln fails
+    var rollback = path.join(work, "rollback")
+    harness.writeTextFile(path.join(rollback, "synced"), "")
+    var srvRb = harness.startServer(rollback, path.join(work, "rb.log"))
+    var rRb = srvRb.post("/api/profiles", {"name": "Eps", "minecraftVersion": "1.21.1", "loader": "vanilla", "synced": ["screenshots"]})
+    test.assertTrue(rRb["status"] == 500 && harness.errCode(rRb) == "internal", "blocked synced dir -> 500")
+    test.assertEqual(profileCount(srvRb), 0, "500 leaves no profile")
+    srvRb.stop()
+
+    var undoDir = path.join(work, "undo")
+    var srvUndo = harness.startServerWith(undoDir, path.join(work, "undo.log"), [], {"PATH": "/nonexistent"})
+    test.assertTrue(srvUndo.started(), "undo server started")
+    var undoId = "" + srvUndo.post("/api/profiles", {"name": "Undo", "minecraftVersion": "1.21.1", "loader": "vanilla"})["body"]["id"]
+    var ug = path.join(undoDir, "profiles", undoId)
+    harness.writeTextFile(path.join(undoDir, "synced", "saves", "Clash", "level.dat"), "shared\n")
+    harness.writeTextFile(path.join(ug, "saves", "Clash", "level.dat"), "clash\n")
+    harness.writeTextFile(path.join(ug, "saves", "Own", "level.dat"), "own\n")
+    var rUndo = srvUndo.patch("/api/profiles/" + undoId, {"synced": ["saves"]})
+    test.assertTrue(rUndo["status"] == 500 && ("" + rUndo["raw"]).contains("cannot link the shared folder 'saves'"), "ln failure -> 500")
+    test.assertEqual(os.readFile(path.join(ug, "saves", "Own", "level.dat")).trim(), "own", "own world restored")
+    test.assertEqual(os.readFile(path.join(ug, "saves", "Clash", "level.dat")).trim(), "clash", "clash world restored")
+    test.assertFalse(os.exists(path.join(ug, ".volt-sync-conflicts")), "conflicts dir cleaned")
+    test.assertFalse(os.exists(path.join(undoDir, "synced", "saves", "Own")), "shared got nothing")
+
+    var fuId = "" + srvUndo.post("/api/profiles", {"name": "File undo", "minecraftVersion": "1.21.1", "loader": "vanilla"})["body"]["id"]
+    var fg = path.join(undoDir, "profiles", fuId)
+    os.writeFile(path.join(fg, "options.txt"), "keep\n")
+    var rFu = srvUndo.patch("/api/profiles/" + fuId, {"synced": ["options"]})
+    test.assertTrue(rFu["status"] == 500 && ("" + rFu["raw"]).contains("cannot link the shared file 'options'"), "file ln failure -> 500")
+    test.assertTrue(os.isFile(path.join(fg, "options.txt")) && os.isSymlink(path.join(fg, "options.txt")) == false && os.readFile(path.join(fg, "options.txt")).trim() == "keep", "file restored on undo")
+    test.assertFalse(os.exists(path.join(undoDir, "synced", "options.txt")), "shared file untouched")
+
+    var rZeta = srvUndo.post("/api/profiles", {"name": "Zeta", "minecraftVersion": "1.21.1", "loader": "vanilla", "synced": ["saves", "config"]})
+    test.assertEqual(rZeta["status"], 500, "create failed link -> 500")
+    srvUndo.stop()
+
+    os.removeAll(work)
+}

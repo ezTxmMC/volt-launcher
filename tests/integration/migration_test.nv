@@ -1,0 +1,247 @@
+package main
+
+import json
+import os
+import path
+import test
+import tests/harness
+
+// Legacy Java-launcher migration integration tests (replaces tests/migration/run.sh & check.py).
+// Fully self-contained: builds synthetic legacy settings + instances fixtures in temp dirs
+// so it runs deterministically everywhere (including CI) without touching ~/.voltlauncher.
+
+method legacySettingsFixture(): map<string, object> {
+    return {
+        "defaultMaxMemoryMb": 12288,
+        "defaultMinMemoryMb": 4096,
+        "curseForgeBridgeUrl": "http://127.0.0.1:9999",
+        "accentColor": "#00b2ff",
+        "maxConcurrentDownloads": 8,
+        "language": "en",
+        "animationsEnabled": true,
+        "uiScale": "default",
+        "openLogsOnLaunch": false,
+        "discordPresence": true,
+        "discordApplicationId": "999999999999999999",
+        "updateRepository": "old/repo",
+        "profileSort": "lastPlayed",
+        "backupBeforePackUpdate": true,
+        "backupsToKeep": 5,
+        "defaultJvmArgs": "",
+        "showFps": false,
+        "javaRuntimes": [],
+        "favouritesFirst": true,
+        "autoUpdate": true,
+        "betaUpdates": false,
+        "hideLauncherOnLaunch": false,
+        "offlineModeAllowed": false
+    }
+}
+
+method buildMainLegacyFixture(string root) {
+    harness.writeJsonFile(path.join(root, "config", "settings.json"), legacySettingsFixture())
+    var instances = [
+        {"name": "Fabulously Optimized - 26.2", "slug": "fabulously-optimized-2", "versionId": "fabric:26.2:0.19.3", "versionType": "fabric", "settings": {}, "totalPlaytimeMs": 138682508, "lastPlayedAt": 1791052432000, "createdAt": 1786015227000, "favourite": false, "groupName": "26.2"},
+        {"name": "26.4-snap2", "slug": "26-4-snap2", "versionId": "26.4-snapshot-2", "versionType": "snapshot", "settings": {}, "totalPlaytimeMs": 0, "lastPlayedAt": 0, "createdAt": 0, "favourite": false, "groupName": ""},
+        {"name": "26.4-snap1", "slug": "26-4-snap1", "versionId": "26.4-snapshot-1", "versionType": "snapshot", "settings": {}, "totalPlaytimeMs": 0, "lastPlayedAt": 0, "createdAt": 0, "favourite": false, "groupName": ""},
+        {"name": "Fabulously Optimized", "slug": "fabulously-optimized", "versionId": "fabric:26.3:0.19.5", "versionType": "fabric", "settings": {}, "totalPlaytimeMs": 0, "lastPlayedAt": 0, "createdAt": 0, "favourite": false, "groupName": ""},
+        {"name": "26.2 vanilla", "slug": "26-2-vanilla", "versionId": "26.2", "versionType": "release", "settings": {}, "totalPlaytimeMs": 0, "lastPlayedAt": 0, "createdAt": 0, "favourite": false, "groupName": "26.2"},
+        {"name": "Techit", "slug": "techit", "versionId": "neoforge:26.1.2:26.1.2.95", "versionType": "neoforge", "settings": {"maxMemoryMb": 8192}, "totalPlaytimeMs": 0, "lastPlayedAt": 0, "createdAt": 0, "favourite": false, "groupName": ""},
+        {"name": "Fabulously Optimized - 1.21.8", "slug": "fabulously-optimized-1-21-8", "versionId": "fabric:1.21.8:0.19.3", "versionType": "fabric", "settings": {}, "totalPlaytimeMs": 0, "lastPlayedAt": 0, "createdAt": 0, "favourite": false, "groupName": ""}
+    ]
+    harness.writeJsonFile(path.join(root, "instances", "instances.json"), {"instances": instances})
+    for (entry in instances) {
+        os.mkdir(path.join(root, "instances", "" + entry["slug"], "game"))
+    }
+    var game = path.join(root, "instances", "fabulously-optimized-2", "game")
+    var fakeBytes = "fake mod jar bytes"
+    var offBytes = "off mod bytes"
+    harness.writeTextFile(path.join(game, "mods", "fake-mod-1.0.jar"), fakeBytes)
+    harness.writeTextFile(path.join(game, "mods", "off-mod-2.0.jar.disabled"), offBytes)
+    harness.writeTextFile(path.join(game, "mods", "changed-mod.jar"), "edited after old launcher")
+    harness.writeTextFile(path.join(game, "mods", "manual.jar"), "copied by hand")
+    harness.writeJsonFile(path.join(root, "instances", "fabulously-optimized-2", "content.json"), {
+        "modpack": {"versionId": "DDDDDDDD", "provider": "modrinth", "name": "Fake Pack", "updatable": true, "iconUrl": "", "projectId": "CCCCCCCC", "sourceFile": "", "versionNumber": "1.0"},
+        "content": [
+            {"contentType": "mods", "fileName": "fake-mod-1.0.jar", "origin": "provider", "provider": "modrinth", "projectId": "AAAAAAAA", "versionId": "BBBBBBBB", "projectName": "Fake Mod", "versionNumber": "1.0.0", "sha1": harness.sha1Hex(fakeBytes), "fileSize": 18, "downloadUrl": "", "iconUrl": "", "requiredDependencies": []},
+            {"contentType": "mods", "fileName": "off-mod-2.0.jar", "origin": "provider", "provider": "modrinth", "projectId": "EEEEEEEE", "versionId": "FFFFFFFF", "projectName": "", "versionNumber": "", "sha1": harness.sha1Hex(offBytes), "fileSize": 13, "downloadUrl": "", "iconUrl": "", "requiredDependencies": []},
+            {"contentType": "mods", "fileName": "changed-mod.jar", "origin": "provider", "provider": "modrinth", "projectId": "GGGGGGGG", "versionId": "HHHHHHHH", "projectName": "Changed", "versionNumber": "", "sha1": harness.repeatText("0", 40), "fileSize": 1, "downloadUrl": "", "iconUrl": "", "requiredDependencies": []},
+            {"contentType": "mods", "fileName": "manual.jar", "origin": "manual", "provider": "", "projectId": "", "versionId": "", "projectName": "", "versionNumber": "", "sha1": "", "fileSize": 0, "downloadUrl": "", "iconUrl": "", "requiredDependencies": []}
+        ]
+    })
+}
+
+method buildEdgeLegacyFixture(string root) {
+    harness.writeJsonFile(path.join(root, "config", "settings.json"), legacySettingsFixture())
+    var instances = [
+        {"name": "Edge Fabric", "slug": "edge-fabric", "versionId": "fabric:1.21.1:0.16.0", "versionType": "fabric", "settings": {"maxMemoryMb": 6144, "minMemoryMb": 1024, "javaPath": "/usr/bin/java", "jvmArgs": "-Xss2M", "wrapperCommand": "gamemoderun", "preLaunchCommand": "echo pre", "postExitCommand": null, "envVars": {"MY_VAR": "1", "9BAD": "x", "OK_2": "yes"}, "fullscreen": true, "hideLauncher": true, "resolutionWidth": 1280, "resolutionHeight": 720, "gameDirectory": null}, "totalPlaytimeMs": 5000, "lastPlayedAt": 1700000000000, "createdAt": 1690000000000, "favourite": true, "groupName": "Edge group"},
+        {"name": "Edge Forge", "slug": "edge-forge", "versionId": "forge:1.20.1:47.2.0", "versionType": "forge", "settings": {"maxMemoryMb": 100}, "totalPlaytimeMs": 0, "lastPlayedAt": 0, "createdAt": 1690000000000, "favourite": false, "groupName": ""},
+        {"name": "Edge Bad", "slug": "edge-bad", "versionId": "weirdloader:1.0:2", "versionType": "x", "settings": {}, "totalPlaytimeMs": 0, "lastPlayedAt": 0, "createdAt": 0, "favourite": false, "groupName": ""},
+        {"name": "Unsafe", "slug": "../escape", "versionId": "1.21", "versionType": "release", "settings": {}, "totalPlaytimeMs": 0, "lastPlayedAt": 0, "createdAt": 0, "favourite": false, "groupName": ""},
+        {"name": "No game folder", "slug": "edge-nogame", "versionId": "1.20.4", "versionType": "release", "settings": {}, "totalPlaytimeMs": 0, "lastPlayedAt": 0, "createdAt": 0, "favourite": false, "groupName": ""}
+    ]
+    harness.writeJsonFile(path.join(root, "instances", "instances.json"), {"instances": instances})
+    var fabric = path.join(root, "instances", "edge-fabric", "game")
+    harness.writeTextFile(path.join(fabric, "mods", "cf-mod-1.0.jar"), "cf mod")
+    harness.writeTextFile(path.join(fabric, "mods", "nosha.jar"), "no sha recorded")
+    harness.writeTextFile(path.join(fabric, "resourcepacks", "pack.zip"), "pack")
+    os.mkdir(path.join(root, "instances", "edge-forge", "game"))
+    os.mkdir(path.join(root, "instances", "edge-bad", "game"))
+    harness.writeJsonFile(path.join(root, "instances", "edge-fabric", "content.json"), {
+        "modpack": {"versionId": "456", "provider": "curseforge", "name": "CF Pack", "updatable": false, "iconUrl": "", "projectId": "123", "sourceFile": "", "versionNumber": "2"},
+        "content": [
+            {"contentType": "mods", "fileName": "cf-mod-1.0.jar", "origin": "provider", "provider": "curseforge", "projectId": "1", "versionId": "2", "projectName": "CF Mod", "versionNumber": "1.0", "sha1": harness.sha1Hex("cf mod")},
+            {"contentType": "resourcepacks", "fileName": "pack.zip", "origin": "provider", "provider": "modrinth", "projectId": "PPPPPPPP", "versionId": "VVVVVVVV", "projectName": "", "versionNumber": "", "sha1": harness.sha1Hex("pack")},
+            {"contentType": "datapacks", "fileName": "dp.zip", "origin": "provider", "provider": "modrinth", "projectId": "D", "versionId": "E", "sha1": harness.repeatText("1", 40)},
+            {"contentType": "mods", "fileName": "../../escape.jar", "origin": "provider", "provider": "modrinth", "projectId": "F", "versionId": "G", "sha1": harness.repeatText("2", 40)},
+            {"contentType": "mods", "fileName": "gone.jar", "origin": "provider", "provider": "modrinth", "projectId": "H", "versionId": "I", "sha1": harness.repeatText("3", 40)},
+            {"contentType": "mods", "fileName": "nosha.jar", "origin": "provider", "provider": "modrinth", "projectId": "J", "versionId": "K", "sha1": ""}
+        ]
+    })
+}
+
+method findByName(array profiles, string name): map<string, object> {
+    for (p in profiles) {
+        if (p["name"] == name) {
+            return p
+        }
+    }
+    return {}
+}
+
+method testMainMigrationDryRunRestartAndUserSettings() {
+    var work = test.tempDir("volt-mig-main")
+    var legacy = path.join(work, "main-legacy")
+    buildMainLegacyFixture(legacy)
+    var before = harness.treeSnapshot(legacy)
+
+    var bin = harness.voltBinary()
+    var dryRes = os.spawn(bin, ["--migration-dry-run", "--data-dir", path.join(work, "main-dry"), "--legacy-dir", legacy])
+    test.assertEqual(dryRes["code"], 0, "dry run exits 0: " + dryRes["stderr"])
+    var dry = json.parse("" + dryRes["stdout"])
+    test.assertTrue(dry["status"] == "done" && dry["dryRun"] == true, "dry run status done & dryRun true")
+    test.assertEqual(dry["profiles"].length(), 7, "dry run maps 7 instances")
+    test.assertEqual(dry["settingsMapped"], 19, "dry run maps 19 settings")
+    test.assertEqual(dry["modSourcesMapped"], 2, "dry run maps 2 mod sources")
+    test.assertTrue(harness.snapshotsEqual(before, harness.treeSnapshot(legacy)), "dry run leaves legacy folder untouched")
+
+    // Run 1: real migration
+    var data = path.join(work, "main-new")
+    var srv = harness.startServerWith(data, path.join(work, "run1.log"), ["--legacy-dir", legacy], {})
+    test.assertTrue(srv.started(), "run 1 server started")
+    var mig = srv.get("/api/migration")["body"]
+    test.assertTrue(mig["status"] == "done" && mig["legacyDir"] == legacy, "GET /api/migration done")
+    test.assertEqual(mig["settingsSkipped"].length(), 4, "4 settings skipped (2 fixed + updateRepository + offlineModeAllowed)")
+    test.assertTrue(mig["modSourcesMapped"] == 2 && mig["modSourcesSkipped"] == 2, "2 mod sources mapped, 2 skipped")
+
+    var profiles = srv.get("/api/profiles")["body"]
+    test.assertEqual(profiles.length(), 7, "7 profiles migrated")
+    var techit = findByName(profiles, "Techit")
+    test.assertTrue(techit["memoryMb"] == 8192 && techit["loader"] == "neoforge" && techit["loaderVersion"] == "26.1.2.95", "Techit mapped")
+    var fo2 = findByName(profiles, "Fabulously Optimized - 26.2")
+    test.assertTrue(fo2["totalPlaytimeMs"] == 138682508 && fo2["lastPlayed"] == "2026-10-03T18:33:52Z" && fo2["createdAt"] == "2026-08-06T11:20:27Z", "playtime & timestamps carried over")
+    test.assertEqual(fo2["gameDirectory"], path.join(legacy, "instances", "fabulously-optimized-2", "game"), "uses legacy game folder in place")
+    test.assertEqual(fo2["source"]["projectId"], "CCCCCCCC", "modpack source carried over")
+
+    var settings = srv.get("/api/settings")["body"]
+    test.assertTrue(settings["memoryMb"] == 12288 && settings["minMemoryMb"] == 4096 && settings["language"] == "en" && settings["downloadThreads"] == 8, "settings mapped")
+    test.assertTrue(settings["bridgeUrl"] == "https://bridge.volt-launcher.app" && settings["discordApplicationId"] == "1490544471962685530", "fixed settings kept")
+
+    var cachePath = path.join(legacy, "instances", "fabulously-optimized-2", "game", ".volt", "mods.json")
+    test.assertTrue(os.isFile(cachePath), "mod cache written in legacy game dir")
+    srv.stop()
+
+    var afterRun1 = harness.treeSnapshot(legacy)
+    test.assertEqual(harness.snapshotChangedOrRemoved(before, afterRun1).length(), 0, "no legacy file modified or removed")
+    var added = harness.snapshotAdded(before, afterRun1)
+    test.assertEqual(json.stringify(added), "[\"instances/fabulously-optimized-2/game/.volt/mods.json\"]", "only mod cache added")
+
+    // Run 2 (restart): idempotent
+    var firstState = os.readFile(path.join(data, "migration.json"))
+    srv = harness.startServerWith(data, path.join(work, "run2.log"), ["--legacy-dir", legacy], {})
+    test.assertEqual(srv.get("/api/profiles")["body"].length(), 7, "restart keeps 7 profiles")
+    srv.stop()
+    test.assertEqual(os.readFile(path.join(data, "migration.json")), firstState, "migration.json unchanged on restart")
+    test.assertTrue(harness.snapshotsEqual(afterRun1, harness.treeSnapshot(legacy)), "legacy folder unchanged on restart")
+
+    // User-changed settings kept
+    var userData = path.join(work, "main-user")
+    harness.writeJsonFile(path.join(userData, "settings.json"), {"memoryMb": 2048, "language": "de", "showFps": true})
+    srv = harness.startServerWith(userData, path.join(work, "user.log"), ["--legacy-dir", legacy], {})
+    var us = srv.get("/api/settings")["body"]
+    test.assertTrue(us["memoryMb"] == 2048 && us["language"] == "en" && us["showFps"] == true, "changed settings preserved, default filled")
+    srv.stop()
+
+    // No legacy data -> status none, POST 405
+    var emptyLeg = path.join(work, "empty-leg")
+    var emptyData = path.join(work, "empty-data")
+    os.mkdir(emptyLeg)
+    srv = harness.startServerWith(emptyData, path.join(work, "empty.log"), ["--legacy-dir", emptyLeg], {})
+    test.assertEqual(json.stringify(srv.get("/api/migration")["body"]), "{\"status\":\"none\"}", "no legacy data -> none")
+    test.assertEqual(srv.post("/api/migration", {})["status"], 405, "POST /api/migration -> 405")
+    srv.stop()
+    test.assertFalse(os.exists(path.join(emptyData, "migration.json")), "no migration.json written")
+
+    // Dry-run refuses legacy dir as --data-dir
+    var refuseRes = os.spawn(bin, ["--migration-dry-run", "--data-dir", legacy, "--legacy-dir", legacy])
+    test.assertEqual(refuseRes["code"], 2, "dry run refuses legacy dir as --data-dir")
+
+    os.removeAll(work)
+}
+
+method testEdgeCasesRetryAndBrokenFiles() {
+    var work = test.tempDir("volt-mig-edge")
+    var legacy = path.join(work, "edge")
+    buildEdgeLegacyFixture(legacy)
+    var data = path.join(work, "edge-new")
+
+    var srv = harness.startServerWith(data, path.join(work, "e1.log"), ["--legacy-dir", legacy], {})
+    var mig = srv.get("/api/migration")["body"]
+    test.assertEqual(mig["status"], "partial", "edge status partial")
+    test.assertEqual(mig["profiles"].length(), 5, "five profile entries")
+    var profiles = srv.get("/api/profiles")["body"]
+    test.assertEqual(profiles.length(), 3, "three succeeded, two failed")
+
+    var fab = findByName(profiles, "Edge Fabric")
+    test.assertTrue(fab["loader"] == "fabric" && fab["loaderVersion"] == "0.16.0" && fab["memoryMb"] == 6144 && fab["wrapperCommand"] == "gamemoderun" && fab["fullscreen"] == true && fab["favourite"] == true, "Edge Fabric fully mapped")
+    test.assertEqual(json.stringify(fab["envVars"]), "{\"MY_VAR\":\"1\",\"OK_2\":\"yes\"}", "invalid env var dropped")
+    test.assertEqual(fab["source"]["provider"], "curseforge", "CurseForge pack source mapped")
+
+    var forge = findByName(profiles, "Edge Forge")
+    test.assertTrue(forge["loader"] == "forge" && forge["memoryMb"] == null, "memory < 256 not mapped")
+    var nogame = findByName(profiles, "No game folder")
+    test.assertTrue(nogame["gameDirectory"] == null, "missing game folder uses managed dir")
+    test.assertTrue(os.isFile(path.join(legacy, "instances", "edge-fabric", "game", ".volt", "resourcepacks.json")), "resourcepacks cache written")
+    srv.stop()
+
+    // Fix edge-bad loader and retry
+    var listPath = path.join(legacy, "instances", "instances.json")
+    var doc = json.parse(os.readFile(listPath))
+    for (entry in doc["instances"]) {
+        if (entry["slug"] == "edge-bad") {
+            entry["versionId"] = "1.20.1"
+        }
+    }
+    harness.writeJsonFile(listPath, doc)
+    srv = harness.startServerWith(data, path.join(work, "e2.log"), ["--legacy-dir", legacy], {})
+    test.assertEqual(srv.get("/api/profiles")["body"].length(), 4, "retried edge-bad migrated on restart")
+    srv.stop()
+
+    // Broken migration.json
+    var brokenState = path.join(work, "broken-state")
+    harness.writeTextFile(path.join(brokenState, "migration.json"), "{ not json")
+    srv = harness.startServerWith(brokenState, path.join(work, "bs.log"), ["--legacy-dir", legacy], {})
+    test.assertEqual(json.stringify(srv.get("/api/migration")["body"]), "{\"status\":\"unreadable\"}", "unreadable migration.json reported")
+    test.assertEqual(srv.get("/api/profiles")["body"].length(), 0, "unreadable state creates no profiles")
+    srv.stop()
+
+    // Broken instances.json
+    var brokenLeg = path.join(work, "broken-list")
+    harness.writeTextFile(path.join(brokenLeg, "instances", "instances.json"), "{ not json")
+    srv = harness.startServerWith(path.join(work, "broken-list-new"), path.join(work, "bl.log"), ["--legacy-dir", brokenLeg], {})
+    test.assertEqual(srv.get("/api/migration")["body"]["status"], "partial", "broken instances.json partial")
+    test.assertEqual(srv.get("/api/profiles")["body"].length(), 0, "broken instances.json creates no profiles")
+    srv.stop()
+
+    os.removeAll(work)
+}

@@ -1,0 +1,8 @@
+project "github.com/ezTxmMC/volt-launcher/volt-bridge"
+version "0.3.0"
+main "src/main.nv"
+output "volt-bridge"
+novus "0.1.0-pre.alpha.11"
+identifier "de.eztxm.voltbridge"
+author "ezTxmMC"
+description "Authenticated CurseForge API proxy for VoltLauncher"

@@ -6,7 +6,7 @@ import os
 import thread
 import src/providers/common
 
-// CurseForge, through the launcher's bridge (bridge/, setting "bridgeUrl").
+// CurseForge, through the launcher's bridge (volt-bridge/, setting "bridgeUrl").
 // The bridge holds the API key and mirrors CurseForge's own routes, plus
 // GET /health and GET /v1/files/:fileId.
 
@@ -36,7 +36,7 @@ method cfHeaders(): map<string, string> {
 
 method cfHealthStatus(string url, integer statusCode, string body): map<string, object> {
     if (statusCode != 200) {
-        return {"ok": false, "message": "The CurseForge bridge is not reachable at " + url + ". Start it with 'npm start' in bridge/."}
+        return {"ok": false, "message": "The CurseForge bridge is not reachable at " + url + ". Start it with 'novusc run' in volt-bridge/."}
     }
     var parsed = json.tryParse(body)
     if (common.jbool(parsed, "ok") && common.jbool(parsed, "curseforge")) {

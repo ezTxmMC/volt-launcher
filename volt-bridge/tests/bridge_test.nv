@@ -1,0 +1,496 @@
+package main
+
+import bytes
+import crypto
+import http
+import json
+import net
+import os
+import path
+import test
+import thread
+import zlib
+import src/config
+import src/curseforge
+import src/routes
+import src/server
+
+// Pure-Novus unit and end-to-end test suite for the standalone CurseForge bridge.
+// Uses an in-process loopback mock CurseForge upstream server (zero external network).
+
+var mockStop = false
+var mockLock = thread.mutex()
+var mockHits = {}
+var mockLastHeaders = {}
+var mockLastQuery = ""
+
+method freePort(): integer {
+    var attempt = 0
+    while (attempt < 64) {
+        var rnd = crypto.random(2)
+        var port = 22000 + ((bytes.u8(rnd, 0) * 256 + bytes.u8(rnd, 1)) % 35000)
+        var sock = net.listen("127.0.0.1", port)
+        if (sock >= 0 && net.ok()) {
+            net.close(sock)
+            return port
+        }
+        attempt = attempt + 1
+    }
+    return 39123
+}
+
+method sendAll(integer client, string data) {
+    var total = bytes.size(data)
+    var sent = 0
+    while (sent < total) {
+        net.pollWrite([client], 2000)
+        var written = net.send(client, bytes.slice(data, sent, total))
+        if (written <= 0) {
+            return
+        }
+        sent = sent + written
+    }
+}
+
+method mockSendJson(integer client, integer status, object body) {
+    var payload = json.stringify(body)
+    var head = "HTTP/1.1 " + status + " Status\r\nContent-Type: application/json\r\nContent-Length: " +
+        bytes.size(payload) + "\r\nConnection: close\r\n\r\n"
+    sendAll(client, head + payload)
+}
+
+method recordMockHit(string routeKey, map<string, string> headers, string target) {
+    sync (mockLock) {
+        var prev = 0
+        if (mockHits.has(routeKey)) {
+            prev = mockHits[routeKey]
+        }
+        mockHits[routeKey] = prev + 1
+        mockLastHeaders = headers
+        mockLastQuery = target
+    }
+}
+
+method getMockHits(string routeKey): integer {
+    var count = 0
+    sync (mockLock) {
+        if (mockHits.has(routeKey)) {
+            count = mockHits[routeKey]
+        }
+    }
+    return count
+}
+
+method resetMockState() {
+    sync (mockLock) {
+        mockHits = {}
+        mockLastHeaders = {}
+        mockLastQuery = ""
+    }
+}
+
+method readMockRequest(integer client): map<string, object> {
+    var chunks = []
+    var deadline = os.monotonic() + 3.0
+    while (os.monotonic() < deadline) {
+        var ready = net.poll([client], 200)
+        if (ready.length() == 0) {
+            continue
+        }
+        var data = net.recv(client, 65536)
+        if (bytes.size(data) == 0) {
+            break
+        }
+        chunks.append(data)
+        var parsed = server.parseRequest(bytes.join(chunks))
+        if (parsed["state"] != "incomplete") {
+            return parsed
+        }
+    }
+    return {"state": "closed"}
+}
+
+method handleMockUpstream(integer client) {
+    var req = readMockRequest(client)
+    if (req["state"] != "ok") {
+        net.close(client)
+        return
+    }
+    var verb = "" + req["verb"]
+    var pathname = "" + req["pathname"]
+    var headers = req["headers"]
+    var rawBody = "" + req["body"]
+    var query = req["query"]
+    var target = pathname
+    var qParts = []
+    for (qKey in query) {
+        qParts.append(qKey + "=" + query[qKey])
+    }
+    if (qParts.length() > 0) {
+        target = target + "?" + qParts.join("&")
+    }
+    recordMockHit(verb + " " + pathname, headers, target)
+
+    var apiKey = ""
+    if (headers.has("x-api-key")) {
+        apiKey = headers["x-api-key"]
+    }
+    if (apiKey == "BAD-403-KEY") {
+        mockSendJson(client, 403, {"error": "forbidden"})
+        net.close(client)
+        return
+    }
+    if (apiKey == "BAD-401-KEY") {
+        mockSendJson(client, 401, {"error": "unauthorized"})
+        net.close(client)
+        return
+    }
+    if (apiKey == "RATE-429-KEY") {
+        mockSendJson(client, 429, {"error": "too many requests"})
+        net.close(client)
+        return
+    }
+    if (verb == "GET" && pathname == "/v1/games/432") {
+        mockSendJson(client, 200, {"data": {"id": 432, "name": "Minecraft"}})
+        net.close(client)
+        return
+    }
+    if (verb == "GET" && pathname == "/v1/mods/search") {
+        mockSendJson(client, 200, {
+            "data": [{"id": 394468, "name": "Sodium"}],
+            "pagination": {"totalCount": 1},
+            "echoQuery": query
+        })
+        net.close(client)
+        return
+    }
+    if (verb == "GET" && pathname == "/v1/categories") {
+        mockSendJson(client, 200, {"data": [{"id": 406, "name": "World Gen"}], "echoQuery": query})
+        net.close(client)
+        return
+    }
+    if (verb == "POST" && pathname == "/v1/mods/files") {
+        var parsedBody = json.parse(rawBody)
+        var ids = parsedBody["fileIds"]
+        if (ids.length() == 1 && ids[0] == 9999) {
+            mockSendJson(client, 200, {"data": []})
+            net.close(client)
+            return
+        }
+        var files = []
+        for (fid in ids) {
+            files.append({"id": fid, "fileName": "mod-" + fid + ".jar"})
+        }
+        mockSendJson(client, 200, {"data": files})
+        net.close(client)
+        return
+    }
+    if (verb == "POST" && pathname == "/v1/fingerprints") {
+        var fpBody = json.parse(rawBody)
+        mockSendJson(client, 200, {"data": {"exactMatches": [{"id": 238222, "fingerprints": fpBody["fingerprints"]}]}})
+        net.close(client)
+        return
+    }
+    if (verb == "POST" && pathname == "/v1/mods") {
+        var modBody = json.parse(rawBody)
+        var mods = []
+        for (mid in modBody["modIds"]) {
+            mods.append({"id": mid, "name": "Mod " + mid})
+        }
+        mockSendJson(client, 200, {"data": mods})
+        net.close(client)
+        return
+    }
+    if (verb == "GET" && pathname == "/v1/mods/238222") {
+        mockSendJson(client, 200, {"data": {"id": 238222, "name": "JEI"}})
+        net.close(client)
+        return
+    }
+    if (verb == "GET" && pathname == "/v1/mods/238222/description") {
+        mockSendJson(client, 200, {"data": "<p>Just Enough Items</p>"})
+        net.close(client)
+        return
+    }
+    if (verb == "GET" && pathname == "/v1/mods/555555") {
+        mockSendJson(client, 200, {"data": {"id": 555555, "name": "NoDescMod"}})
+        net.close(client)
+        return
+    }
+    if (verb == "GET" && pathname == "/v1/mods/555555/description") {
+        mockSendJson(client, 404, {"error": "no description"})
+        net.close(client)
+        return
+    }
+    if (verb == "GET" && pathname == "/v1/mods/238222/files") {
+        mockSendJson(client, 200, {"data": [{"id": 4201, "fileName": "jei.jar"}], "echoQuery": query})
+        net.close(client)
+        return
+    }
+    if (verb == "GET" && pathname == "/v1/mods/238222/files/4201") {
+        mockSendJson(client, 200, {"data": {"id": 4201, "fileName": "jei.jar"}})
+        net.close(client)
+        return
+    }
+    mockSendJson(client, 404, {"error": "mock not found: " + pathname})
+    net.close(client)
+}
+
+method runMockUpstream(integer listener) {
+    while (mockStop == false) {
+        var ready = net.poll([listener], 50)
+        if (ready.length() == 0) {
+            continue
+        }
+        var client = net.accept(listener)
+        if (client >= 0) {
+            handleMockUpstream(client)
+        }
+    }
+    net.close(listener)
+}
+
+method testConfigDotEnvAndKeyNormalization() {
+    test.assertEqual(config.normalizeKey("  'abc123'  "), "abc123", "strips single quotes and spaces")
+    test.assertEqual(config.normalizeKey("\"xyz789\"\r\n"), "xyz789", "strips double quotes and CRLF")
+    test.assertEqual(config.normalizeKey(""), "", "empty key stays empty")
+
+    var parsed = config.parseDotEnv(
+        "# comment line\n" +
+        "\n" +
+        "CURSEFORGE_API_KEY=\"$2a$10$abcdef1234567890\"\n" +
+        "export HOST=0.0.0.0\n" +
+        "PORT=9090 # inline comment\n" +
+        "CACHE_TTL_SECONDS='60'\n"
+    )
+    test.assertEqual(parsed["CURSEFORGE_API_KEY"], "$2a$10$abcdef1234567890", "parsed quoted key")
+    test.assertEqual(parsed["HOST"], "0.0.0.0", "parsed export prefix")
+    test.assertEqual(parsed["PORT"], "9090", "stripped inline comment")
+    test.assertEqual(parsed["CACHE_TTL_SECONDS"], "60", "parsed single-quoted int")
+
+    var work = test.tempDir("volt-bridge-cfg")
+    var envPath = path.join(work, ".env")
+    os.writeFile(envPath, "CURSEFORGE_API_KEY='abcd1234efgh5678'\nPORT=9111\nCURSEFORGE_API_URL=https://example.test///\nWORKERS=8\n")
+    var cfg = config.loadConfig(envPath, "", 0)
+    test.assertTrue(config.hasApiKey(cfg), "hasApiKey true when loaded from .env")
+    test.assertEqual(cfg["port"], 9111, "PORT loaded from .env")
+    test.assertEqual("" + cfg["upstream"], "https://example.test", "trailing slashes trimmed from upstream")
+    test.assertEqual(cfg["workers"], 8, "WORKERS loaded from .env")
+    test.assertEqual(config.apiKeyFingerprint(cfg), "abcd…5678 (16 chars)", "fingerprint masks middle")
+
+    var overridden = config.loadConfig(envPath, "127.0.0.2", 9222)
+    test.assertEqual("" + overridden["host"], "127.0.0.2", "CLI host overrides .env")
+    test.assertEqual(overridden["port"], 9222, "CLI port overrides .env")
+    test.assertEqual(config.apiKeyFingerprint({"apiKey": ""}), "none", "empty key fingerprint is none")
+    os.removeAll(work)
+}
+
+method testCacheHitExpiryAndBoundedEviction() {
+    curseforge.cacheClear()
+    curseforge.cacheWrite("k1", {"v": 1}, 5000)
+    var hit = curseforge.cacheRead("k1")
+    test.assertTrue(hit != null && hit["v"] == 1, "cache returns stored value")
+
+    curseforge.cacheWrite("short", {"v": 2}, 40)
+    os.sleep(70)
+    test.assertTrue(curseforge.cacheRead("short") == null, "expired cache entry returns null")
+
+    curseforge.cacheClear()
+    var i = 0
+    while (i < 520) {
+        curseforge.cacheWrite("item-" + i, i, 60000)
+        i = i + 1
+    }
+    test.assertEqual(curseforge.cacheSize(), 500, "cache bounded to 500 entries")
+    test.assertTrue(curseforge.cacheRead("item-0") == null, "oldest entry evicted")
+    test.assertEqual(curseforge.cacheRead("item-519"), 519, "newest entry retained")
+    curseforge.cacheClear()
+}
+
+method testHttpParsingCorsAndGzip() {
+    var okGet = server.parseRequest("GET /v1/mods/search?gameId=432&searchFilter=a+b%20c HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    test.assertEqual("" + okGet["state"], "ok", "valid GET parsed")
+    test.assertEqual("" + okGet["verb"], "GET", "verb GET")
+    test.assertEqual(okGet["query"]["searchFilter"], "a b c", "query decoded + and %20")
+
+    test.assertEqual("" + server.parseRequest("GET /health HTTP/1.1\r\nHost: x")["state"], "incomplete", "incomplete request detected")
+    test.assertEqual(server.parseRequest("BADLINE\r\n\r\n")["status"], 400, "malformed request line -> 400")
+    test.assertEqual(server.parseRequest("POST /v1/mods HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")["status"], 400, "chunked body -> 400")
+    test.assertEqual(server.parseRequest("POST /v1/mods HTTP/1.1\r\nContent-Length: 2000000\r\n\r\n")["status"], 413, "body > 1MiB -> 413")
+
+    var wildCfg = {"allowedOrigins": "*"}
+    test.assertEqual(server.resolveCorsOrigin(wildCfg, {"origin": "https://app.test"}), "https://app.test", "wildcard reflects origin")
+    test.assertEqual(server.resolveCorsOrigin(wildCfg, {}), "*", "wildcard without origin returns *")
+
+    var listCfg = {"allowedOrigins": "https://a.test, https://b.test"}
+    test.assertEqual(server.resolveCorsOrigin(listCfg, {"origin": "https://b.test"}), "https://b.test", "allowlist matches listed origin")
+    test.assertEqual(server.resolveCorsOrigin(listCfg, {"origin": "https://evil.test"}), "", "allowlist blocks unlisted origin")
+
+    var preflight = server.preflightResponse(listCfg, {"origin": "https://a.test"})
+    test.assertContains(preflight, "204 No Content", "preflight status 204")
+    test.assertContains(preflight, "Access-Control-Allow-Origin: https://a.test", "preflight CORS origin")
+
+    var bigItems = []
+    var i = 0
+    while (i < 60) {
+        bigItems.append({"id": i, "name": "Repeated Mod Name For Compression " + i})
+        i = i + 1
+    }
+    var gzResp = server.jsonResponse(wildCfg, {"accept-encoding": "gzip, deflate"}, 200, {"data": bigItems})
+    var splitAt = bytes.indexOf(gzResp, "\r\n\r\n", 0)
+    var headPart = bytes.slice(gzResp, 0, splitAt)
+    var bodyPart = bytes.slice(gzResp, splitAt + 4, bytes.size(gzResp))
+    test.assertContains(headPart, "Content-Encoding: gzip", "large response gzipped")
+    var unpacked = zlib.gunzip(bodyPart)
+    test.assertFalse(zlib.failed(), "gzip response decompresses cleanly")
+    test.assertEqual(json.parse(unpacked)["data"].length(), 60, "decompressed JSON matches payload")
+}
+
+method testBridgeRoutesAndLiveProcessAgainstMockUpstream() {
+    var mockPort = freePort()
+    var listener = net.listen("127.0.0.1", mockPort)
+    test.assertTrue(listener >= 0, "mock CurseForge upstream listening")
+    mockStop = false
+    resetMockState()
+    var mockTask = thread runMockUpstream(listener)
+
+    var baseCfg = {
+        "host": "127.0.0.1",
+        "port": 0,
+        "apiKey": "VALID-MOCK-KEY-123456",
+        "upstream": "http://127.0.0.1:" + mockPort,
+        "cacheTtlMs": 60000,
+        "requestTimeoutMs": 5000,
+        "allowedOrigins": "*",
+        "userAgent": "VoltLauncher-Bridge-Test/0.3.0",
+        "workers": 4
+    }
+    curseforge.cacheClear()
+
+    // 1. /health with valid key
+    var rHealth = routes.handleRequest(baseCfg, "GET", ["health"], {}, "")
+    test.assertEqual(rHealth["status"], 200, "GET /health -> 200")
+    test.assertEqual(rHealth["body"]["ok"], true, "health ok true")
+    test.assertEqual(rHealth["body"]["service"], "volt-curseforge-bridge", "health service name")
+    test.assertEqual(rHealth["body"]["curseforge"], true, "health curseforge true")
+    test.assertFalse(rHealth["body"].has("reason"), "health omits reason when ok")
+    sync (mockLock) {
+        test.assertEqual(mockLastHeaders["x-api-key"], "VALID-MOCK-KEY-123456", "upstream received x-api-key")
+        test.assertEqual(mockLastHeaders["user-agent"], "VoltLauncher-Bridge-Test/0.3.0", "upstream received custom User-Agent")
+    }
+
+    // 2. /v1/mods/search strips unknown params and caches identical calls
+    var rSearch1 = routes.handleRequest(baseCfg, "GET", ["v1", "mods", "search"], {"gameId": "432", "searchFilter": "sodium", "rogue": "drop"}, "")
+    test.assertEqual(rSearch1["status"], 200, "search -> 200")
+    test.assertEqual(rSearch1["body"]["echoQuery"]["gameId"], "432", "search forwarded gameId")
+    test.assertEqual(rSearch1["body"]["echoQuery"]["searchFilter"], "sodium", "search forwarded searchFilter")
+    test.assertFalse(rSearch1["body"]["echoQuery"].has("rogue"), "search stripped unknown param")
+    var hitsBefore = getMockHits("GET /v1/mods/search")
+    var rSearch2 = routes.handleRequest(baseCfg, "GET", ["v1", "mods", "search"], {"gameId": "432", "searchFilter": "sodium"}, "")
+    test.assertEqual(rSearch2["status"], 200, "cached search -> 200")
+    test.assertEqual(getMockHits("GET /v1/mods/search"), hitsBefore, "second search served from TTL cache")
+
+    // 3. /v1/categories
+    var rCat = routes.handleRequest(baseCfg, "GET", ["v1", "categories"], {"gameId": "432", "classId": "6", "extra": "no"}, "")
+    test.assertEqual(rCat["status"], 200, "categories -> 200")
+    test.assertFalse(rCat["body"]["echoQuery"].has("extra"), "categories stripped unknown param")
+
+    // 4. POST bulk endpoints + 400 validation
+    test.assertEqual(routes.handleRequest(baseCfg, "POST", ["v1", "mods", "files"], {}, "{}")["status"], 400, "empty fileIds -> 400")
+    test.assertEqual(routes.handleRequest(baseCfg, "POST", ["v1", "fingerprints"], {}, "{\"fingerprints\":[]}")["status"], 400, "empty fingerprints -> 400")
+    test.assertEqual(routes.handleRequest(baseCfg, "POST", ["v1", "mods"], {}, "not json")["status"], 400, "invalid JSON modIds -> 400")
+
+    var rFiles = routes.handleRequest(baseCfg, "POST", ["v1", "mods", "files"], {}, "{\"fileIds\":[10,20]}")
+    test.assertEqual(rFiles["status"], 200, "POST /v1/mods/files -> 200")
+    test.assertEqual(rFiles["body"]["data"].length(), 2, "bulk files returned 2 entries")
+
+    var rFp = routes.handleRequest(baseCfg, "POST", ["v1", "fingerprints"], {}, "{\"fingerprints\":[123456789]}")
+    test.assertEqual(rFp["status"], 200, "POST /v1/fingerprints -> 200")
+    test.assertEqual(rFp["body"]["data"]["exactMatches"][0]["id"], 238222, "fingerprints returned exact match")
+
+    var rMods = routes.handleRequest(baseCfg, "POST", ["v1", "mods"], {}, "{\"modIds\":[238222]}")
+    test.assertEqual(rMods["status"], 200, "POST /v1/mods -> 200")
+    test.assertEqual(rMods["body"]["data"][0]["name"], "Mod 238222", "bulk mods returned entry")
+
+    // 5. GET /v1/files/:fileId (numeric, missing -> 404, non-numeric -> 400)
+    var rFile = routes.handleRequest(baseCfg, "GET", ["v1", "files", "4201"], {}, "")
+    test.assertEqual(rFile["status"], 200, "GET /v1/files/4201 -> 200")
+    test.assertEqual(rFile["body"]["data"]["fileName"], "mod-4201.jar", "unwrapped single file")
+    test.assertEqual(routes.handleRequest(baseCfg, "GET", ["v1", "files", "9999"], {}, "")["status"], 404, "missing fileId -> 404")
+    test.assertEqual(routes.handleRequest(baseCfg, "GET", ["v1", "files", "abc"], {}, "")["status"], 400, "non-numeric fileId -> 400")
+
+    // 6. GET /v1/mods/:modId/files and /v1/mods/:modId/files/:fileId
+    var rModFiles = routes.handleRequest(baseCfg, "GET", ["v1", "mods", "238222", "files"], {"gameVersion": "1.21.1", "pageSize": "10"}, "")
+    test.assertEqual(rModFiles["status"], 200, "mod files -> 200")
+    test.assertEqual(rModFiles["body"]["echoQuery"]["gameVersion"], "1.21.1", "mod files forwarded gameVersion")
+    var rModFileOne = routes.handleRequest(baseCfg, "GET", ["v1", "mods", "238222", "files", "4201"], {}, "")
+    test.assertEqual(rModFileOne["status"], 200, "single mod file -> 200")
+
+    // 7. GET /v1/mods/:modId inlines descriptionHtml (and tolerates missing description)
+    var rMod = routes.handleRequest(baseCfg, "GET", ["v1", "mods", "238222"], {}, "")
+    test.assertEqual(rMod["status"], 200, "mod detail -> 200")
+    test.assertEqual("" + rMod["body"]["data"]["descriptionHtml"], "<p>Just Enough Items</p>", "descriptionHtml inlined")
+    var rModNoDesc = routes.handleRequest(baseCfg, "GET", ["v1", "mods", "555555"], {}, "")
+    test.assertEqual(rModNoDesc["status"], 200, "missing description does not fail mod detail")
+    test.assertFalse(rModNoDesc["body"]["data"].has("descriptionHtml"), "no descriptionHtml when upstream 404")
+
+    // 8. Error handling: missing key (503), 401, 403, 429, unknown route (404)
+    curseforge.cacheClear()
+    var noKeyCfg = json.parse(json.stringify(baseCfg))
+    noKeyCfg["apiKey"] = ""
+    test.assertEqual(routes.handleRequest(noKeyCfg, "GET", ["v1", "mods", "search"], {}, "")["status"], 503, "missing key -> 503")
+    var noKeyHealth = routes.handleRequest(noKeyCfg, "GET", ["health"], {}, "")
+    test.assertEqual(noKeyHealth["body"]["curseforge"], false, "health without key reports curseforge=false")
+    test.assertEqual("" + noKeyHealth["body"]["reason"], "no-api-key", "health reason no-api-key")
+
+    var key403 = json.parse(json.stringify(baseCfg))
+    key403["apiKey"] = "BAD-403-KEY"
+    var r403 = routes.handleRequest(key403, "GET", ["v1", "mods", "search"], {}, "")
+    test.assertEqual(r403["status"], 403, "403 propagated")
+    test.assertContains("" + r403["body"]["error"], "console.curseforge.com", "403 actionable message")
+
+    var key401 = json.parse(json.stringify(baseCfg))
+    key401["apiKey"] = "BAD-401-KEY"
+    test.assertEqual(routes.handleRequest(key401, "GET", ["v1", "mods", "search"], {}, "")["status"], 401, "401 propagated")
+
+    var key429 = json.parse(json.stringify(baseCfg))
+    key429["apiKey"] = "RATE-429-KEY"
+    test.assertEqual(routes.handleRequest(key429, "GET", ["v1", "mods", "search"], {}, "")["status"], 429, "429 propagated")
+    test.assertEqual(routes.handleRequest(baseCfg, "GET", ["unknown"], {}, "")["status"], 404, "unknown route -> 404")
+
+    // 9. Live HTTP process E2E against built ./volt-bridge (Linux/macOS)
+    var bin = path.join(os.cwd(), "volt-bridge")
+    if (os.platform() != "windows" && os.isFile(bin)) {
+        var bridgePort = freePort()
+        var proc = os.procStart(bin, ["--host", "127.0.0.1", "--port", "" + bridgePort, "--no-startup-check"], {
+            "env": {
+                "CURSEFORGE_API_KEY": "VALID-MOCK-KEY-123456",
+                "CURSEFORGE_API_URL": "http://127.0.0.1:" + mockPort,
+                "WORKERS": "4"
+            }
+        })
+        test.assertTrue(proc >= 0, "volt-bridge process started")
+        var ready = false
+        var deadline = os.monotonic() + 5.0
+        while (os.monotonic() < deadline) {
+            var ping = http.request("GET", "http://127.0.0.1:" + bridgePort + "/health", "", {})
+            if (ping["status"] == 200) {
+                ready = true
+                break
+            }
+            os.sleep(50)
+        }
+        test.assertTrue(ready, "live volt-bridge answered /health 200")
+        var liveMod = http.request("GET", "http://127.0.0.1:" + bridgePort + "/v1/mods/238222", "", {"Origin": "https://volt.test"})
+        test.assertEqual(liveMod["status"], 200, "live GET /v1/mods/238222 -> 200")
+        test.assertEqual("" + json.parse("" + liveMod["body"])["data"]["descriptionHtml"], "<p>Just Enough Items</p>", "live descriptionHtml present")
+        var liveCors = http.request("OPTIONS", "http://127.0.0.1:" + bridgePort + "/v1/mods/search", "", {"Origin": "https://volt.test"})
+        test.assertEqual(liveCors["status"], 204, "live OPTIONS preflight -> 204")
+        os.procSignal(proc, 15)
+        var waitRes = os.procWait(proc, 5000)
+        os.procClose(proc)
+        test.assertEqual(waitRes["code"], 0, "volt-bridge exited cleanly on SIGTERM")
+    }
+
+    mockStop = true
+    thread.joinAll([mockTask])
+}

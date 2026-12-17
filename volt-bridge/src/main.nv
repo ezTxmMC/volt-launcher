@@ -1,0 +1,124 @@
+package main
+
+import io
+import os
+import src/config
+import src/curseforge
+import src/server
+
+// VoltLauncher CurseForge Bridge — standalone native Novus HTTP proxy.
+// Holds the CurseForge developer API key outside the desktop launcher, adds
+// in-memory TTL caching, CORS, gzip compression, and clean error diagnostics.
+
+private final BRIDGE_VERSION = "0.3.0"
+
+define class StartupKeyCheck {
+    private final map<string, object> cfg: get
+
+    method run(): bool {
+        if (config.hasApiKey(cfg) == false) {
+            println "[bridge] No CURSEFORGE_API_KEY found - CurseForge discovery stays disabled."
+            println "[bridge] Put the key in volt-bridge/.env or export CURSEFORGE_API_KEY in your shell."
+            io.flush()
+            return false
+        }
+        println "[bridge] API key loaded: " + config.apiKeyFingerprint(cfg)
+        io.flush()
+        var check = curseforge.checkApiKey(cfg)
+        if (check["ok"] == true) {
+            println "[bridge] CurseForge accepted the key - discovery is ready."
+            io.flush()
+            return true
+        }
+        println "[bridge] CurseForge rejected the key."
+        println "[bridge] " + check["reason"]
+        io.flush()
+        return false
+    }
+}
+
+method printUsage() {
+    println "VoltLauncher CurseForge Bridge v" + BRIDGE_VERSION
+    println ""
+    println "Usage: volt-bridge [options]"
+    println ""
+    println "Options:"
+    println "  --env-file <path>    Load environment variables from a specific .env file"
+    println "  --host <addr>        Bind interface (overrides HOST, default 127.0.0.1)"
+    println "  --port <num>         Listen port (overrides PORT, default 8787)"
+    println "  --no-startup-check   Skip the initial CurseForge API key probe on startup"
+    println "  --version            Print version and exit"
+    println "  --help               Show this help text"
+}
+
+method parseCli(array<string> argv): map<string, object> {
+    var envFile = ""
+    var host = ""
+    var port = 0
+    var startupCheck = true
+    var i = 0
+    while (i < argv.length()) {
+        var arg = argv[i]
+        if (arg == "--help" || arg == "-h") {
+            return {"action": "help"}
+        }
+        if (arg == "--version" || arg == "-v") {
+            return {"action": "version"}
+        }
+        if (arg == "--no-startup-check") {
+            startupCheck = false
+            i = i + 1
+            continue
+        }
+        if (arg == "--env-file" && i + 1 < argv.length()) {
+            envFile = argv[i + 1]
+            i = i + 2
+            continue
+        }
+        if (arg == "--host" && i + 1 < argv.length()) {
+            host = argv[i + 1]
+            i = i + 2
+            continue
+        }
+        if (arg == "--port" && i + 1 < argv.length()) {
+            var rawPort = argv[i + 1]
+            if (config.isDigits(rawPort) == false || parseInt(rawPort) <= 0) {
+                return {"action": "error", "message": "--port requires a positive integer"}
+            }
+            port = parseInt(rawPort)
+            i = i + 2
+            continue
+        }
+        return {"action": "error", "message": "unknown option '" + arg + "'"}
+    }
+    return {
+        "action": "run",
+        "envFile": envFile,
+        "host": host,
+        "port": port,
+        "startupCheck": startupCheck
+    }
+}
+
+method main() {
+    var parsed = parseCli(os.args())
+    var action = "" + parsed["action"]
+    if (action == "help") {
+        printUsage()
+        return
+    }
+    if (action == "version") {
+        println "volt-bridge " + BRIDGE_VERSION
+        return
+    }
+    if (action == "error") {
+        println "[bridge] " + parsed["message"]
+        os.exit(2)
+    }
+    var cfg = config.loadConfig("" + parsed["envFile"], "" + parsed["host"], parsed["port"])
+    var checkTask = StartupKeyCheck(cfg)
+    var code = server.serve(cfg, parsed["startupCheck"], checkTask)
+    if (code != 0) {
+        os.exit(code)
+    }
+}

@@ -1,0 +1,292 @@
+package main
+
+import json
+import os
+import test
+import src/accounts
+import src/core
+import src/launch
+import tests/harness
+
+// Unit tests of quick play parsing, version rules, and command line generation (pure Novus).
+
+define class RequestTask {
+    private object body: get, set
+    method run(): object { return launch.launchQuickPlayRequest(body) }
+}
+
+define class BuildTask {
+    private map<string, object> profile: get, set
+    private map<string, object> install: get, set
+    private map<string, object> quick: get, set
+    method run(): object { return launch.launchBuildCommandQuick(profile, install, "/usr/bin/java", quick) }
+}
+
+define class PlainBuildTask {
+    private map<string, object> profile: get, set
+    private map<string, object> install: get, set
+    method run(): object { return launch.launchBuildCommand(profile, install, "/usr/bin/java") }
+}
+
+define class MetaCheckTask {
+    private map<string, object> meta: get, set
+    private map<string, object> quick: get, set
+    method run(): object {
+        launch.launchQuickCheckMeta(meta, quick)
+        return true
+    }
+}
+
+method failureOf(object task): string {
+    var outcome = core.runTrapped(task)
+    if (outcome.failed() == false) {
+        return ""
+    }
+    var decoded = core.decodeFailure(outcome.error())
+    return "" + decoded["status"] + " " + decoded["code"]
+}
+
+method messageOf(object task): string {
+    var outcome = core.runTrapped(task)
+    if (outcome.failed() == false) {
+        return ""
+    }
+    return core.decodeFailure(outcome.error())["message"]
+}
+
+method resultOf(object task): object {
+    return core.runTrapped(task).result()
+}
+
+method hasLiteralPlaceholder(array list): bool {
+    for (arg in list) {
+        if (("" + arg).contains("$" + "{")) {
+            return true
+        }
+    }
+    return false
+}
+
+method indexOfArg(array list, string wanted): integer {
+    var i = 0
+    for (arg in list) {
+        if (arg == wanted) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+method ph(string name): string {
+    return "$" + "{" + name + "}"
+}
+
+method fixtureMeta121(): map<string, object> {
+    return {
+        "id": "1.21.1",
+        "type": "release",
+        "mainClass": "net.minecraft.client.main.Main",
+        "arguments": {
+            "jvm": ["-Djava.library.path=" + ph("natives_directory"), "-cp", ph("classpath")],
+            "game": [
+                "--username", ph("auth_player_name"),
+                "--version", ph("version_name"),
+                "--gameDir", ph("game_directory"),
+                "--assetsDir", ph("assets_root"),
+                "--assetIndex", ph("assets_index_name"),
+                "--uuid", ph("auth_uuid"),
+                "--accessToken", ph("auth_access_token"),
+                "--clientId", ph("clientid"),
+                "--xuid", ph("auth_xuid"),
+                "--userType", ph("user_type"),
+                "--versionType", ph("version_type"),
+                {"rules": [{"action": "allow", "features": {"is_demo_user": true}}], "value": "--demo"},
+                {"rules": [{"action": "allow", "features": {"has_custom_resolution": true}}], "value": ["--width", ph("resolution_width"), "--height", ph("resolution_height")]},
+                {"rules": [{"action": "allow", "features": {"has_quick_plays_support": true}}], "value": ["--quickPlayPath", ph("quickPlayPath")]},
+                {"rules": [{"action": "allow", "features": {"is_quick_play_singleplayer": true}}], "value": ["--quickPlaySingleplayer", ph("quickPlaySingleplayer")]},
+                {"rules": [{"action": "allow", "features": {"is_quick_play_multiplayer": true}}], "value": ["--quickPlayMultiplayer", ph("quickPlayMultiplayer")]},
+                {"rules": [{"action": "allow", "features": {"is_quick_play_realms": true}}], "value": ["--quickPlayRealms", ph("quickPlayRealms")]}
+            ]
+        }
+    }
+}
+
+method fixtureMeta116(): map<string, object> {
+    return {
+        "id": "1.16.5",
+        "type": "release",
+        "mainClass": "net.minecraft.client.main.Main",
+        "arguments": {
+            "jvm": ["-Djava.library.path=" + ph("natives_directory"), "-cp", ph("classpath")],
+            "game": [
+                "--username", ph("auth_player_name"),
+                "--version", ph("version_name"),
+                "--gameDir", ph("game_directory"),
+                "--assetsDir", ph("assets_root"),
+                "--assetIndex", ph("assets_index_name"),
+                "--uuid", ph("auth_uuid"),
+                "--accessToken", ph("auth_access_token"),
+                "--clientId", ph("clientid"),
+                "--xuid", ph("auth_xuid"),
+                "--userType", ph("user_type"),
+                "--versionType", ph("version_type"),
+                {"rules": [{"action": "allow", "features": {"has_custom_resolution": true}}], "value": ["--width", ph("resolution_width"), "--height", ph("resolution_height")]}
+            ]
+        }
+    }
+}
+
+method installOf(map<string, object> meta): map<string, object> {
+    return {
+        "versionId": meta["id"],
+        "meta": meta,
+        "classpath": ["/libs/a.jar", "/versions/client.jar"],
+        "assetsDir": "/assets",
+        "assetIndex": "16",
+        "nativesDir": "/natives",
+        "librariesDir": "/libs"
+    }
+}
+
+method fakeMicrosoft(string id, string name): map<string, object> {
+    var now = os.time()
+    return {
+        "type": "microsoft",
+        "id": id,
+        "name": name,
+        "xuid": "2535000000000001",
+        "userHash": "FAKEUHS",
+        "minecraftToken": "FAKEMCTOKEN-" + name,
+        "minecraftExpiresAt": now + 7200,
+        "microsoftToken": "FAKEMSTOKEN-" + name,
+        "microsoftExpiresAt": now + 7200,
+        "microsoftRefresh": "FAKEREFRESH-" + name
+    }
+}
+
+method testServerParsingAndBodyValidation() {
+    var goodServers = ["example.org", "example.org:25565", "[::1]:19132", "[2001:db8::1]", "a-b_c.d:1", "host:65535", "10.0.0.5:8"]
+    for (srv in goodServers) {
+        test.assertTrue(launch.launchParseServer(srv).has("host"), "accept server " + srv)
+    }
+    var badServers = ["", "a b", "a/b", "host:", "host:0", "host:65536", "host:99999", "host:port", "host:-1", ":25565", "a:b:c", "[::1", "[]", "[zz]", "[::1]x", "[::1]:", "host@x", "ho st", "[host]"]
+    for (srv in badServers) {
+        test.assertFalse(launch.launchParseServer(srv).has("host"), "refuse server " + srv)
+    }
+    var longName = harness.repeatText("a", 256)
+    test.assertTrue(launch.launchParseServer(longName.substring(0, 255)).has("host"), "255 chars accepted")
+    test.assertFalse(launch.launchParseServer(longName).has("host"), "256 chars refused")
+    var split = launch.launchParseServer("[::1]:19132")
+    test.assertTrue(split["host"] == "[::1]" && split["port"] == "19132" && split["hasPort"] == true, "IPv6 host + port")
+
+    var refusedBodies = [
+        {"quickPlay": {}},
+        {"quickPlay": {"mode": "realms", "server": "a"}},
+        {"quickPlay": {"mode": 1}},
+        {"quickPlay": "multiplayer"},
+        {"quickPlay": {"mode": "multiplayer"}},
+        {"quickPlay": {"mode": "multiplayer", "server": ""}},
+        {"quickPlay": {"mode": "multiplayer", "server": "a b"}},
+        {"quickPlay": {"mode": "multiplayer", "server": "a/b"}},
+        {"quickPlay": {"mode": "multiplayer", "server": "host:0"}},
+        {"quickPlay": {"mode": "multiplayer", "server": "host:65536"}},
+        {"quickPlay": {"mode": "multiplayer", "server": "host:port"}},
+        {"quickPlay": {"mode": "singleplayer"}},
+        {"quickPlay": {"mode": "singleplayer", "world": ""}},
+        {"quickPlay": {"mode": "singleplayer", "world": "   "}},
+        {"quickPlay": {"mode": "singleplayer", "world": "."}},
+        {"quickPlay": {"mode": "singleplayer", "world": ".."}},
+        {"quickPlay": {"mode": "singleplayer", "world": "a/b"}},
+        {"quickPlay": {"mode": "singleplayer", "world": "a\\b"}},
+        {"quickPlay": {"mode": "singleplayer", "world": "x..y"}},
+        {"quickPlay": {"mode": "singleplayer", "world": 7}}
+    ]
+    for (body in refusedBodies) {
+        test.assertEqual(failureOf(RequestTask{body = body}), "400 bad_request", "invalid body refused")
+    }
+    test.assertContains(messageOf(RequestTask{body = {"quickPlay": {"mode": "multiplayer"}}}), "quickPlay.server", "message names field")
+
+    var acceptedMulti = resultOf(RequestTask{body = {"quickPlay": {"mode": "multiplayer", "server": "example.org:25565"}}})
+    test.assertTrue(acceptedMulti["mode"] == "multiplayer" && acceptedMulti["server"] == "example.org:25565", "multiplayer kept")
+    var acceptedSingle = resultOf(RequestTask{body = {"quickPlay": {"mode": "singleplayer", "world": "My World"}}})
+    test.assertTrue(acceptedSingle["mode"] == "singleplayer" && acceptedSingle["world"] == "My World", "singleplayer kept")
+    test.assertFalse(resultOf(RequestTask{body = core.none()}).has("mode"), "no body -> no quickPlay")
+    test.assertFalse(resultOf(RequestTask{body = {"other": 1}}).has("mode"), "no quickPlay key")
+    test.assertFalse(resultOf(RequestTask{body = {"quickPlay": core.none()}}).has("mode"), "quickPlay null")
+    test.assertFalse(resultOf(RequestTask{body = [1]}).has("mode"), "non-map body")
+}
+
+method testVersionRulesAndCommandBuild() {
+    var dataDir = test.tempDir("volt-qp-unit")
+    core.init(dataDir, false)
+    accounts.acChange("save-microsoft", {"entry": fakeMicrosoft("0123abcd-0000-4000-8000-00000000f00d", "QuickPlay"), "select": true})
+
+    var meta121 = fixtureMeta121()
+    var meta116 = fixtureMeta116()
+    var profile = {"id": "a1b2c3d4e5f6", "name": "Quick", "memoryMb": core.none(), "jvmArgs": ""}
+    var install121 = installOf(meta121)
+    var install116 = installOf(meta116)
+
+    test.assertEqual(launch.launchQuickByVersion("1.21.1"), "yes", "1.21.1 quickPlay")
+    test.assertEqual(launch.launchQuickByVersion("1.20"), "yes", "1.20 quickPlay")
+    test.assertEqual(launch.launchQuickByVersion("1.19.4"), "no", "1.19.4 no quickPlay")
+    test.assertEqual(launch.launchQuickByVersion("1.16.5"), "no", "1.16.5 no quickPlay")
+    test.assertEqual(launch.launchQuickByVersion("23w14a"), "yes", "23w14a quickPlay")
+    test.assertEqual(launch.launchQuickByVersion("23w13a"), "no", "23w13a no quickPlay")
+    test.assertEqual(launch.launchQuickByVersion("22w45a"), "no", "22w45a no quickPlay")
+    test.assertEqual(launch.launchQuickByVersion("b1.7.3"), "", "b1.7.3 deferred to meta")
+    test.assertEqual(launch.launchQuickByVersion(core.none()), "", "null version deferred")
+    test.assertTrue(launch.launchMetaQuickPlay(meta121), "1.21.1 meta has quickPlay")
+    test.assertFalse(launch.launchMetaQuickPlay(meta116), "1.16.5 meta no quickPlay")
+
+    var multi121 = {"mode": "multiplayer", "server": "play.example.net:19132"}
+    var single121 = {"mode": "singleplayer", "world": "My World"}
+    var cmd121 = resultOf(BuildTask{profile = profile, install = install121, quick = multi121})
+    var mpAt = indexOfArg(cmd121, "--quickPlayMultiplayer")
+    test.assertTrue(mpAt >= 0 && cmd121[mpAt + 1] == "play.example.net:19132", "1.21.1 --quickPlayMultiplayer")
+    var pathAt = indexOfArg(cmd121, "--quickPlayPath")
+    test.assertTrue(pathAt >= 0 && ("" + cmd121[pathAt + 1]).contains("quickPlay") && ("" + cmd121[pathAt + 1]).endsWith("quickplay.json"), "1.21.1 --quickPlayPath")
+    test.assertTrue(indexOfArg(cmd121, "--quickPlaySingleplayer") < 0, "no singleplayer arg")
+    test.assertTrue(indexOfArg(cmd121, "--server") < 0, "no --server on 1.21.1")
+    test.assertTrue(indexOfArg(cmd121, "--quickPlayRealms") < 0, "no realms arg")
+    test.assertFalse(hasLiteralPlaceholder(cmd121), "no literal placeholders left")
+    test.assertTrue(mpAt > indexOfArg(cmd121, "--xuid"), "quickPlay args after game args")
+    test.assertContains(launch.launchMaskedCommand(cmd121), "--quickPlayMultiplayer play.example.net:19132", "masked command shows server")
+    test.assertEqual(launch.launchQuickLabel(multi121), "multiplayer play.example.net:19132", "log label")
+
+    var cmd121s = resultOf(BuildTask{profile = profile, install = install121, quick = single121})
+    var spAt = indexOfArg(cmd121s, "--quickPlaySingleplayer")
+    test.assertTrue(spAt >= 0 && cmd121s[spAt + 1] == "My World", "1.21.1 --quickPlaySingleplayer")
+    test.assertTrue(indexOfArg(cmd121s, "--quickPlayMultiplayer") < 0 && indexOfArg(cmd121s, "--server") < 0, "no multiplayer args")
+    test.assertFalse(hasLiteralPlaceholder(cmd121s), "no literal placeholders singleplayer")
+    test.assertEqual(launch.launchQuickLabel(single121), "singleplayer My World", "singleplayer label")
+    test.assertEqual(failureOf(MetaCheckTask{meta = meta121, quick = single121}), "", "meta check passes 1.21.1")
+
+    var plain121 = resultOf(PlainBuildTask{profile = profile, install = install121})
+    var empty121 = resultOf(BuildTask{profile = profile, install = install121, quick = {}})
+    test.assertTrue(indexOfArg(plain121, "--quickPlayMultiplayer") < 0 && indexOfArg(plain121, "--quickPlaySingleplayer") < 0 && indexOfArg(plain121, "--quickPlayPath") < 0, "plain 1.21.1 no quickPlay")
+    test.assertFalse(hasLiteralPlaceholder(plain121), "plain 1.21.1 no placeholders")
+    test.assertEqual(json.stringify(plain121), json.stringify(empty121), "plain == empty quickPlay")
+
+    var cmd116 = resultOf(BuildTask{profile = profile, install = install116, quick = {"mode": "multiplayer", "server": "mc.example.org"}})
+    test.assertEndsWith(cmd116.join(" "), "--server mc.example.org --port 25565", "1.16.5 default port 25565")
+    test.assertTrue(indexOfArg(cmd116, "--server") > indexOfArg(cmd116, "--xuid"), "1.16.5 server after xuid")
+    test.assertTrue(indexOfArg(cmd116, "--quickPlayMultiplayer") < 0 && indexOfArg(cmd116, "--quickPlayPath") < 0, "1.16.5 no quickPlay args")
+    test.assertFalse(hasLiteralPlaceholder(cmd116), "1.16.5 no placeholders")
+    var cmd116p = resultOf(BuildTask{profile = profile, install = install116, quick = {"mode": "multiplayer", "server": "mc.example.org:19132"}})
+    test.assertEndsWith(cmd116p.join(" "), "--server mc.example.org --port 19132", "1.16.5 custom port")
+    var cmd116v6 = resultOf(BuildTask{profile = profile, install = install116, quick = {"mode": "multiplayer", "server": "[::1]:25566"}})
+    test.assertEndsWith(cmd116v6.join(" "), "--server [::1] --port 25566", "1.16.5 IPv6 brackets")
+    var fsProfile = {"id": "a1b2c3d4e5f6", "name": "Quick", "memoryMb": core.none(), "jvmArgs": "", "fullscreen": true}
+    var cmd116f = resultOf(BuildTask{profile = fsProfile, install = install116, quick = {"mode": "multiplayer", "server": "mc.example.org"}})
+    test.assertEndsWith(cmd116f.join(" "), "--server mc.example.org --port 25565 --fullscreen", "1.16.5 --fullscreen stays last")
+    var plain116 = resultOf(PlainBuildTask{profile = profile, install = install116})
+    test.assertTrue(indexOfArg(plain116, "--server") < 0 && indexOfArg(plain116, "--port") < 0, "plain 1.16.5 no server args")
+
+    test.assertEqual(failureOf(MetaCheckTask{meta = meta116, quick = single121}), "422 unsupported", "1.16.5 singleplayer refused 422")
+    test.assertContains(messageOf(MetaCheckTask{meta = meta116, quick = single121}), "cannot open a world from the command line", "1.16.5 refusal message")
+    test.assertEqual(failureOf(BuildTask{profile = profile, install = install116, quick = single121}), "422 unsupported", "1.16.5 build refused 422")
+
+    os.removeAll(dataDir)
+}

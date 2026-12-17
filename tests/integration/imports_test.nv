@@ -1,0 +1,351 @@
+package main
+
+import json
+import os
+import path
+import test
+import tests/harness
+
+// Launcher import endpoints integration tests (replaces tests/imports/run.sh, fixtures.py & check.py).
+// Builds fixtures for all 10 launchers in a temporary VOLT_IMPORT_HOME, verifies scan, refusals,
+// symlink isolation, 41 GiB size guard, batch import, source immutability, and no-sqlite3 fallback.
+
+method writeJar(string filePath, string tag) {
+    harness.writeTextFile(filePath, harness.repeatText(tag + "\n", 200))
+}
+
+method createSqliteFixture(string dbPath, string sql): bool {
+    os.mkdir(path.dirname(dbPath))
+    var res = os.spawn("sqlite3", [dbPath, sql])
+    return res["code"] == 0
+}
+
+method buildImportFixtures(string homeDir, string outsideDir, bool withSqlite) {
+    harness.writeTextFile(path.join(outsideDir, "secret.jar"), "SECRET-OUTSIDE-FILE\n")
+
+    // Prism Launcher
+    var prism = path.join(homeDir, ".local", "share", "PrismLauncher", "instances")
+    var fabric = path.join(prism, "Fabric Survival")
+    harness.writeTextFile(path.join(fabric, "instance.cfg"),
+        "name=Fabric Survival\niconKey=default\nOverrideJavaArgs=true\nJvmArgs=-Xss1M\n" +
+        "OverrideJavaLocation=true\nJavaPath=/opt/java/bin/java\nOverrideMemory=true\n" +
+        "MinMemAlloc=512\nMaxMemAlloc=4096\n")
+    harness.writeJsonFile(path.join(fabric, "mmc-pack.json"), {
+        "formatVersion": 1,
+        "components": [
+            {"uid": "net.minecraft", "version": "1.21.1", "important": true},
+            {"uid": "net.fabricmc.intermediary", "version": "1.21.1"},
+            {"uid": "net.fabricmc.fabric-loader", "version": "0.16.5"},
+            {"uid": "org.lwjgl3", "version": "3.3.3"}
+        ]
+    })
+    writeJar(path.join(fabric, "minecraft", "mods", "sodium.jar"), "sodium")
+    harness.writeTextFile(path.join(fabric, "minecraft", "config", "options.toml"), "fov = 90\n")
+    harness.writeTextFile(path.join(fabric, "minecraft", "saves", "World1", "level.dat"), harness.repeatText("level", 50))
+    harness.makeSymlink(path.join(outsideDir, "secret.jar"), path.join(fabric, "minecraft", "mods", "link.jar"))
+
+    var vanillaCopy = path.join(prism, "Vanilla Copy")
+    harness.writeTextFile(path.join(vanillaCopy, "instance.cfg"), "name=Vanilla Copy\n")
+    harness.writeJsonFile(path.join(vanillaCopy, "mmc-pack.json"), {
+        "formatVersion": 1,
+        "components": [{"uid": "net.minecraft", "version": "1.20.4"}]
+    })
+    harness.writeTextFile(path.join(vanillaCopy, ".minecraft", "options.txt"), "lang:en_us\n")
+
+    // ATLauncher
+    var atl = path.join(homeDir, ".local", "share", "ATLauncher", "instances", "Atm")
+    harness.writeJsonFile(path.join(atl, "instance.json"), {
+        "uuid": "atm-1",
+        "id": "1.20.1",
+        "launcher": {
+            "name": "All The Mods",
+            "loaderVersion": {"version": "47.3.0", "rawVersion": "forge-47.3.0", "recommended": true, "type": "forge"},
+            "javaArguments": "-Xmx4G",
+            "javaPath": null,
+            "maximumMemory": 4096
+        }
+    })
+    writeJar(path.join(atl, "mods", "atm.jar"), "atm")
+
+    // GDLauncher (new + old format)
+    var gd = path.join(homeDir, ".config", "gdlauncher_next", "instances", "GD Test")
+    harness.writeJsonFile(path.join(gd, "config.json"), {
+        "loader": {"loaderType": "fabric", "mcVersion": "1.19.4", "loaderVersion": "0.14.22"},
+        "javaArgs": "-Xmx2G",
+        "customJavaPath": "/opt/jdk/bin/java",
+        "javaMemory": 2048,
+        "mods": []
+    })
+    writeJar(path.join(gd, "mods", "gd.jar"), "gd")
+
+    var gdOld = path.join(homeDir, ".config", "gdlauncher_next", "instances", "GD Old")
+    harness.writeJsonFile(path.join(gdOld, "config.json"), {
+        "modloader": ["forge", "1.12.2", "14.23.5.2859", 0, 0, "curse"],
+        "javaArgs": "-Xmx1G"
+    })
+
+    // FTB App (NeoForge + Quilt + 41 GiB sparse file)
+    var ftb = path.join(homeDir, ".ftba", "instances")
+    harness.writeJsonFile(path.join(ftb, "ftb skies", "instance.json"), {
+        "uuid": "ftb-1",
+        "name": "FTB Skies",
+        "mcVersion": "1.21.1",
+        "modLoader": "NeoForge",
+        "jvmArgs": "-XX:+UseG1GC",
+        "embeddedJre": false,
+        "jrePath": "/usr/lib/jvm/java-21/bin/java",
+        "memory": 6144
+    })
+    writeJar(path.join(ftb, "ftb skies", "mods", "ftb.jar"), "ftb")
+    harness.writeJsonFile(path.join(ftb, "quilt pack", "instance.json"), {
+        "uuid": "ftb-2",
+        "name": "Quilt Pack",
+        "mcVersion": "1.20.1",
+        "modLoader": "quilt"
+    })
+    harness.writeJsonFile(path.join(ftb, "huge", "instance.json"), {
+        "uuid": "ftb-3",
+        "name": "Huge",
+        "mcVersion": "1.20.1",
+        "modLoader": "fabric"
+    })
+    os.mkdir(path.join(ftb, "huge", "mods"))
+    os.spawn("truncate", ["-s", "41G", path.join(ftb, "huge", "mods", "huge.bin")])
+
+    // HMCL + Vanilla launcher
+    var mc = path.join(homeDir, ".minecraft")
+    harness.writeJsonFile(path.join(mc, "versions", "hmcl-1.21", "hmcl-1.21.json"), {"id": "hmcl-1.21"})
+    harness.writeJsonFile(path.join(mc, "versions", "hmcl-1.21", ".hmcl", "config", "instance-game-settings.json"), {
+        "javaType": "custom",
+        "customJavaPath": "/opt/java/bin/java",
+        "jvmOptions": "-Xms1G"
+    })
+    harness.writeJsonFile(path.join(mc, "versions", "1.21.1", "1.21.1.json"), {"id": "1.21.1"})
+
+    var vanillaGame = path.join(homeDir, "vanilla-game")
+    harness.writeTextFile(path.join(vanillaGame, "options.txt"), "fov:70\n")
+    harness.writeTextFile(path.join(vanillaGame, "saves", "Survival", "level.dat"), harness.repeatText("vanilla", 30))
+    harness.writeJsonFile(path.join(mc, "launcher_profiles.json"), {
+        "profiles": {
+            "vanilla-1": {"name": "Vanilla 1.20.6", "type": "custom", "lastVersionId": "1.20.6", "gameDir": vanillaGame, "javaArgs": "-Xmx2G", "javaDir": "/usr/bin/java"},
+            "shared": {"name": "Shared", "type": "custom", "lastVersionId": "1.20.6"},
+            "fabric": {"name": "Fabric Loader", "type": "custom", "lastVersionId": "fabric-loader-0.16.5-1.20.6"}
+        },
+        "authenticationDatabase": {"account": {"accessToken": "SECRET-TOKEN-XYZ"}},
+        "clientToken": "SECRET-CLIENT-TOKEN"
+    })
+
+    // CurseForge App
+    var cf = path.join(homeDir, "curseforge", "minecraft", "Instances", "CF Pack")
+    harness.writeJsonFile(path.join(cf, "minecraftinstance.json"), {
+        "name": "CF Pack",
+        "gameVersion": "1.20.1",
+        "baseModLoader": {"name": "forge-47.2.0", "minecraftVersion": "1.20.1"},
+        "javaArgsOverride": "-Xmx3G",
+        "isMemoryOverride": true,
+        "allocatedMemory": 3072
+    })
+    writeJar(path.join(cf, "mods", "cf.jar"), "cf")
+
+    // Modrinth App & NoRisk Client (SQLite)
+    if (withSqlite) {
+        var mrRoot = path.join(homeDir, ".local", "share", "ModrinthApp")
+        createSqliteFixture(path.join(mrRoot, "app.db"),
+            "PRAGMA journal_mode=WAL;" +
+            "CREATE TABLE instances (id INTEGER PRIMARY KEY, path TEXT UNIQUE, name TEXT, applied_content_set_id INTEGER);" +
+            "CREATE TABLE instance_content_sets (id INTEGER PRIMARY KEY, game_version TEXT, loader TEXT, loader_version TEXT);" +
+            "INSERT INTO instance_content_sets VALUES (1, '1.20.4', 'fabric', '0.15.11');" +
+            "INSERT INTO instances VALUES (1, 'mr pack', 'Modrinth Pack', 1);")
+        writeJar(path.join(mrRoot, "profiles", "mr pack", "mods", "mr.jar"), "mr")
+
+        var nrRoot = path.join(homeDir, ".local", "share", "NoRiskClientV3")
+        var nrSettings = "{\"java_path\":\"/opt/java/bin/java\",\"use_custom_java_path\":true,\"memory\":{\"min\":512,\"max\":3072},\"custom_jvm_args\":\"-Dtest=1\"}"
+        createSqliteFixture(path.join(nrRoot, "meta", "app.db"),
+            "PRAGMA journal_mode=WAL;" +
+            "CREATE TABLE profiles (id TEXT PRIMARY KEY, name TEXT, path TEXT, game_version TEXT, loader TEXT, loader_version TEXT, settings TEXT, use_shared_minecraft_folder INTEGER);" +
+            "INSERT INTO profiles VALUES ('p1', 'NoRisk One', 'norisk-one', '1.21.4', 'neoforge', '21.4.1', '" + nrSettings + "', 0);")
+        writeJar(path.join(nrRoot, "profiles", "norisk-one", "mods", "nr.jar"), "nr")
+    }
+}
+
+method findLauncher(map<string, object> scan, string id): map<string, object> {
+    for (entry in scan["launchers"]) {
+        if (entry["id"] == id) {
+            return entry
+        }
+    }
+    return {}
+}
+
+method findProfile(map<string, object> scan, string launcherId, string name): map<string, object> {
+    var l = findLauncher(scan, launcherId)
+    if (l.has("profiles") == false) {
+        return {}
+    }
+    for (p in l["profiles"]) {
+        if (p["name"] == name) {
+            return p
+        }
+    }
+    return {}
+}
+
+method findVoltProfile(object srv, string name): map<string, object> {
+    var resp = srv.get("/api/profiles")
+    for (p in resp["body"]) {
+        if (p["name"] == name) {
+            return p
+        }
+    }
+    return {}
+}
+
+method testLauncherImportsAndNoSqliteFallback() {
+    if (os.platform() != "linux") {
+        test.skip("Linux launcher layout fixtures run on Linux")
+        return
+    }
+    var hasSqlite = os.hasCommand("sqlite3")
+    var work = test.tempDir("volt-imports")
+    var homeDir = path.join(work, "home")
+    var outsideDir = path.join(work, "outside")
+    var dataDir = path.join(work, "data")
+    os.mkdir(homeDir)
+    os.mkdir(outsideDir)
+    buildImportFixtures(homeDir, outsideDir, hasSqlite)
+
+    var srv = harness.startServerWith(dataDir, path.join(work, "main.log"), ["--enable-test-routes"], {"VOLT_IMPORT_HOME": homeDir})
+    test.assertTrue(srv.started(), "imports backend started")
+
+    var prismBefore = harness.treeSnapshot(path.join(homeDir, ".local", "share", "PrismLauncher"))
+    var rScan = srv.get("/api/imports/scan")
+    test.assertEqual(rScan["status"], 200, "GET /api/imports/scan -> 200")
+    var scan = rScan["body"]
+    test.assertFalse(("" + rScan["raw"]).contains("SECRET-TOKEN-XYZ") || ("" + rScan["raw"]).contains("SECRET-CLIENT-TOKEN"), "no secret leaked in scan")
+
+    var ids = []
+    for (entry in scan["launchers"]) {
+        ids.append(entry["id"])
+    }
+    test.assertEqual(json.stringify(ids), "[\"prism\",\"multimc\",\"atlauncher\",\"gdlauncher\",\"ftb\",\"hmcl\",\"vanilla\",\"curseforge\",\"modrinth\",\"norisk\"]", "ten launchers in order")
+    test.assertEqual(findLauncher(scan, "multimc")["status"], "none", "multimc none")
+
+    var fab = findProfile(scan, "prism", "Fabric Survival")
+    test.assertTrue(fab["minecraftVersion"] == "1.21.1" && fab["loader"] == "fabric" && fab["loaderVersion"] == "0.16.5" && fab["importable"] == true, "prism Fabric Survival mapped")
+    var vc = findProfile(scan, "prism", "Vanilla Copy")
+    test.assertTrue(vc["loader"] == "vanilla" && vc["minecraftVersion"] == "1.20.4" && vc["importable"] == true, "prism Vanilla Copy mapped")
+    var atl = findProfile(scan, "atlauncher", "All The Mods")
+    test.assertTrue(atl["minecraftVersion"] == "1.20.1" && atl["loader"] == "forge" && atl["loaderVersion"] == "47.3.0", "atlauncher mapped")
+    var gd = findProfile(scan, "gdlauncher", "GD Test")
+    test.assertTrue(gd["minecraftVersion"] == "1.19.4" && gd["loader"] == "fabric" && gd["loaderVersion"] == "0.14.22", "gdlauncher mapped")
+    var gdOld = findProfile(scan, "gdlauncher", "GD Old")
+    test.assertTrue(gdOld["loader"] == "forge" && gdOld["loaderVersion"] == "14.23.5.2859" && gdOld["minecraftVersion"] == "1.12.2", "gdlauncher old format mapped")
+    var ftb = findProfile(scan, "ftb", "FTB Skies")
+    test.assertTrue(ftb["loader"] == "neoforge" && ftb["minecraftVersion"] == "1.21.1", "ftb NeoForge mapped")
+    var quilt = findProfile(scan, "ftb", "Quilt Pack")
+    test.assertTrue(quilt["importable"] == false && ("" + quilt["reason"]).contains("quilt"), "ftb quilt refused")
+    var huge = findProfile(scan, "ftb", "Huge")
+    test.assertTrue(huge["sizeBytes"] >= 44023414784, "ftb Huge reports >=41 GiB")
+    var hmcl = findLauncher(scan, "hmcl")
+    test.assertTrue(hmcl["profiles"].length() == 1 && hmcl["profiles"][0]["name"] == "hmcl-1.21" && hmcl["profiles"][0]["importable"] == false, "hmcl refused")
+    var v1 = findProfile(scan, "vanilla", "Vanilla 1.20.6")
+    test.assertTrue(v1["importable"] == true && v1["minecraftVersion"] == "1.20.6" && v1["loader"] == "vanilla", "vanilla 1.20.6 importable")
+    var shared = findProfile(scan, "vanilla", "Shared")
+    test.assertTrue(shared["importable"] == false && ("" + shared["reason"]).contains("shared"), "vanilla shared refused")
+    var cf = findProfile(scan, "curseforge", "CF Pack")
+    test.assertTrue(cf["loader"] == "forge" && cf["loaderVersion"] == "47.2.0" && cf["minecraftVersion"] == "1.20.1", "curseforge mapped")
+
+    if (hasSqlite) {
+        var mp = findProfile(scan, "modrinth", "Modrinth Pack")
+        test.assertTrue(mp["minecraftVersion"] == "1.20.4" && mp["loader"] == "fabric" && mp["loaderVersion"] == "0.15.11", "modrinth sqlite mapped")
+        var np = findProfile(scan, "norisk", "NoRisk One")
+        test.assertTrue(np["minecraftVersion"] == "1.21.4" && np["loader"] == "neoforge" && np["loaderVersion"] == "21.4.1", "norisk sqlite mapped")
+    }
+
+    // Route & refusal validation
+    test.assertEqual(srv.get("/api/imports")["status"], 405, "GET /api/imports -> 405")
+    test.assertEqual(srv.post("/api/imports/scan", {})["status"], 405, "POST /api/imports/scan -> 405")
+    test.assertEqual(srv.get("/api/imports/other")["status"], 404, "GET /api/imports/other -> 404")
+
+    var fabKey = "" + fab["key"]
+    var hugeKey = "" + huge["key"]
+    var quiltKey = "" + quilt["key"]
+    test.assertEqual(srv.post("/api/imports", {"items": [{"launcher": "hmcl", "key": "" + hmcl["profiles"][0]["key"]}]})["status"], 400, "HMCL -> 400")
+    test.assertEqual(srv.post("/api/imports", {"items": [{"launcher": "vanilla", "key": "" + shared["key"]}]})["status"], 400, "shared vanilla -> 400")
+    test.assertEqual(srv.post("/api/imports", {"items": [{"launcher": "ftb", "key": quiltKey}]})["status"], 400, "quilt -> 400")
+    var rHuge = srv.post("/api/imports", {"items": [{"launcher": "ftb", "key": hugeKey}]})
+    test.assertTrue(rHuge["status"] == 409 && harness.errMsg(rHuge).contains("40 GB"), "41 GiB folder -> 409")
+    test.assertEqual(srv.post("/api/imports", {"items": [{"launcher": "prism", "key": "0000000000000000"}]})["status"], 404, "unknown key -> 404")
+    test.assertEqual(srv.post("/api/imports", {"items": [{"launcher": "nope", "key": fabKey}]})["status"], 404, "unknown launcher -> 404")
+    test.assertEqual(srv.post("/api/imports", {"items": [{"launcher": "prism", "key": fabKey}, {"launcher": "ftb", "key": quiltKey}]})["status"], 400, "mixed refusal -> 400")
+    test.assertEqual(srv.post("/api/imports", {"items": [{"launcher": "prism", "key": fabKey}, {"launcher": "prism", "key": fabKey}]})["status"], 400, "duplicate item -> 400")
+    test.assertEqual(srv.post("/api/imports", {})["status"], 400, "missing items -> 400")
+    test.assertEqual(srv.post("/api/imports", {"items": []})["status"], 400, "empty items -> 400")
+    test.assertEqual(srv.post("/api/imports", "not json")["status"], 400, "invalid JSON -> 400")
+    test.assertEqual(srv.get("/api/profiles")["body"].length(), 0, "refusals created no profile")
+
+    // Name clash & symlink isolation
+    srv.post("/api/profiles", {"name": "Fabric Survival", "minecraftVersion": "1.21.1", "loader": "fabric", "loaderVersion": "0.16.5"})
+    var rImp1 = srv.post("/api/imports", {"items": [{"launcher": "prism", "key": fabKey}]})
+    test.assertEqual(rImp1["status"], 202, "import -> 202")
+    var jImp1 = srv.waitJob("" + rImp1["body"]["id"], 30000)
+    test.assertEqual(jImp1["state"], "done", "import job done")
+    var item1 = jImp1["result"]["items"][0]
+    test.assertTrue(item1["result"] == "partial" && item1["copiedFiles"] == 3 && item1["name"] == "Fabric Survival (2)", "partial import skipped symlink & added suffix (2)")
+    var pFab2 = findVoltProfile(srv, "Fabric Survival (2)")
+    test.assertTrue(pFab2["javaPath"] == "/opt/java/bin/java" && pFab2["jvmArgs"] == "-Xss1M", "imported javaPath & jvmArgs")
+    var copiedSnap = harness.treeSnapshot(path.join(dataDir, "profiles", "" + pFab2["id"]))
+    test.assertTrue(copiedSnap.has("mods/sodium.jar") && copiedSnap.has("config/options.toml") && copiedSnap.has("saves/World1/level.dat"), "regular files copied")
+    test.assertFalse(copiedSnap.has("mods/link.jar"), "symlink NOT copied")
+
+    // Batch import of remaining launchers
+    var batch = [
+        {"launcher": "atlauncher", "key": "" + atl["key"]},
+        {"launcher": "gdlauncher", "key": "" + gd["key"]},
+        {"launcher": "ftb", "key": "" + ftb["key"]},
+        {"launcher": "curseforge", "key": "" + cf["key"]},
+        {"launcher": "vanilla", "key": "" + v1["key"]},
+        {"launcher": "prism", "key": "" + vc["key"]}
+    ]
+    if (hasSqlite) {
+        batch.append({"launcher": "modrinth", "key": "" + findProfile(scan, "modrinth", "Modrinth Pack")["key"]})
+        batch.append({"launcher": "norisk", "key": "" + findProfile(scan, "norisk", "NoRisk One")["key"]})
+    }
+    var rBatch = srv.post("/api/imports", {"items": batch})
+    test.assertEqual(rBatch["status"], 202, "batch import -> 202")
+    var jBatch = srv.waitJob("" + rBatch["body"]["id"], 30000)
+    test.assertTrue(jBatch["result"]["done"] == batch.length() && jBatch["result"]["failed"] == 0, "all batch items done")
+
+    var pFtb = findVoltProfile(srv, "FTB Skies")
+    test.assertTrue(pFtb["javaPath"] == "/usr/lib/jvm/java-21/bin/java" && pFtb["jvmArgs"] == "-XX:+UseG1GC", "FTB Java & JVM args imported")
+    var pVan = findVoltProfile(srv, "Vanilla 1.20.6")
+    test.assertFalse(os.exists(path.join(dataDir, "profiles", "" + pVan["id"], "launcher_profiles.json")), "launcher_profiles.json never copied")
+    if (hasSqlite) {
+        var pNr = findVoltProfile(srv, "NoRisk One")
+        test.assertTrue(pNr["memoryMb"] == 3072 && pNr["jvmArgs"] == "-Dtest=1" && pNr["javaPath"] == "/opt/java/bin/java", "NoRisk settings mapped")
+    }
+
+    // Second import of same folder gets (2)
+    var jDup = srv.waitJob("" + srv.post("/api/imports", {"items": [{"launcher": "atlauncher", "key": "" + atl["key"]}]})["body"]["id"], 30000)
+    test.assertEqual(jDup["result"]["items"][0]["name"], "All The Mods (2)", "second import gets suffix (2)")
+
+    // Source immutability check
+    test.assertTrue(harness.snapshotsEqual(prismBefore, harness.treeSnapshot(path.join(homeDir, ".local", "share", "PrismLauncher"))), "source Prism folder byte-identical")
+    srv.stop()
+
+    // No-sqlite3 fallback check
+    if (hasSqlite) {
+        var nobin = path.join(work, "nobin")
+        os.mkdir(nobin)
+        var srvNoSql = harness.startServerWith(path.join(work, "data-nosql"), path.join(work, "nosql.log"), ["--enable-test-routes"], {"VOLT_IMPORT_HOME": homeDir, "PATH": nobin})
+        test.assertTrue(srvNoSql.started(), "nosqlite server started")
+        var scanNoSql = srvNoSql.get("/api/imports/scan")["body"]
+        var mr = findLauncher(scanNoSql, "modrinth")
+        var nr = findLauncher(scanNoSql, "norisk")
+        test.assertTrue(mr["status"] == "unavailable" && mr["reason"] == "sqlite3 is not installed", "modrinth unavailable without sqlite3")
+        test.assertTrue(nr["status"] == "unavailable" && nr["reason"] == "sqlite3 is not installed", "norisk unavailable without sqlite3")
+        srvNoSql.stop()
+    }
+
+    os.removeAll(work)
+}

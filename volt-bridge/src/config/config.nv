@@ -1,0 +1,177 @@
+package config
+
+import os
+import path
+
+// Bridge configuration loaded from .env (when present) and process environment.
+// Process environment variables always take precedence over .env values.
+
+private final DEFAULT_HOST = "127.0.0.1"
+private final DEFAULT_PORT = 8787
+private final DEFAULT_UPSTREAM = "https://api.curseforge.com"
+private final DEFAULT_CACHE_TTL_SECONDS = 300
+private final DEFAULT_REQUEST_TIMEOUT_MS = 20000
+private final DEFAULT_ALLOWED_ORIGINS = "*"
+private final DEFAULT_USER_AGENT = "VoltLauncher-Bridge/0.3.0 (+https://volt-launcher.app)"
+private final DEFAULT_WORKERS = 16
+
+method isDigits(string text): bool {
+    if (text == "") {
+        return false
+    }
+    for (ch in text) {
+        if ("0123456789".contains(ch) == false) {
+            return false
+        }
+    }
+    return true
+}
+
+// Strips wrapping quotes and stray whitespace/newlines from a key or .env value.
+method normalizeKey(string raw): string {
+    var trimmed = raw.trim()
+    if (trimmed.length() >= 2) {
+        var first = trimmed.charAt(0)
+        var last = trimmed.charAt(trimmed.length() - 1)
+        if ((first == "'" && last == "'") || (first == "\"" && last == "\"")) {
+            trimmed = trimmed.substring(1, trimmed.length() - 1).trim()
+        }
+    }
+    return trimmed
+}
+
+method stripInlineComment(string raw): string {
+    var trimmed = raw.trim()
+    if (trimmed.startsWith("'") || trimmed.startsWith("\"")) {
+        return normalizeKey(trimmed)
+    }
+    var hashPos = trimmed.indexOf(" #")
+    if (hashPos >= 0) {
+        return trimmed.substring(0, hashPos).trim()
+    }
+    return trimmed
+}
+
+// Parses a .env file into a key -> value map (ignores comments and blank lines).
+method parseDotEnv(string content): map<string, string> {
+    var values = {}
+    for (rawLine in content.split("\n")) {
+        var line = rawLine.trim()
+        if (line == "" || line.startsWith("#")) {
+            continue
+        }
+        if (line.startsWith("export ")) {
+            line = line.substring(7, line.length()).trim()
+        }
+        var eqPos = line.indexOf("=")
+        if (eqPos <= 0) {
+            continue
+        }
+        var key = line.substring(0, eqPos).trim()
+        var val = stripInlineComment(line.substring(eqPos + 1, line.length()))
+        if (key != "") {
+            values[key] = val
+        }
+    }
+    return values
+}
+
+method loadDotEnvFile(string envPath): map<string, string> {
+    if (envPath != "" && os.isFile(envPath)) {
+        return parseDotEnv(os.readFile(envPath))
+    }
+    var cwdEnv = path.join(os.cwd(), ".env")
+    if (os.isFile(cwdEnv)) {
+        return parseDotEnv(os.readFile(cwdEnv))
+    }
+    var exeEnv = path.join(path.dirname(os.exePath()), ".env")
+    if (os.isFile(exeEnv)) {
+        return parseDotEnv(os.readFile(exeEnv))
+    }
+    return {}
+}
+
+method readValue(map<string, string> dotEnv, string name, string fallback): string {
+    if (os.hasEnv(name)) {
+        var fromEnv = os.env(name)
+        if (fromEnv != "") {
+            return fromEnv
+        }
+    }
+    if (dotEnv.has(name) && dotEnv[name] != "") {
+        return dotEnv[name]
+    }
+    return fallback
+}
+
+method readPositiveInt(map<string, string> dotEnv, string name, integer fallback): integer {
+    var raw = readValue(dotEnv, name, "").trim()
+    if (isDigits(raw) == false || raw.length() > 9) {
+        return fallback
+    }
+    var parsed = parseInt(raw)
+    if (parsed <= 0) {
+        return fallback
+    }
+    return parsed
+}
+
+method trimTrailingSlashes(string url): string {
+    var cleaned = url.trim()
+    while (cleaned.endsWith("/")) {
+        cleaned = cleaned.substring(0, cleaned.length() - 1)
+    }
+    return cleaned
+}
+
+method loadConfig(string envFile, string hostOverride, integer portOverride): map<string, object> {
+    var dotEnv = loadDotEnvFile(envFile)
+    var host = readValue(dotEnv, "HOST", DEFAULT_HOST)
+    if (hostOverride != "") {
+        host = hostOverride
+    }
+    var port = readPositiveInt(dotEnv, "PORT", DEFAULT_PORT)
+    if (portOverride > 0) {
+        port = portOverride
+    }
+    var workers = readPositiveInt(dotEnv, "WORKERS", DEFAULT_WORKERS)
+    if (workers > 128) {
+        workers = 128
+    }
+    var rawKey = readValue(dotEnv, "CURSEFORGE_API_KEY", "")
+    var upstream = trimTrailingSlashes(readValue(dotEnv, "CURSEFORGE_API_URL", DEFAULT_UPSTREAM))
+    var ttlSeconds = readPositiveInt(dotEnv, "CACHE_TTL_SECONDS", DEFAULT_CACHE_TTL_SECONDS)
+    var timeoutMs = readPositiveInt(dotEnv, "REQUEST_TIMEOUT_MS", DEFAULT_REQUEST_TIMEOUT_MS)
+    var origins = readValue(dotEnv, "ALLOWED_ORIGINS", DEFAULT_ALLOWED_ORIGINS)
+    var userAgent = readValue(dotEnv, "BRIDGE_USER_AGENT", DEFAULT_USER_AGENT)
+    return {
+        "host": host,
+        "port": port,
+        "apiKey": normalizeKey(rawKey),
+        "upstream": upstream,
+        "cacheTtlMs": ttlSeconds * 1000,
+        "requestTimeoutMs": timeoutMs,
+        "allowedOrigins": origins,
+        "userAgent": userAgent,
+        "workers": workers
+    }
+}
+
+method hasApiKey(map<string, object> cfg): bool {
+    return ("" + cfg["apiKey"]).length() > 0
+}
+
+// Safe fragment for logs so misread keys are visible without exposing secrets.
+method apiKeyFingerprint(map<string, object> cfg): string {
+    var apiKey = "" + cfg["apiKey"]
+    var keyLen = apiKey.length()
+    if (keyLen == 0) {
+        return "none"
+    }
+    if (keyLen <= 8) {
+        return "**** (" + keyLen + " chars)"
+    }
+    var head = apiKey.substring(0, 4)
+    var tail = apiKey.substring(keyLen - 4, keyLen)
+    return head + "…" + tail + " (" + keyLen + " chars)"
+}

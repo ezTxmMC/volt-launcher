@@ -1,0 +1,441 @@
+package main
+
+import bytes
+import json
+import net
+import os
+import path
+import test
+import thread
+import src/core
+import src/providers
+import src/providers/clients
+import src/providers/common
+import tests/harness
+
+// Unit tests of src/providers (pure Novus: builds ZIP fixtures and serves them over an
+// in-process loopback TCP HTTP server with /redirect/<name> 302 support).
+
+final PAYLOAD_MD5 = "118d37b909395e31dc41ba96d2684c94"
+final PAYLOAD_SHA1 = "3c19cc4c59952e25a3cd12401897adfb96728e67"
+final PAYLOAD_SHA256 = "5018275d6f5a7f3e8433be11876cc4bdf55efdebebd5ffdb6311e4abc1df44b2"
+final PAYLOAD_SHA512 = "4c9bbc5526fdb7ebd3fe4dc74089dca7af7027ef7fce67ecd40350d78c7b6fc93b03d86b8b1b1b225f59d35a96ab6565df15307afb2919ef6fdef7d9a5f5a887"
+
+var fixtureServerStop = false
+
+method sendAll(integer client, string data) {
+    var total = bytes.size(data)
+    var sent = 0
+    while (sent < total) {
+        net.pollWrite([client], 2000)
+        var chunk = bytes.slice(data, sent, total)
+        var written = net.send(client, chunk)
+        if (written <= 0) {
+            return
+        }
+        sent = sent + written
+    }
+}
+
+method serveOneFixtureClient(integer client, string rootDir) {
+    var ready = net.poll([client], 2000)
+    if (ready.length() == 0) {
+        net.close(client)
+        return
+    }
+    var raw = net.recv(client, 4096)
+    var firstLine = raw.split("\n")[0].trim()
+    var parts = firstLine.split(" ")
+    var reqPath = "/"
+    if (parts.length() >= 2) {
+        reqPath = parts[1]
+    }
+    if (reqPath.startsWith("/redirect/")) {
+        var target = "/" + reqPath.substring(10, reqPath.length())
+        sendAll(client, "HTTP/1.1 302 Found\r\nLocation: " + target + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        net.close(client)
+        return
+    }
+    var fileName = reqPath
+    if (fileName.startsWith("/")) {
+        fileName = fileName.substring(1, fileName.length())
+    }
+    var fullPath = path.join(rootDir, fileName)
+    if (fileName != "" && fileName.contains("..") == false && os.isFile(fullPath)) {
+        var body = os.readFile(fullPath)
+        var head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: " +
+            bytes.size(body) + "\r\nConnection: close\r\n\r\n"
+        sendAll(client, head + body)
+        net.close(client)
+        return
+    }
+    sendAll(client, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found")
+    net.close(client)
+}
+
+method runFixtureServer(integer listener, string rootDir) {
+    while (fixtureServerStop == false) {
+        var ready = net.poll([listener], 100)
+        if (ready.length() == 0) {
+            continue
+        }
+        var client = net.accept(listener)
+        if (client >= 0) {
+            serveOneFixtureClient(client, rootDir)
+        }
+    }
+    net.close(listener)
+}
+
+define class DownloadTask {
+    private string url: get, set
+    private string target: get, set
+    private map<string, string> hashes: get, set
+
+    method run(): object {
+        return common.downloadFile(url, target, hashes, {})
+    }
+}
+
+define class DecideTask {
+    private bool hasMods: get, set
+
+    method run(): object {
+        return providers.decideLoader("1.7.10", "", "", hasMods, "test pack")
+    }
+}
+
+define class ZipReadTask {
+    private string file: get, set
+
+    method run(): object {
+        var zip = common.zipOpenFile(file, "crc.zip")
+        return common.zipReadNamed(zip, "file.txt")
+    }
+}
+
+define class PageLimitTask {
+    method run(): object {
+        return clients.pageLimit({"limit": "0"})
+    }
+}
+
+define class UnsafeFileTask {
+    private string rel: get, set
+
+    method run(): object {
+        return providers.recordFileOf(rel)
+    }
+}
+
+define class CfPackTask {
+    private array entries: get, set
+    private map<string, object> resolved: get, set
+    private map<string, object> mods: get, set
+
+    method run(): object {
+        return providers.cfPackFiles(entries, resolved, mods)
+    }
+}
+
+define class PackNameTask {
+    private object body: get, set
+
+    method run(): object {
+        return providers.packInstallName(body)
+    }
+}
+
+method assertJsonEq(string name, object actual, object expected) {
+    test.assertEqual(json.stringify(actual), json.stringify(expected), name)
+}
+
+method buildProviderFixtures(string dir) {
+    harness.writeZip(path.join(dir, "wrapped.zip"), [
+        harness.zipEntry("MyPack/bin/version.json", json.stringify({"id": "1.7.10-Forge10.13.4.1558-1.7.10", "inheritsFrom": "1.7.10"})),
+        harness.zipEntry("MyPack/mods/a.jar", harness.repeatText("jar a", 100)),
+        harness.zipEntry("MyPack/config/a.cfg", "x=1")
+    ])
+    harness.writeZip(path.join(dir, "solder.zip"), [
+        harness.zipEntry("mods/x.jar", harness.repeatText("x", 1000))
+    ])
+    harness.writeZip(path.join(dir, "configonly.zip"), [
+        harness.zipEntry("config/a.cfg", "a"),
+        harness.zipEntry("config/b/c.cfg", "c")
+    ])
+    var nestedJar = harness.buildZip([
+        harness.zipEntry("version.json", json.stringify({"id": "1.7.10-Forge10.13.4.1558-1.7.10", "inheritsFrom": "1.7.10"}))
+    ])
+    harness.writeZip(path.join(dir, "rootclient.zip"), [
+        harness.zipEntry("bin/modpack.jar", nestedJar),
+        harness.zipEntry("mods/m.jar", harness.repeatText("m", 10))
+    ])
+    // Corrupted stored ZIP (1 byte flipped in payload so CRC check must fail)
+    var goodZip = harness.buildZip([
+        harness.zipEntry("file.txt", harness.repeatText("A", 64))
+    ])
+    var at = bytes.indexOf(goodZip, harness.repeatText("A", 64), 0)
+    var badZip = bytes.slice(goodZip, 0, at) + "B" + bytes.slice(goodZip, at + 1, bytes.size(goodZip))
+    os.writeFile(path.join(dir, "crc.zip"), badZip)
+
+    var payload = harness.repeatText("volt-provider-fixture-0123456789\n", 151) + harness.repeatText("X", 17) + "volt"
+    os.writeFile(path.join(dir, "payload.bin"), payload)
+}
+
+method testSafePathsAndForgeIds() {
+    assertJsonEq("safeRelative keeps '..' inside file name", providers.safeRelative("mods/a..b.jar"), "mods/a..b.jar")
+    assertJsonEq("safeRelative strips ./", providers.safeRelative("./mods/x.jar"), "mods/x.jar")
+    assertJsonEq("safeRelative resolves inner ..", providers.safeRelative("config/../mods/x.jar"), "mods/x.jar")
+    assertJsonEq("safeRelative refuses traversal", providers.safeRelative("../x.jar"), "")
+    assertJsonEq("safeRelative refuses deep traversal", providers.safeRelative("mods/../../x"), "")
+    assertJsonEq("safeRelative refuses absolute", providers.safeRelative("/etc/passwd"), "")
+    assertJsonEq("safeRelative refuses drive letters", providers.safeRelative("C:/x"), "")
+
+    assertJsonEq("forge 1.7.10 id", clients.forgeFromVersionId("1.7.10-Forge10.13.4.1558-1.7.10", "1.7.10"), "10.13.4.1558")
+    assertJsonEq("forge 1.12.2 forge1.12.2- id", clients.forgeFromVersionId("1.12.2-forge1.12.2-14.23.5.2860", "1.12.2"), "14.23.5.2860")
+    assertJsonEq("forge 1.12.2 id unknown mc", clients.forgeFromVersionId("1.12.2-forge1.12.2-14.23.5.2860", ""), "14.23.5.2860")
+    assertJsonEq("forge 1.12.2 forge- id", clients.forgeFromVersionId("1.12.2-forge-14.23.5.2860", "1.12.2"), "14.23.5.2860")
+    assertJsonEq("forge 1.6.4 id", clients.forgeFromVersionId("1.6.4-Forge9.11.1.965", "1.6.4"), "9.11.1.965")
+    assertJsonEq("neoforge is not forge", clients.forgeFromVersionId("neoforge-21.1.77", "1.21.1"), "")
+    assertJsonEq("version.json sky pack", clients.loaderFromVersionJson({"id": "1.7.10-Forge10.13.4.1558-1.7.10", "inheritsFrom": "1.7.10"}),
+        {"minecraft": "1.7.10", "loader": "forge", "loaderVersion": "10.13.4.1558"})
+    assertJsonEq("version.json without inheritsFrom", clients.loaderFromVersionJson({"id": "1.6.4-Forge9.11.1.965"}),
+        {"minecraft": "1.6.4", "loader": "forge", "loaderVersion": "9.11.1.965"})
+    assertJsonEq("fabric version.json", clients.loaderFromVersionJson({"id": "fabric-loader-0.15.11-1.21.1", "inheritsFrom": "1.21.1"}),
+        {"minecraft": "1.21.1", "loader": "fabric", "loaderVersion": "0.15.11"})
+    assertJsonEq("Solder forge field", clients.normalizeForgeVersion("1.12.2", "1.12.2-14.23.5.2860"), "14.23.5.2860")
+
+    var withMods = core.runTrapped(DecideTask{hasMods = true})
+    test.assertTrue(withMods.failed() && withMods.error().contains("no mod loader"), "mods without loader fail")
+    var noMods = core.runTrapped(DecideTask{hasMods = false})
+    test.assertTrue(noMods.failed() == false && noMods.result()["loader"] == "vanilla", "no mods and no loader is vanilla")
+}
+
+method testZipsAndDownloads() {
+    var dir = test.tempDir("volt-prov-dl")
+    buildProviderFixtures(dir)
+
+    assertJsonEq("client zip wrapper stripped", providers.technicWrapper(common.zipOpenFile(path.join(dir, "wrapped.zip"), "w")), "MyPack/")
+    assertJsonEq("Solder zip not stripped", providers.technicWrapper(common.zipOpenFile(path.join(dir, "solder.zip"), "s")), "")
+    assertJsonEq("config-only zip not stripped", providers.technicWrapper(common.zipOpenFile(path.join(dir, "configonly.zip"), "c")), "")
+    var wrapped = common.zipOpenFile(path.join(dir, "wrapped.zip"), "w")
+    assertJsonEq("loader from wrapped bin/version.json", providers.technicArchiveLoader(wrapped, "MyPack/")["loaderVersion"], "10.13.4.1558")
+    test.assertTrue(providers.zipHasMods(wrapped, "MyPack/"), "wrapped zip has mods")
+    var rootClient = common.zipOpenFile(path.join(dir, "rootclient.zip"), "r")
+    assertJsonEq("loader from nested bin/modpack.jar", providers.technicArchiveLoader(rootClient, ""),
+        {"minecraft": "1.7.10", "loader": "forge", "loaderVersion": "10.13.4.1558"})
+    var corrupt = core.runTrapped(ZipReadTask{file = path.join(dir, "crc.zip")})
+    test.assertTrue(corrupt.failed() && corrupt.error().contains("CRC"), "CRC mismatch detected")
+
+    var port = harness.freePort()
+    var listener = net.listen("127.0.0.1", port)
+    test.assertTrue(listener >= 0 && net.ok(), "fixture HTTP server listens")
+    fixtureServerStop = false
+    var serverTask = thread runFixtureServer(listener, dir)
+    var base = "http://127.0.0.1:" + port
+
+    var target = path.join(dir, "out", "payload.bin")
+    os.mkdir(path.join(dir, "out"))
+    os.writeFile(target, "")
+    var placeholder = core.runTrapped(DownloadTask{url = base + "/payload.bin", target = target, hashes = {}})
+    test.assertTrue(placeholder.failed() == false && os.fileSize(target) == 5004, "existing placeholder downloaded over")
+    os.writeFile(target, "")
+    var withMd5 = core.runTrapped(DownloadTask{url = base + "/payload.bin", target = target, hashes = {"md5": PAYLOAD_MD5}})
+    test.assertTrue(withMd5.failed() == false && os.fileSize(target) == 5004, "MD5 checked as MD5")
+    var kept = core.runTrapped(DownloadTask{url = base + "/missing.bin", target = target, hashes = {"md5": PAYLOAD_MD5}})
+    test.assertTrue(kept.failed() == false && kept.result() == false, "matching known hash kept")
+    os.remove(target)
+    var badMd5 = core.runTrapped(DownloadTask{url = base + "/payload.bin", target = target, hashes = {"md5": "00000000000000000000000000000000"}})
+    test.assertTrue(badMd5.failed() && badMd5.error().contains("md5 mismatch"), "wrong MD5 fails")
+    test.assertFalse(os.exists(target), "failed download leaves no file")
+    var sha256 = core.runTrapped(DownloadTask{url = base + "/payload.bin", target = target, hashes = {"sha256": PAYLOAD_SHA256}})
+    test.assertFalse(sha256.failed(), "SHA-256 verified")
+    os.remove(target)
+    var sha512 = core.runTrapped(DownloadTask{url = base + "/payload.bin", target = target, hashes = {"sha512": PAYLOAD_SHA512}})
+    test.assertFalse(sha512.failed(), "SHA-512 verified")
+    os.remove(target)
+    var badSha512 = core.runTrapped(DownloadTask{url = base + "/payload.bin", target = target, hashes = {"sha512": PAYLOAD_SHA1}})
+    test.assertTrue(badSha512.failed(), "wrong SHA-512 fails")
+    var redirect = core.runTrapped(DownloadTask{url = base + "/redirect/payload.bin", target = target, hashes = {"sha1": PAYLOAD_SHA1}})
+    test.assertTrue(redirect.failed() == false && os.fileSize(target) == 5004, "redirects followed")
+    var notFound = core.runTrapped(DownloadTask{url = base + "/nope.bin", target = path.join(dir, "out", "nope.bin"), hashes = {}})
+    test.assertTrue(notFound.failed() && notFound.error().contains("HTTP 404"), "HTTP 404 fails with status")
+
+    fixtureServerStop = true
+    thread.joinAll([serverTask])
+    os.removeAll(dir)
+}
+
+method testDiscoveryFiltersAndConnect() {
+    var dir = test.tempDir("volt-prov-meta")
+    buildProviderFixtures(dir)
+
+    assertJsonEq("curseforge sort ids", clients.sortIds("curseforge"), ["relevance", "follows", "updated", "name", "downloads", "newest"])
+    assertJsonEq("technic sort ids", clients.sortIds("technic"), ["relevance", "popular", "downloads", "follows"])
+    assertJsonEq("ftb sort ids", clients.sortIds("ftb"), ["relevance", "downloads", "follows", "updated"])
+    assertJsonEq("modrinth sort ids", clients.sortIds("modrinth"), ["relevance", "downloads", "follows", "newest", "updated"])
+    assertJsonEq("installs is downloads", clients.normalizeSort("ftb", "installs"), "downloads")
+    assertJsonEq("plays is follows", clients.normalizeSort("ftb", "plays"), "follows")
+    assertJsonEq("ftb newest is updated", clients.normalizeSort("ftb", "newest"), "updated")
+    assertJsonEq("technic popular kept", clients.normalizeSort("technic", "popular"), "popular")
+    assertJsonEq("ftb no popular", clients.normalizeSort("ftb", "popular"), "relevance")
+    assertJsonEq("unknown sort is relevance", clients.normalizeSort("technic", "bogus"), "relevance")
+    assertJsonEq("cf relevance", clients.cfSortField("relevance"), 1)
+    assertJsonEq("cf popularity", clients.cfSortField("follows"), 2)
+    assertJsonEq("cf updated", clients.cfSortField("updated"), 3)
+    assertJsonEq("cf name", clients.cfSortField("name"), 4)
+    assertJsonEq("cf downloads", clients.cfSortField("downloads"), 6)
+    assertJsonEq("cf newest", clients.cfSortField("newest"), 11)
+    assertJsonEq("cf name asc", clients.cfSortOrder("name"), "asc")
+    assertJsonEq("cf downloads desc", clients.cfSortOrder("downloads"), "desc")
+    assertJsonEq("one cf category", clients.cfCategoryParam("423"), "&categoryId=423")
+    assertJsonEq("several cf categories", clients.cfCategoryParam("423, 406,423"), "&categoryIds=" + common.urlEncode("[423,406]"))
+    assertJsonEq("modrinth names no cf category", clients.cfCategoryParam("optimization"), "")
+    assertJsonEq("no cf category", clients.cfCategoryParam(""), "")
+    assertJsonEq("rankByIds", clients.rankByIds([{"id": "b"}, {"id": "a"}, {"id": "c"}], ["c", "a", "zzz"]), [{"id": "c"}, {"id": "a"}, {"id": "b"}])
+    test.assertFalse(clients.hasMoreAfter(40, 20, 20), "hasMore false on last page")
+    test.assertTrue(clients.hasMoreAfter(41, 20, 20), "hasMore true before total")
+    var page = clients.searchAnswer(3, [{"id": "a"}], 0, clients.supportsOf("technic"))
+    test.assertTrue(page["hasMore"] == true && page["total"] == 3, "searchAnswer hasMore")
+    test.assertEqual(clients.searchAnswer(0, [], 0, clients.supportsOf("technic"))["hasMore"], false, "empty searchAnswer no hasMore")
+    var technicSupports = clients.supportsOf("technic")
+    test.assertTrue(technicSupports["categories"] == false && technicSupports["loader"] == false, "technic supports no categories/loader")
+    test.assertTrue(technicSupports["gameVersion"] == true && technicSupports["paging"] == true, "technic supports gameVersion/paging")
+    var ftbSupports = clients.supportsOf("ftb")
+    test.assertTrue(ftbSupports["loader"] == true && ftbSupports["categories"] == false, "ftb supports loader not categories")
+    var limitTask = core.runTrapped(PageLimitTask{})
+    test.assertTrue(limitTask.failed() && limitTask.error().contains("'limit'"), "limit 0 refused")
+    assertJsonEq("limit above 50 clamped", clients.pageLimit({"limit": "500"}), 50)
+
+    var technicFilters = providers.providerFilters("technic", "modpack")
+    test.assertTrue(technicFilters.has("kinds") && technicFilters.has("sorts") && technicFilters.has("categories") && technicFilters.has("gameVersions") && technicFilters.has("loaders") && technicFilters.has("supports"), "filters contract keys")
+    assertJsonEq("technic filters kinds", technicFilters["kinds"], ["modpack"])
+    assertJsonEq("technic sort label", common.jstr(common.jarr(technicFilters, "sorts")[0], "label"), "Relevance")
+    assertJsonEq("technic categories empty", technicFilters["categories"], [])
+    assertJsonEq("technic loaders empty", technicFilters["loaders"], [])
+    test.assertEqual(technicFilters["supports"]["categories"], false, "technic no categories")
+    var ftbFilters = providers.providerFilters("ftb", "")
+    assertJsonEq("ftb default kind modpack", ftbFilters["kinds"], ["modpack"])
+    test.assertEqual(ftbFilters["supports"]["gameVersion"], true, "ftb gameVersion support")
+
+    assertJsonEq("download URL encoded", providers.encodeDownloadUrl("https://edge.forgecdn.net/files/2353/142/LongFall Boots [Hard].jar"),
+        "https://edge.forgecdn.net/files/2353/142/LongFall%20Boots%20%5BHard%5D.jar")
+    assertJsonEq("plain URL kept", providers.encodeDownloadUrl("https://cdn.modrinth.com/data/AANobbMI/versions/KIRFiWG4/sodium.jar"),
+        "https://cdn.modrinth.com/data/AANobbMI/versions/KIRFiWG4/sodium.jar")
+    var packSource = providers.packSourceMap("modrinth", "1KVo5zza", "N276l2ON", "Fabulously Optimized")
+    assertJsonEq("packSource keys", packSource, {"provider": "modrinth", "projectId": "1KVo5zza", "versionId": "N276l2ON", "name": "Fabulously Optimized", "kind": "modpack"})
+    assertJsonEq("modrinth fallback source", providers.packFallbackSource(packSource),
+        {"provider": "modrinth", "projectId": "", "versionId": "", "versionNumber": "", "name": "Fabulously Optimized", "kind": "modpack"})
+    var cfPack = providers.packSourceMap("curseforge", "238222", "4201", "Some Pack")
+    assertJsonEq("cf fallback source", providers.packFallbackSource(cfPack),
+        {"provider": "curseforge", "projectId": "238222", "versionId": "", "versionNumber": "", "name": "Some Pack", "kind": "modpack"})
+    var technicPack = providers.packSourceMap("technic", "tc-redux", "3.3.6", "The Classic Pack")
+    assertJsonEq("technic fallback source", providers.packFallbackSource(technicPack),
+        {"provider": "technic", "projectId": "tc-redux", "versionId": "3.3.6", "versionNumber": "3.3.6", "name": "The Classic Pack", "kind": "modpack"})
+    assertJsonEq("modrinth file source", providers.modrinthFileSource({"id": "KIRFiWG4", "project_id": "AANobbMI", "version_number": "mc1.21.1-0.8.12-fabric", "name": "Sodium 0.8.12 for Fabric 1.21.1"}),
+        {"provider": "modrinth", "projectId": "AANobbMI", "versionId": "KIRFiWG4", "versionNumber": "mc1.21.1-0.8.12-fabric", "name": "Sodium 0.8.12 for Fabric 1.21.1"})
+    assertJsonEq("cf file source", providers.cfFileSource({"id": "4201", "projectId": "238222", "versionNumber": "jei-1.20.1-15.0.0.12.jar", "name": "jei-1.20.1-15.0.0.12.jar"}),
+        {"provider": "curseforge", "projectId": "238222", "versionId": "4201", "versionNumber": "jei-1.20.1-15.0.0.12.jar", "name": "jei-1.20.1-15.0.0.12.jar"})
+
+    assertJsonEq("modrinthIndexFiles", providers.modrinthIndexFiles({"files": [
+        {"path": "mods/a.jar", "downloads": ["https://example.invalid/a.jar"], "env": {"client": "required"}},
+        {"path": "mods/server-only.jar", "downloads": ["https://example.invalid/s.jar"], "env": {"client": "unsupported"}},
+        {"path": "mods/nothing.jar", "downloads": []},
+        {"path": "config/options.txt", "downloads": ["https://example.invalid/o.txt"]},
+        {"path": "resourcepacks/pack.zip", "downloads": ["https://example.invalid/p.zip"]},
+        {"path": "mods/a.jar", "downloads": ["https://example.invalid/a.jar"]}
+    ]}), ["mods/a.jar", "resourcepacks/pack.zip"])
+    var cfManifest = {"files": [
+        {"fileID": 100, "projectID": 5, "required": true},
+        {"fileID": 101, "projectID": 5, "required": false},
+        {"fileID": 102, "projectID": 12},
+        {"projectID": 9}
+    ]}
+    test.assertEqual(providers.cfRequiredFiles(cfManifest).length(), 2, "cfRequiredFiles count")
+    var cfResolved = {"100": {"id": 100, "modId": 5, "fileName": "a.jar"}, "102": {"id": 102, "modId": 12, "fileName": "pack.zip"}}
+    var cfMods = {"5": {"id": 5, "classId": 6}, "12": {"id": 12, "classId": 12}}
+    assertJsonEq("cfPackFiles", providers.cfPackFiles(providers.cfRequiredFiles(cfManifest), cfResolved, cfMods), ["mods/a.jar", "resourcepacks/pack.zip"])
+    var cfMissing = core.runTrapped(CfPackTask{entries = providers.cfRequiredFiles(cfManifest), resolved = {}, mods = cfMods})
+    test.assertTrue(cfMissing.failed() && cfMissing.error().contains("|422|unsupported|"), "unresolved cf file -> 422")
+    assertJsonEq("technicClientFiles wrapped", providers.technicClientFiles(common.zipOpenFile(path.join(dir, "wrapped.zip"), "w")), ["mods/a.jar"])
+    assertJsonEq("technicClientFiles root", providers.technicClientFiles(common.zipOpenFile(path.join(dir, "rootclient.zip"), "r")), ["mods/m.jar"])
+    assertJsonEq("ftbReleaseFiles", providers.ftbReleaseFiles({"files": [
+        {"name": "a.jar", "path": "mods", "serveronly": false},
+        {"name": "srv.jar", "path": "mods", "serveronly": true},
+        {"name": "options.txt", "path": ""},
+        {"name": "", "path": "mods"},
+        {"name": "b.zip", "path": "resourcepacks\\"}
+    ]}), ["mods/a.jar", "resourcepacks/b.zip"])
+    var escaping = core.runTrapped(UnsafeFileTask{rel = "../outside.jar"})
+    test.assertTrue(escaping.failed() && escaping.error().contains("|422|unsupported|"), "escaping pack file -> 422")
+
+    var game = path.join(dir, "game-connect")
+    for (rel in ["mods/old.jar", "mods/keep.jar", "mods/user.jar", "config/c.cfg", "saves/World/level.dat"]) {
+        harness.writeTextFile(path.join(game, rel), "x")
+    }
+    assertJsonEq("writePackRecordText", providers.writePackRecordText(game, "v1", ["mods/old.jar", "mods/keep.jar"]), "")
+    var recorded = providers.readPackRecord(game)
+    assertJsonEq("readPackRecord", recorded, {"versionId": "v1", "files": ["mods/old.jar", "mods/keep.jar"]})
+    assertJsonEq("dropStaleFiles", providers.dropStaleFiles(game, recorded["files"], ["mods/keep.jar", "mods/new.jar"]), ["mods/old.jar"])
+    test.assertFalse(os.isFile(path.join(game, "mods", "old.jar")), "removed pack file gone")
+    test.assertTrue(os.isFile(path.join(game, "mods", "keep.jar")) && os.isFile(path.join(game, "mods", "user.jar")) && os.isFile(path.join(game, "config", "c.cfg")) && os.isFile(path.join(game, "saves", "World", "level.dat")), "user files kept")
+    assertJsonEq("removePackRecord", providers.removePackRecord(game), "")
+    test.assertFalse(os.isFile(providers.packRecordFile(game)), "record file gone")
+    assertJsonEq("removePackRecord idempotent", providers.removePackRecord(game), "")
+
+    var releases = [{"id": "v2", "versionNumber": "2.0", "datePublished": "2026-02-01"}, {"id": "v1", "versionNumber": "1.0", "datePublished": "2026-01-01"}]
+    var behind = providers.linkedStatus(providers.packSourceMap("modrinth", "P1", "v1", "Pack"), releases, "")
+    test.assertTrue(behind["linked"] == true && behind["versionNumber"] == "1.0" && behind["updateAvailable"] == true && behind["latestVersionId"] == "v2" && behind["projectId"] == "P1", "behind status")
+    var newest = providers.linkedStatus(providers.packSourceMap("modrinth", "P1", "v2", "Pack"), releases, "")
+    test.assertTrue(newest["updateAvailable"] == false && newest["versionNumber"] == "2.0", "newest status")
+    var technicStatus = providers.linkedStatus(providers.packSourceMap("technic", "tc", "3.3.6", "Pack"), [], "Technic packs cannot be updated yet.")
+    test.assertTrue(technicStatus["versionNumber"] == "3.3.6" && technicStatus["updateAvailable"] == false && technicStatus["reason"] != "", "technic status")
+    test.assertEqual(providers.unlinkedStatus("none")["linked"], false, "unlinked status")
+
+    os.removeAll(dir)
+}
+
+method testHtmlToMarkdownAndPackName() {
+    assertJsonEq("image then heading", common.htmlToMarkdown("<p><img src=\"https://www.bisecthosting.com/a.webp\" alt=\"\"></p><h1 style=\"text-align:center\">The Official Homestead Modpack</h1>"),
+        "![](https://www.bisecthosting.com/a.webp)\n\n# The Official Homestead Modpack")
+    assertJsonEq("heading levels", common.htmlToMarkdown("<h3>Three</h3><h6>Six</h6>"), "### Three\n\n###### Six")
+    assertJsonEq("double encoded linkout", common.htmlToMarkdown("Get it on <a href=\"/linkout?remoteUrl=https%253A%252F%252Fmodrinth.com%252Fmod%252Fx\" target=\"_blank\" rel=\"nofollow\">Tectonic</a>."),
+        "Get it on [Tectonic](https://modrinth.com/mod/x).")
+    assertJsonEq("single encoded linkout", common.htmlToMarkdown("<a href=\"https://www.curseforge.com/linkout?remoteUrl=https%3A%2F%2Fmodrinth.com%2Fmod%2Fx\">Tectonic</a>"),
+        "[Tectonic](https://modrinth.com/mod/x)")
+    assertJsonEq("image inside link", common.htmlToMarkdown("<a href=\"https://x.test/\"><img src=\"https://a.test/b.webp\" alt=\"BisectHosting\"></a>"),
+        "[![BisectHosting](https://a.test/b.webp)](https://x.test/)")
+    assertJsonEq("linkout image", common.htmlToMarkdown("<img src=\"/linkout?remoteUrl=https%3A%2F%2Fexample.com%2Fa\" alt=\"Site\">"), "[Site](https://example.com/a)")
+    assertJsonEq("youtube iframe", common.htmlToMarkdown("<iframe src=\"https://www.youtube.com/embed/AbC-123?feature=oembed\" width=\"560\"></iframe>"),
+        "[Video](https://www.youtube.com/watch?v=AbC-123)")
+    assertJsonEq("other iframes dropped", common.htmlToMarkdown("<p>x</p><iframe src=\"https://example.com/x\"></iframe><p>y</p>"), "x\n\ny")
+    assertJsonEq("nested lists", common.htmlToMarkdown("<ul><li>One</li><li>Two<ul><li>Nested</li></ul></li></ul>"), "- One\n- Two\n  - Nested")
+    assertJsonEq("ordered list", common.htmlToMarkdown("<ol><li>First</li><li>Second</li></ol>"), "1. First\n2. Second")
+    assertJsonEq("entities decoded", common.htmlToMarkdown("<p>Tom &amp; Jerry &lt;3 &quot;hi&quot; it&#39;s&nbsp;here &#x41;</p>"), "Tom & Jerry <3 \"hi\" it's here A")
+    assertJsonEq("emphasis and code", common.htmlToMarkdown("<p><strong>Bold</strong> and <em>it</em> and <code>x</code></p>"), "**Bold** and *it* and `x`")
+    assertJsonEq("inner space leaves mark", common.htmlToMarkdown("<p>a <b>bold </b>c</p>"), "a **bold** c")
+    assertJsonEq("blockquote", common.htmlToMarkdown("<blockquote>Quoted<br>line</blockquote><p>After</p>"), "> Quoted  \n> line\n\nAfter")
+    assertJsonEq("script/style/comments removed", common.htmlToMarkdown("<!-- hidden --><style>p{}</style><script>alert(1)</script><p>Shown</p>"), "Shown")
+    assertJsonEq("block start escaped", common.htmlToMarkdown("<p>&#35; not a heading</p>"), "\\# not a heading")
+    assertJsonEq("tag-like text escaped", common.htmlToMarkdown("<p>&lt;b&gt;bold&lt;/b&gt;</p>"), "\\<b>bold\\</b>")
+    assertJsonEq("unknown tags keep text", common.htmlToMarkdown("<span class=\"x\">Hi</span> <font color=\"red\">there</font>"), "Hi there")
+    assertJsonEq("blank lines collapse", common.htmlToMarkdown("<p>a</p>\n\n\n\n<p>b</p>"), "a\n\nb")
+    assertJsonEq("markdown chars stay", common.htmlToMarkdown("<p>5 * 3 _x_</p>"), "5 * 3 _x_")
+    assertJsonEq("unicode entities", common.htmlToMarkdown("<p>Café &mdash; &#x1F600; ok</p>"), "Café — 😀 ok")
+    assertJsonEq("empty stays empty", common.htmlToMarkdown(""), "")
+    assertJsonEq("empty paragraph stays empty", common.htmlToMarkdown("<p></p><p> </p>"), "")
+
+    assertJsonEq("pack name absent", providers.packInstallName({"provider": "modrinth"}), "")
+    assertJsonEq("pack name null", providers.packInstallName({"name": core.none()}), "")
+    assertJsonEq("pack name trimmed", providers.packInstallName({"name": "  Mein Pack  "}), "Mein Pack")
+    assertJsonEq("pack name 64 chars", providers.packInstallName({"name": harness.repeatText("a", 64)}), harness.repeatText("a", 64))
+    assertJsonEq("pack name chars not bytes", providers.packNameLength("ööa"), 3)
+    var emptyName = core.runTrapped(PackNameTask{body = {"name": "   "}})
+    test.assertTrue(emptyName.failed() && emptyName.error().contains("|400|bad_request|"), "empty pack name -> 400")
+    var longName = core.runTrapped(PackNameTask{body = {"name": harness.repeatText("a", 65)}})
+    test.assertTrue(longName.failed() && longName.error().contains("|400|bad_request|") && longName.error().contains("64"), "65 chars -> 400")
+    var notText = core.runTrapped(PackNameTask{body = {"name": 5}})
+    test.assertTrue(notText.failed() && notText.error().contains("|400|bad_request|"), "number -> 400")
+    var tooManyBytes = core.runTrapped(PackNameTask{body = {"name": harness.repeatText("ö", 64)}})
+    test.assertTrue(tooManyBytes.failed() && tooManyBytes.error().contains("|400|bad_request|"), "100-byte rule applies")
+}

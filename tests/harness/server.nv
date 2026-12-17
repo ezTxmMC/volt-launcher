@@ -1,0 +1,270 @@
+package harness
+
+import bytes
+import crypto
+import http
+import json
+import net
+import os
+import path
+
+// Shared helper to start/stop `./volt-launcher --api-only`, pick a free loopback port,
+// and issue authenticated JSON HTTP requests across Linux, macOS, and Windows.
+
+method voltBinary(): string {
+    var envBin = os.env("VOLT_BIN")
+    if (envBin != "" && os.isFile(envBin)) {
+        return path.absolute(envBin)
+    }
+    var ext = ""
+    if (os.platform() == "windows") {
+        ext = ".exe"
+    }
+    var local = path.join(os.cwd(), "volt-launcher" + ext)
+    if (os.isFile(local)) {
+        return local
+    }
+    var parent = path.join(path.dirname(os.cwd()), "volt-launcher" + ext)
+    if (os.isFile(parent)) {
+        return parent
+    }
+    return local
+}
+
+method freePort(): integer {
+    var attempt = 0
+    while (attempt < 64) {
+        var rnd = crypto.random(2)
+        var port = 20000 + ((bytes.u8(rnd, 0) * 256 + bytes.u8(rnd, 1)) % 39000)
+        var sock = net.listen("127.0.0.1", port)
+        if (sock >= 0 && net.ok()) {
+            net.close(sock)
+            return port
+        }
+        attempt = attempt + 1
+    }
+    return 38917
+}
+
+method randomToken(): string {
+    return crypto.hex(crypto.random(16)).toLower()
+}
+
+method psSingleQuote(string text): string {
+    return "'" + text.replace("'", "''") + "'"
+}
+
+define class TestServer {
+    private final string binary: get
+    private final string dataDir: get
+    private final string token: get
+    private final string logPath: get
+    private integer port: get, set
+    private integer handle: get, set
+    private integer winPid: get, set
+    private bool started: get, set
+
+    construct(string dataDir, string logPath) {
+        this.binary = voltBinary()
+        this.dataDir = dataDir
+        this.token = randomToken()
+        this.logPath = logPath
+        this.port = freePort()
+        this.handle = -1
+        this.winPid = -1
+        this.started = false
+    }
+
+    method baseUrl(): string {
+        return "http://127.0.0.1:" + port
+    }
+
+    method start(array<string> extraArgs, map<string, string> extraEnv): bool {
+        os.mkdir(dataDir)
+        if (logPath != "") {
+            os.mkdir(path.dirname(logPath))
+        }
+        var args = ["--api-only", "--port", "" + port, "--token", token, "--data-dir", dataDir]
+        for (extra in extraArgs) {
+            args.append(extra)
+        }
+        if (os.platform() == "windows") {
+            return startWindows(args, extraEnv)
+        }
+        var opts = {}
+        if (extraEnv.length() > 0) {
+            opts["env"] = extraEnv
+        }
+        if (logPath != "") {
+            opts["stderrPath"] = logPath
+        }
+        handle = os.procStart(binary, args, opts)
+        if (handle < 0) {
+            return false
+        }
+        return waitReady()
+    }
+
+    method startWindows(array<string> args, map<string, string> extraEnv): bool {
+        var psArgs = []
+        for (arg in args) {
+            psArgs.append(psSingleQuote(arg))
+        }
+        var script = "$p = Start-Process -FilePath " + psSingleQuote(binary) +
+            " -ArgumentList @(" + psArgs.join(",") + ") -PassThru -WindowStyle Hidden"
+        if (logPath != "") {
+            script = script + " -RedirectStandardError " + psSingleQuote(logPath)
+        }
+        script = script + "; Write-Output $p.Id"
+        var opts = {}
+        if (extraEnv.length() > 0) {
+            opts["env"] = extraEnv
+        }
+        var res = os.spawnWith("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], opts)
+        if (res["code"] != 0) {
+            return false
+        }
+        var pidText = ("" + res["stdout"]).trim()
+        if (pidText == "") {
+            return false
+        }
+        winPid = parseInt(pidText)
+        return waitReady()
+    }
+
+    method waitReady(): bool {
+        var deadline = os.monotonic() + 15.0
+        while (os.monotonic() < deadline) {
+            var res = http.request("GET", baseUrl() + "/api/health", "", {"X-Volt-Token": token})
+            if (res["status"] == 200) {
+                started = true
+                return true
+            }
+            os.sleep(50)
+        }
+        stop()
+        return false
+    }
+
+    method req(string verb, string endpoint, object body): map<string, object> {
+        var headers = {"X-Volt-Token": token}
+        var payload = ""
+        if (typeOf(body) == "string") {
+            payload = body
+            if (payload != "") {
+                headers["Content-Type"] = "application/json"
+            }
+        } else if (body != null) {
+            payload = json.stringify(body)
+            headers["Content-Type"] = "application/json"
+        }
+        var res = http.request(verb, baseUrl() + endpoint, payload, headers)
+        var raw = "" + res["body"]
+        var parsed = null
+        if (raw != "" && json.isValid(raw)) {
+            parsed = json.parse(raw)
+        }
+        return {
+            "status": res["status"],
+            "raw": raw,
+            "body": parsed,
+            "ok": res["status"] >= 200 && res["status"] < 300
+        }
+    }
+
+    method get(string endpoint): map<string, object> {
+        return req("GET", endpoint, "")
+    }
+
+    method post(string endpoint, object body): map<string, object> {
+        return req("POST", endpoint, body)
+    }
+
+    method patch(string endpoint, object body): map<string, object> {
+        return req("PATCH", endpoint, body)
+    }
+
+    method del(string endpoint): map<string, object> {
+        return req("DELETE", endpoint, "")
+    }
+
+    method waitJob(string jobId, integer maxMs): map<string, object> {
+        var deadline = os.monotonic() + (maxMs / 1000.0)
+        var last = {}
+        while (os.monotonic() < deadline) {
+            var resp = get("/api/jobs/" + jobId)
+            if (typeOf(resp["body"]) == "map") {
+                last = resp["body"]
+                if (last.has("state") && ("" + last["state"]) != "running") {
+                    return last
+                }
+            }
+            os.sleep(80)
+        }
+        return last
+    }
+
+    method logText(): string {
+        if (logPath != "" && os.isFile(logPath)) {
+            return os.readFile(logPath)
+        }
+        return ""
+    }
+
+    method stop() {
+        if (handle >= 0) {
+            os.procKill(handle)
+            os.procWait(handle, 5000)
+            os.procClose(handle)
+            handle = -1
+        }
+        if (winPid > 0) {
+            os.spawn("taskkill", ["/F", "/T", "/PID", "" + winPid])
+            os.sleep(150)
+            winPid = -1
+        }
+        started = false
+    }
+}
+
+method startServer(string dataDir, string logPath): TestServer {
+    var srv = TestServer(dataDir, logPath)
+    srv.start([], {})
+    return srv
+}
+
+method startServerWith(string dataDir, string logPath, array<string> extraArgs, map<string, string> extraEnv): TestServer {
+    var srv = TestServer(dataDir, logPath)
+    srv.start(extraArgs, extraEnv)
+    return srv
+}
+
+method errCode(map<string, object> resp): string {
+    if (typeOf(resp["body"]) != "map") {
+        return ""
+    }
+    map<string, object> body = resp["body"]
+    if (body.has("error") == false || typeOf(body["error"]) != "map") {
+        return ""
+    }
+    map<string, object> err = body["error"]
+    if (err.has("code") == false) {
+        return ""
+    }
+    return "" + err["code"]
+}
+
+method errMsg(map<string, object> resp): string {
+    if (typeOf(resp["body"]) != "map") {
+        return ""
+    }
+    map<string, object> body = resp["body"]
+    if (body.has("error") == false || typeOf(body["error"]) != "map") {
+        return ""
+    }
+    map<string, object> err = body["error"]
+    if (err.has("message") == false) {
+        return ""
+    }
+    return "" + err["message"]
+}
