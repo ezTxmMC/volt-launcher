@@ -911,7 +911,7 @@ method replaceSharedFile(string link, string shared): string {
         }
         return "cannot copy the game's file into the shared one"
     }
-    if (os.rename(tempPath, shared) == false) {
+    if (replaceFile(tempPath, shared) == false) {
         os.remove(tempPath)
         return "cannot replace the shared file"
     }

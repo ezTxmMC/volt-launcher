@@ -97,6 +97,26 @@ define class WriteTask {
     }
 }
 
+// Replaces `targetPath` with `tempPath`, handling Windows where rename() fails on existing targets.
+method replaceFile(string tempPath, string targetPath): bool {
+    if (os.rename(tempPath, targetPath)) {
+        return true
+    }
+    if (os.platform() != "windows" || os.isFile(targetPath) == false) {
+        return false
+    }
+    var backupPath = targetPath + ".bak-" + newId()
+    if (os.rename(targetPath, backupPath) == false) {
+        return false
+    }
+    if (os.rename(tempPath, targetPath)) {
+        os.remove(backupPath)
+        return true
+    }
+    os.rename(backupPath, targetPath)
+    return false
+}
+
 // Writes `content` to `file` atomically (temporary file, then rename) and
 // returns "" on success or the error text. Never raises, so it may be called
 // while a lock is held.
@@ -110,7 +130,7 @@ method writeFileAtomic(string file, string content): string {
     if (outcome.failed()) {
         return outcome.error()
     }
-    if (os.rename(tempPath, file) == false) {
+    if (replaceFile(tempPath, file) == false) {
         os.remove(tempPath)
         return "cannot rename '" + tempPath + "' to '" + file + "'"
     }
