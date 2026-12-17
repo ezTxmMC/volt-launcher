@@ -106,28 +106,22 @@ define class TestServer {
     }
 
     method startWindows(array<string> args, map<string, string> extraEnv): bool {
-        var psArgs = []
+        var winBin = binary.replace("/", "\\")
+        var cmdParts = ["\"" + winBin + "\""]
         for (arg in args) {
-            psArgs.append(psSingleQuote(arg))
+            cmdParts.append("\"" + arg.replace("\"", "\\\"") + "\"")
         }
-        var inPath = path.join(dataDir, "server.in")
-        var outPath = path.join(dataDir, "server.out")
-        var errPath = logPath
-        if (errPath == "") {
-            errPath = path.join(dataDir, "server.err")
-        }
-        os.writeFile(inPath, "")
-        var script = "$p = Start-Process -FilePath " + psSingleQuote(binary) +
-            " -ArgumentList @(" + psArgs.join(",") + ") -PassThru -WindowStyle Hidden" +
-            " -RedirectStandardInput " + psSingleQuote(inPath) +
-            " -RedirectStandardOutput " + psSingleQuote(outPath) +
-            " -RedirectStandardError " + psSingleQuote(errPath) +
-            "; Write-Output $p.Id"
+        var cmdLine = cmdParts.join(" ")
+        var psFile = path.join(dataDir, "start.ps1")
+        var psScript = "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=" +
+            psSingleQuote(cmdLine) + "}\n" +
+            "if ($r.ReturnValue -eq 0) { Write-Output $r.ProcessId } else { exit $r.ReturnValue }\n"
+        os.writeFile(psFile, psScript)
         var opts = {}
         if (extraEnv.length() > 0) {
             opts["env"] = extraEnv
         }
-        var res = os.spawnWith("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], opts)
+        var res = os.spawnWith("powershell", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", psFile], opts)
         if (res["code"] != 0) {
             return false
         }

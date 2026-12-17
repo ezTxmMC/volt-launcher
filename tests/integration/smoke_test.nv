@@ -36,6 +36,10 @@ method testStandaloneSelftestAndApiSmoke() {
     var apiData = path.join(work, "api")
     var srv = harness.startServer(apiData, path.join(work, "api.log"))
     test.assertTrue(srv.started(), "api-only server started: " + srv.logText())
+    if (srv.started() == false) {
+        srv.stop()
+        return
+    }
 
     var health = srv.get("/api/health")
     test.assertEqual(health["status"], 200, "GET /api/health -> 200")
