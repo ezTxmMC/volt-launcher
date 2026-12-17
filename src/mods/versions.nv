@@ -1,0 +1,254 @@
+package mods
+
+import os
+import path
+import src/core
+
+// Version management of installed content beyond the latest update: the
+// releases of one file's project, switching a file to any of them, and the
+// required dependencies that the enabled mods need (Modrinth only).
+//
+//   GET  .../content/<type>/<file>/versions           [ProjectVersion]
+//   POST .../content/<type>/<file>/version            {"versionId"} -> job
+//   GET  .../content/<type>/dependencies              {"warnings": [...]}
+
+// --- helpers --------------------------------------------------------------------------
+
+method arrayOrEmpty(object value): array {
+    if (core.isArray(value)) {
+        return value
+    }
+    return []
+}
+
+// The text of key in container, or fallback when missing.
+method textOr(object container, string key, string fallback): string {
+    var value = textField(container, key)
+    if (core.isNull(value)) {
+        return fallback
+    }
+    return value
+}
+
+// The loader filter Modrinth needs for a content kind of a profile with `loader`.
+// Mods follow the profile's loader (none for vanilla); the packs have fixed tags.
+method kindLoaders(string kind, string loader): array {
+    if (kind == "mods") {
+        if (loader == "vanilla" || loader == "") {
+            return []
+        }
+        return modrinthLoaders(loader)
+    }
+    if (kind == "resourcepacks") {
+        return ["minecraft"]
+    }
+    if (kind == "shaderpacks") {
+        return ["iris", "optifine", "canvas", "vanilla"]
+    }
+    return ["datapack"]
+}
+
+// The ProjectVersion shape of a raw Modrinth version object (the keys match providers' versions).
+method versionSummary(object version): map<string, object> {
+    var file = primaryFile(version)
+    var hashes = field(file, "hashes")
+    var deps = []
+    for (dep in arrayOrEmpty(field(version, "dependencies"))) {
+        if (core.isMap(dep)) {
+            deps.append({
+                "projectId": textOr(dep, "project_id", ""),
+                "versionId": textOr(dep, "version_id", ""),
+                "fileName": textOr(dep, "file_name", ""),
+                "dependencyType": textOr(dep, "dependency_type", "")
+            })
+        }
+    }
+    return {
+        "id": textOr(version, "id", ""),
+        "projectId": textOr(version, "project_id", ""),
+        "name": textOr(version, "name", ""),
+        "versionNumber": textOr(version, "version_number", ""),
+        "gameVersions": stringArray(field(version, "game_versions")),
+        "loaders": stringArray(field(version, "loaders")),
+        "releaseType": textOr(version, "version_type", "release"),
+        "fileName": textOr(file, "filename", ""),
+        "downloadUrl": textOr(file, "url", ""),
+        "sha1": textOr(hashes, "sha1", "").toLower(),
+        "sha512": textOr(hashes, "sha512", ""),
+        "datePublished": textOr(version, "date_published", ""),
+        "dependencies": deps
+    }
+}
+
+// The Modrinth source of an installed file, or a 409 when the launcher does not know it.
+method trackedSource(ContentLoc loc, string fileName): map<string, object> {
+    requireContentFileName(loc.kind(), fileName)
+    if (os.isFile(path.join(loc.dir(), fileName)) == false) {
+        core.notFound("file '" + fileName + "' not found")
+    }
+    var info = hashOf(loc, path.join(loc.dir(), fileName))
+    var mods = loadStore(loc)
+    var source = core.none()
+    if (mods.has(info["sha1"]) && core.isMap(mods[info["sha1"]])) {
+        source = field(mods[info["sha1"]], "source")
+    }
+    if (core.isMap(source) == false || textOr(source, "provider", "") != "modrinth" || textOr(source, "projectId", "") == "") {
+        core.conflict("the launcher does not know where '" + fileName + "' came from; run identify first")
+    }
+    return source
+}
+
+// --- versions of one file ---------------------------------------------------------------
+
+// The releases of the file's project, newest first, filtered to the profile (game version and loader).
+method versionsOfFile(ContentLoc loc, string fileName, string gameVersion, string loader): array {
+    var source = trackedSource(loc, fileName)
+    var gameVersions = []
+    if (gameVersion != "") {
+        gameVersions = [gameVersion]
+    }
+    var out = []
+    for (version in modrinthProjectVersions(textOr(source, "projectId", ""), gameVersions, kindLoaders(loc.kind(), loader))) {
+        if (core.isMap(version)) {
+            out.append(versionSummary(version))
+        }
+    }
+    return out
+}
+
+// The job body of a version change: installs `versionId` in place of the file.
+method changeVersionContent(string jobId, ContentLoc loc, string fileName, string versionId, float from, float to): map<string, object> {
+    var source = trackedSource(loc, fileName)
+    core.jobProgress(jobId, from, "Lese Version")
+    var doc = modrinthVersionDoc(versionId)
+    if (core.isMap(doc) == false) {
+        core.notFound("Modrinth has no version '" + versionId + "'")
+    }
+    if (textOr(doc, "project_id", "") != textOr(source, "projectId", "")) {
+        core.badRequest("version '" + versionId + "' does not belong to the project of '" + fileName + "'")
+    }
+    if (versionId == textOr(source, "versionId", "")) {
+        core.conflict("'" + fileName + "' already is this version")
+    }
+    var file = primaryFile(doc)
+    if (core.isNull(file) || textOr(file, "url", "") == "") {
+        core.upstream("this version cannot be downloaded automatically (its author disabled third-party downloads)")
+    }
+    var update = {
+        "versionId": textOr(doc, "id", ""),
+        "versionNumber": textOr(doc, "version_number", ""),
+        "fileName": textOr(file, "filename", ""),
+        "sha1": textOr(field(file, "hashes"), "sha1", "").toLower(),
+        "url": textOr(file, "url", ""),
+        "gameVersions": stringArray(field(doc, "game_versions")),
+        "loaders": stringArray(field(doc, "loaders"))
+    }
+    return installUpdate(jobId, loc, fileName, update, from, to)
+}
+
+// --- dependencies ------------------------------------------------------------------------
+
+// Indexes installed mods by project id ("enabled"/"disabled") and enabled version ids.
+method collectModPresence(array files): map<string, object> {
+    var presence = {}
+    var dependantOf = {}
+    var versionIds = []
+    for (file in files) {
+        var source = file["source"]
+        if (core.isMap(source) == false) {
+            continue
+        }
+        var projectId = textOr(source, "projectId", "")
+        if (projectId == "") {
+            continue
+        }
+        var seen = "disabled"
+        if (file["enabled"] == true) {
+            seen = "enabled"
+        }
+        if (seen == "enabled" || presence.has(projectId) == false) {
+            presence[projectId] = seen
+        }
+        var versionId = textOr(source, "versionId", "")
+        if (file["enabled"] == true && versionId != "" && dependantOf.has(versionId) == false) {
+            dependantOf[versionId] = file["fileName"]
+            versionIds.append(versionId)
+        }
+    }
+    return {"presence": presence, "dependantOf": dependantOf, "versionIds": versionIds}
+}
+
+// Queries Modrinth for required dependencies of enabled mods and collects missing or disabled ones.
+method collectPendingDependencies(array versionIds, map<string, object> presence, map<string, object> dependantOf): map<string, object> {
+    var missingIds = []
+    var pending = []
+    var done = 0
+    while (done < versionIds.length()) {
+        var chunk = slice(versionIds, done, done + MODRINTH_BATCH)
+        for (version in modrinthVersionsByIds(chunk)) {
+            if (core.isMap(version) == false) {
+                continue
+            }
+            var versionId = textOr(version, "id", "")
+            var dependant = ""
+            if (dependantOf.has(versionId)) {
+                dependant = dependantOf[versionId]
+            }
+            for (dep in arrayOrEmpty(field(version, "dependencies"))) {
+                if (core.isMap(dep) == false || textOr(dep, "dependency_type", "") != "required") {
+                    continue
+                }
+                var depId = textOr(dep, "project_id", "")
+                if (depId == "") {
+                    continue
+                }
+                var state = "missing"
+                if (presence.has(depId)) {
+                    state = presence[depId]
+                }
+                if (state == "enabled") {
+                    continue
+                }
+                if (state == "missing") {
+                    missingIds.append(depId)
+                }
+                pending.append({"fileName": dependant, "dependencyProjectId": depId, "state": state})
+            }
+        }
+        done = done + chunk.length()
+    }
+    return {"pending": pending, "missingIds": missingIds}
+}
+
+// Deduplicates dependency warnings and attaches resolved Modrinth project titles.
+method formatDependencyWarnings(array pending, map<string, object> titles): array {
+    var out = []
+    var reported = {}
+    for (item in pending) {
+        var depId = "" + item["dependencyProjectId"]
+        var key = "" + item["fileName"] + "|" + depId
+        if (reported.has(key)) {
+            continue
+        }
+        reported[key] = true
+        var name = depId
+        if (titles.has(depId) && core.isString(titles[depId])) {
+            name = "" + titles[depId]
+        }
+        out.append({"fileName": item["fileName"], "projectName": name, "dependencyProjectId": depId, "state": item["state"]})
+    }
+    return out
+}
+
+// Required dependencies of the enabled, identified mods that are missing or only present
+// as disabled files. Returns [{fileName, projectName, dependencyProjectId, state}]
+// with state "missing" or "disabled". Only mods have dependencies.
+method dependencyWarnings(ContentLoc loc): array {
+    if (loc.kind() != "mods") {
+        return []
+    }
+    var index = collectModPresence(scanContent(loc))
+    var collected = collectPendingDependencies(index["versionIds"], index["presence"], index["dependantOf"])
+    var titles = projectTitlesOrEmpty(uniqueStrings(collected["missingIds"]))
+    return formatDependencyWarnings(collected["pending"], titles)
+}

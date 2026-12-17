@@ -1,0 +1,416 @@
+<?nv
+import src/ui/shared
+// Project Detail View: full project info, description, versions list, and install into profile or new modpack profile.
+
+prop string projectKey = ""
+
+ref string loadedKey = ""
+ref string providerId = ""
+ref string projectId = ""
+ref map<string, object> project = {}
+ref array versions = []
+ref array profiles = []
+ref string filterMc = ""
+ref string filterLoader = ""
+ref bool withDeps = true
+ref string packProfileName = ""
+ref bool loading = false
+ref map<string, string> installedByVersion = {}
+ref map<string, bool> installedPackVersions = {}
+ref integer actionGen = 0
+
+method mount() {
+    loadProject()
+}
+
+method tick() {
+    if (projectKey != "" && projectKey != loadedKey) {
+        loadProject()
+    }
+}
+
+method onBridge(string event, object data) {
+    if (event == "volt:live") {
+        reconcileProjectInstalls()
+        return
+    }
+    if (event != "volt:async") {
+        return
+    }
+    var tag = shared.strOf(data, "tag", "")
+    var response = shared.asyncTakeResult(tag)
+    handleAsyncResult(tag, response)
+}
+
+method handleAsyncResult(string tag, map<string, object> response) {
+    if (tag == "proj:detail") {
+        loading = false
+        if (shared.boolOf(response, "ok", false) && typeOf(response["body"]) == "map") {
+            project = response["body"]
+            packProfileName = shared.strOf(project, "name", "")
+            loadInstalledVersions()
+        }
+        return
+    }
+    if (tag == "proj:versions") {
+        versions = []
+        if (shared.boolOf(response, "ok", false) && typeOf(response["body"]) == "array") {
+            versions = response["body"]
+        }
+        return
+    }
+    if (tag == "proj:installed") {
+        installedByVersion = {}
+        if (shared.boolOf(response, "ok", false) && typeOf(response["body"]) == "array") {
+            installedByVersion = shared.installedVersionsFromContent(response["body"])
+        }
+        actionGen = actionGen + 1
+        return
+    }
+    if (tag.startsWith("proj:install:")) {
+        handleProjectInstallResponse(tag.substring(13, tag.length()), response)
+        return
+    }
+    if (tag.startsWith("proj:remove:")) {
+        handleProjectRemoveResponse(tag.substring(12, tag.length()), response)
+    }
+}
+
+method loadInstalledVersions() {
+    var projectKind = shared.strOf(project, "kind", "mod")
+    var folder = shared.contentFolderForKind(projectKind)
+    var targetId = shared.discoverTargetId()
+    if (targetId == "" || folder == "") {
+        installedByVersion = {}
+        return
+    }
+    shared.asyncGet("proj:installed", "/api/profiles/" + shared.urlEncodeSeg(targetId) + "/content/" + folder)
+}
+
+method handleProjectInstallResponse(string key, map<string, object> response) {
+    if (shared.boolOf(response, "ok", false) == false) {
+        shared.clearInstallPending(key)
+        actionGen = actionGen + 1
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.installFailed")))
+        return
+    }
+    var job = shared.mapOf(response, "body")
+    shared.markInstallJob(key, shared.strOf(job, "id", ""))
+    actionGen = actionGen + 1
+    reconcileProjectInstalls()
+}
+
+method handleProjectRemoveResponse(string key, map<string, object> response) {
+    shared.clearRemovePending(key)
+    if (shared.boolOf(response, "ok", false) == false) {
+        actionGen = actionGen + 1
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.removeFailed")))
+        return
+    }
+    var removedId = shared.keyItemId(key)
+    if (removedId != "" && installedByVersion.has(removedId)) {
+        installedByVersion.remove(removedId)
+    }
+    shared.toastAdd("success", shared.tr("common.remove"))
+    loadInstalledVersions()
+    actionGen = actionGen + 1
+}
+
+method reconcileProjectInstalls() {
+    var prefix = "projver|" + projectId + "|"
+    var finished = shared.reconcilePendingInstalls(prefix)
+    if (finished.length() == 0) {
+        return
+    }
+    var needRefresh = false
+    for (entry in finished) {
+        var state = shared.strOf(entry, "state", "")
+        if (state == "failed") {
+            shared.toastAdd("error", shared.strOf(entry, "error", shared.tr("common.installFailed")))
+            continue
+        }
+        if (state == "done") {
+            needRefresh = true
+            markVersionCompleted(shared.strOf(entry, "key", ""), shared.arrOf(entry, "installed"))
+        }
+    }
+    if (needRefresh) {
+        loadInstalledVersions()
+    }
+    actionGen = actionGen + 1
+}
+
+method markVersionCompleted(string key, array installed) {
+    if (shared.strOf(project, "kind", "") == "modpack") {
+        installedPackVersions[key] = true
+        shared.toastAdd("success", shared.tr("common.installed"))
+        return
+    }
+    for (item in installed) {
+        var verId = shared.strOf(item, "versionId", "")
+        var fileName = shared.strOf(item, "fileName", "")
+        if (verId != "" && fileName != "") {
+            installedByVersion[verId] = fileName
+        }
+    }
+}
+
+method loadProject() {
+    if (projectKey == "") {
+        return
+    }
+    loadedKey = projectKey
+    var separatorIndex = projectKey.indexOf(":")
+    if (separatorIndex <= 0) {
+        return
+    }
+    providerId = projectKey.substring(0, separatorIndex)
+    projectId = projectKey.substring(separatorIndex + 1, projectKey.length())
+
+    var profilesResponse = shared.apiGet("/api/profiles")
+    if (profilesResponse["ok"] && typeOf(profilesResponse["body"]) == "array") {
+        profiles = profilesResponse["body"]
+    }
+
+    loading = true
+    project = {}
+    versions = []
+    reconcileProjectInstalls()
+    shared.asyncGet("proj:detail", "/api/providers/" + shared.urlEncodeSeg(providerId) + "/projects/" + shared.urlEncodeSeg(projectId))
+    loadVersions()
+}
+
+method loadVersions() {
+    if (providerId == "" || projectId == "") {
+        return
+    }
+    var queryParams = {}
+    if (filterMc.trim() != "") {
+        queryParams["gameVersion"] = filterMc.trim()
+    }
+    if (filterLoader.trim() != "") {
+        queryParams["loader"] = filterLoader.trim()
+    }
+    shared.asyncGetQ("proj:versions", "/api/providers/" + shared.urlEncodeSeg(providerId) + "/projects/" + shared.urlEncodeSeg(projectId) + "/versions", queryParams)
+}
+
+method selectTarget(string profileId) {
+    shared.setDiscoverTargetId(profileId)
+    for (profile in profiles) {
+        if (shared.strOf(profile, "id", "") == profileId) {
+            filterMc = shared.strOf(profile, "minecraftVersion", "")
+            var loader = shared.strOf(profile, "loader", "vanilla")
+            if (shared.strOf(project, "kind", "") == "mod" && loader != "vanilla") {
+                filterLoader = loader
+            }
+        }
+    }
+    loadVersions()
+    loadInstalledVersions()
+}
+
+method toggleDeps() {
+    withDeps = withDeps == false
+}
+
+method versionActionKey(string versionId): string {
+    return "projver|" + projectId + "|" + shared.discoverTargetId() + "|" + versionId
+}
+
+method isVersionInstalling(string versionId): bool {
+    var unusedGen = actionGen
+    return shared.isInstallPending(versionActionKey(versionId))
+}
+
+method isVersionRemoving(string versionId): bool {
+    var unusedGen = actionGen
+    return shared.isRemovePending(versionActionKey(versionId))
+}
+
+method isVersionInstalled(string versionId): bool {
+    var unusedGen = actionGen
+    if (shared.strOf(project, "kind", "") == "modpack") {
+        return installedPackVersions.has(versionActionKey(versionId))
+    }
+    return installedByVersion.has(versionId)
+}
+
+method installVersion(string versionId) {
+    var projectKind = shared.strOf(project, "kind", "mod")
+    if (projectKind == "modpack") {
+        installModpackVersion(versionId)
+        return
+    }
+    var targetId = shared.discoverTargetId()
+    if (targetId == "") {
+        shared.toastAdd("error", shared.tr("project.selectTargetFirst"))
+        return
+    }
+    var key = versionActionKey(versionId)
+    if (shared.isInstallPending(key) || shared.isRemovePending(key)) {
+        return
+    }
+    shared.markInstallStarting(key)
+    actionGen = actionGen + 1
+    shared.asyncPost("proj:install:" + key, "/api/profiles/" + shared.urlEncodeSeg(targetId) + "/content/install", {
+        "provider": providerId,
+        "projectId": projectId,
+        "versionId": versionId,
+        "kind": projectKind,
+        "withDependencies": withDeps
+    })
+    shared.toastAdd("info", shared.tr("project.installStarted"))
+}
+
+method removeVersion(string versionId) {
+    var projectKind = shared.strOf(project, "kind", "mod")
+    var folder = shared.contentFolderForKind(projectKind)
+    var targetId = shared.discoverTargetId()
+    if (targetId == "" || folder == "" || installedByVersion.has(versionId) == false) {
+        return
+    }
+    var key = versionActionKey(versionId)
+    if (shared.isRemovePending(key) || shared.isInstallPending(key)) {
+        return
+    }
+    var fileName = installedByVersion[versionId]
+    shared.markRemovePending(key)
+    actionGen = actionGen + 1
+    var endpoint = "/api/profiles/" + shared.urlEncodeSeg(targetId) + "/content/" + folder + "/" + shared.urlEncodeSeg(fileName)
+    shared.asyncDelete("proj:remove:" + key, endpoint)
+}
+
+method installModpackVersion(string versionId) {
+    var key = versionActionKey(versionId)
+    if (shared.isInstallPending(key)) {
+        return
+    }
+    shared.markInstallStarting(key)
+    actionGen = actionGen + 1
+    shared.asyncPost("proj:install:" + key, "/api/providers/packs/install", {
+        "provider": providerId,
+        "projectId": projectId,
+        "versionId": versionId,
+        "name": packProfileName.trim()
+    })
+    shared.toastAdd("info", shared.tr("project.modpackInstallStarted"))
+}
+
+method goBack() {
+    emit("nav", "discover")
+}
+?>
+<div class="volt-page grid gap-5 p-6">
+    <button type="button" @click="goBack" class="inline-flex w-fit items-center gap-1.5 text-[13px] font-medium text-muted hover:text-fg">
+        {@html shared.iconSvg("arrow-left", "size-4")}
+        {shared.tr("discover.title")}
+    </button>
+
+    {#if loading}
+        <p class="py-12 text-center text-muted">{shared.tr("common.loading")}</p>
+    {:else}
+        <div class="volt-card flex flex-wrap items-start gap-4">
+            {#if shared.strOf(project, "iconUrl", "") != ""}
+                <img src={shared.strOf(project, "iconUrl", "")} alt="" class="size-16 shrink-0 rounded-2xl object-cover" />
+            {/if}
+            <div class="min-w-0 flex-1">
+                <h2 class="text-[20px] font-bold">{shared.strOf(project, "name", "")}</h2>
+                <p class="mt-1 text-[13.5px] text-muted">{shared.strOf(project, "summary", "")}</p>
+                <div class="mt-2 flex flex-wrap items-center gap-2 text-[12px]">
+                    <span class="rounded bg-accent-soft px-2 py-0.5 font-semibold text-accent">{shared.providerName(providerId)}</span>
+                    <span class="rounded bg-surface-3 px-2 py-0.5 text-muted">{shared.strOf(project, "kind", "")}</span>
+                    <span class="text-subtle">{shared.formatNumber(shared.intOf(project, "downloads", 0))} Downloads</span>
+                    {#if shared.strOf(project, "author", "") != ""}
+                        <span class="text-subtle">by {shared.strOf(project, "author", "")}</span>
+                    {/if}
+                </div>
+            </div>
+        </div>
+
+        <div class="volt-card grid gap-3">
+            <div class="flex flex-wrap items-center gap-3">
+                {#if shared.strOf(project, "kind", "") == "modpack"}
+                    <div class="flex items-center gap-2">
+                        <label class="text-[12.5px] font-semibold text-muted">{shared.tr("profiles.create.name")}:</label>
+                        <input class="volt-input w-64" bind="packProfileName" />
+                    </div>
+                {:else}
+                    <div class="flex items-center gap-2">
+                        <label class="text-[12.5px] font-semibold text-muted">{shared.tr("discover.target")}:</label>
+                        <select class="volt-input w-64" @change="selectTarget($value)" value={shared.discoverTargetId()}>
+                            <option value="">{shared.tr("discover.target.none")}</option>
+                            {#for profile in profiles}
+                                <option value={shared.strOf(profile, "id", "")} selected={shared.strOf(profile, "id", "") == shared.discoverTargetId()}>
+                                    {shared.strOf(profile, "name", "")} ({shared.strOf(profile, "minecraftVersion", "")})
+                                </option>
+                            {/for}
+                        </select>
+                    </div>
+                    <button type="button" @click="toggleDeps" class="volt-btn volt-btn-sm" class:volt-btn-primary={withDeps} class:volt-btn-secondary={withDeps == false}>
+                        {shared.tr("discover.withDeps")}: {shared.pickStr(withDeps, shared.tr("common.yes"), shared.tr("common.no"))}
+                    </button>
+                {/if}
+                <form @submit="loadVersions" class="ml-auto flex items-center gap-2">
+                    <input class="volt-input w-28" bind="filterMc" placeholder={shared.tr("project.mcVersion")} />
+                    <input class="volt-input w-28" bind="filterLoader" placeholder="Loader" />
+                    <button type="submit" class="volt-btn volt-btn-secondary volt-btn-sm">Filter</button>
+                </form>
+            </div>
+
+            <h3 class="text-[12.5px] font-bold tracking-[0.12em] text-muted uppercase">{shared.tr("discover.versions")} ({versions.length()})</h3>
+            {#if versions.length() == 0}
+                <p class="py-6 text-center text-muted">{shared.tr("common.noMatchingVersions")}</p>
+            {:else}
+                <div class="grid max-h-[380px] gap-1.5 overflow-y-auto">
+                    {#for version in versions}
+                        <?nv var versionId = shared.strOf(version, "id", "") ?>
+                        <?nv var verInstalling = isVersionInstalling(versionId) ?>
+                        <?nv var verRemoving = isVersionRemoving(versionId) ?>
+                        <?nv var verInstalled = isVersionInstalled(versionId) ?>
+                        <?nv var isPackProject = shared.strOf(project, "kind", "") == "modpack" ?>
+                        <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-surface-2 px-3.5 py-2.5">
+                            <div class="min-w-0 flex-1">
+                                <div class="truncate text-[14px] font-semibold">{shared.strOf(version, "name", shared.strOf(version, "versionNumber", ""))}</div>
+                                <div class="text-[12px] text-subtle">
+                                    {shared.strOf(version, "releaseType", "release")} &middot; {shared.formatShortDate(shared.strOf(version, "datePublished", ""))}
+                                </div>
+                            </div>
+                            {#if verInstalling}
+                                <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" disabled={true}>
+                                    {@html shared.iconSvg("loader", "size-3 animate-spin")}
+                                    {shared.tr("common.installing")}
+                                </button>
+                            {:else if verRemoving}
+                                <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" disabled={true}>
+                                    {@html shared.iconSvg("loader", "size-3 animate-spin")}
+                                    {shared.tr("common.removing")}
+                                </button>
+                            {:else if verInstalled && isPackProject == false}
+                                <button type="button" class="volt-btn volt-btn-danger volt-btn-sm" @click='removeVersion(version["id"])'>
+                                    {@html shared.iconSvg("trash", "size-3")}
+                                    {shared.tr("common.remove")}
+                                </button>
+                            {:else if verInstalled}
+                                <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" disabled={true}>
+                                    {@html shared.iconSvg("check", "size-3 text-success")}
+                                    {shared.tr("common.installed")}
+                                </button>
+                            {:else}
+                                <button type="button" class="volt-btn volt-btn-primary volt-btn-sm" @click='installVersion(version["id"])'>
+                                    {@html shared.iconSvg("download", "size-3")}
+                                    {shared.tr("common.install")}
+                                </button>
+                            {/if}
+                        </div>
+                    {/for}
+                </div>
+            {/if}
+        </div>
+
+        {#if shared.strOf(project, "description", "") != ""}
+            <div class="volt-card">
+                <div class="markdown whitespace-pre-wrap">{shared.strOf(project, "description", "")}</div>
+            </div>
+        {/if}
+    {/if}
+</div>

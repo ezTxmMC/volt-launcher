@@ -1,0 +1,426 @@
+package shared
+
+import json
+import os
+import path
+import src/core
+
+// Native frameless window chrome (Linux WebKitGTK / GTK3 via Novus nv_gtk handles).
+// Strips OS decorations, sets dark WebView background to prevent white flash,
+// exposes native drag/resize/maximize/zoom, and tracks & persists window bounds + maximized state.
+// Platform: Linux desktop (non-Android) GTK3/WebKit2GTK via Novus nv_gtk handles; stubbed elsewhere.
+// Types: C int/double primitives and dlsym-resolved GTK/WebKit C ABI function pointers.
+// Lifetime: static process-wide window state; nv_gtk handles valid while nv_wv_open != 0; callbacks live for process duration.
+c {
+#if defined(__linux__) && !defined(__ANDROID__)
+static int volt_win_w = 1280;
+static int volt_win_h = 820;
+static int volt_win_max = 0;
+static int volt_win_pending_max = 0;
+static int volt_win_dirty = 0;
+static int volt_win_ready = 0;
+static int volt_win_is_sub = 0;
+static int volt_win_signals_wired = 0;
+static double volt_chrome_zoom = 1.0;
+
+static int volt_chrome_is_max(void) {
+    if (!nv_wv_open || !nv_gtk.window || !nv_gtk.gtk_lib) return volt_win_max;
+    typedef int (*is_max_fn)(void *);
+    is_max_fn is_max = (is_max_fn)dlsym(nv_gtk.gtk_lib, "gtk_window_is_maximized");
+    return (is_max && is_max(nv_gtk.window)) ? 1 : 0;
+}
+
+static void volt_chrome_capture_bounds(void) {
+    if (!volt_win_ready || !nv_wv_open || !nv_gtk.window || !nv_gtk.gtk_lib) return;
+    int is_max = volt_chrome_is_max();
+    if (is_max) {
+        volt_win_pending_max = 0;
+    }
+    if (is_max != volt_win_max && !(volt_win_pending_max && !is_max)) {
+        volt_win_max = is_max;
+        volt_win_dirty = 1;
+    }
+    if (!is_max && !volt_win_pending_max) {
+        typedef void (*get_size_fn)(void *, int *, int *);
+        get_size_fn get_size = (get_size_fn)dlsym(nv_gtk.gtk_lib, "gtk_window_get_size");
+        if (get_size) {
+            int w = 0, h = 0;
+            get_size(nv_gtk.window, &w, &h);
+            if (w >= 640 && h >= 420 && (w != volt_win_w || h != volt_win_h)) {
+                volt_win_w = w;
+                volt_win_h = h;
+                volt_win_dirty = 1;
+            }
+        }
+    }
+}
+
+static void volt_chrome_on_size_alloc(void *widget, void *alloc, void *data) {
+    (void)widget;
+    (void)alloc;
+    (void)data;
+    volt_chrome_capture_bounds();
+}
+
+static int volt_chrome_on_win_state(void *widget, void *event, void *data) {
+    (void)widget;
+    (void)event;
+    (void)data;
+    volt_chrome_capture_bounds();
+    return 0; /* FALSE: let GTK continue handling */
+}
+
+static int volt_chrome_set_zoom(double level) {
+    if (level < 0.5) level = 0.5;
+    if (level > 2.0) level = 2.0;
+    volt_chrome_zoom = level;
+    if (!nv_wv_open || !nv_gtk.webview || !nv_gtk.wk_lib) return 0;
+    typedef void (*set_zoom_fn)(void *, double);
+    set_zoom_fn set_zoom = (set_zoom_fn)dlsym(nv_gtk.wk_lib, "webkit_web_view_set_zoom_level");
+    if (!set_zoom) return 0;
+    set_zoom(nv_gtk.webview, level);
+    return 1;
+}
+
+static void volt_chrome_on_load_changed(void *webview, int load_event, void *data) {
+    (void)webview;
+    (void)data;
+    /* Re-apply saved UI zoom once the WebProcess commits/finishes the document. */
+    if ((load_event == 2 || load_event == 3) && volt_chrome_zoom != 1.0) {
+        volt_chrome_set_zoom(volt_chrome_zoom);
+    }
+}
+
+static int volt_chrome_apply_saved_idle(void *data) {
+    (void)data;
+    if (!nv_wv_open || !nv_gtk.window || !nv_gtk.gtk_lib) return 0;
+    if (volt_win_max) {
+        volt_win_pending_max = 1;
+        if (nv_gtk.gtk_window_maximize) {
+            nv_gtk.gtk_window_maximize(nv_gtk.window);
+        }
+    } else {
+        typedef void (*resize_fn)(void *, int, int);
+        resize_fn win_resize = (resize_fn)dlsym(nv_gtk.gtk_lib, "gtk_window_resize");
+        if (win_resize && volt_win_w >= 640 && volt_win_h >= 420) {
+            win_resize(nv_gtk.window, volt_win_w, volt_win_h);
+        }
+    }
+    if (volt_chrome_zoom != 1.0) {
+        volt_chrome_set_zoom(volt_chrome_zoom);
+    }
+    volt_win_ready = 1;
+    volt_win_dirty = 0;
+    return 0; /* G_SOURCE_REMOVE */
+}
+
+static int volt_chrome_init(int init_w, int init_h, int init_max) {
+    if (init_w >= 640 && init_w <= 7680) volt_win_w = init_w;
+    if (init_h >= 420 && init_h <= 4320) volt_win_h = init_h;
+    volt_win_max = init_max ? 1 : 0;
+    volt_win_dirty = 0;
+    volt_win_ready = 0;
+
+    if (!nv_wv_open || !nv_gtk.window || !nv_gtk.gtk_lib) return 0;
+    typedef void (*set_dec_fn)(void *, int);
+    set_dec_fn set_dec = (set_dec_fn)dlsym(nv_gtk.gtk_lib, "gtk_window_set_decorated");
+    if (set_dec) {
+        set_dec(nv_gtk.window, 0);
+    }
+    if (nv_gtk.webview && nv_gtk.wk_lib) {
+        typedef struct { double red; double green; double blue; double alpha; } volt_rgba;
+        typedef void (*set_bg_fn)(void *, const volt_rgba *);
+        set_bg_fn set_bg = (set_bg_fn)dlsym(nv_gtk.wk_lib, "webkit_web_view_set_background_color");
+        if (set_bg) {
+            volt_rgba bg = { 3.0 / 255.0, 9.0 / 255.0, 18.0 / 255.0, 1.0 };
+            set_bg(nv_gtk.webview, &bg);
+        }
+    }
+    if (!volt_win_signals_wired && nv_gtk.g_signal_connect_data) {
+        volt_win_signals_wired = 1;
+        nv_gtk.g_signal_connect_data(nv_gtk.window, "size-allocate",
+                                     (void (*)(void))volt_chrome_on_size_alloc, 0, 0, 0);
+        nv_gtk.g_signal_connect_data(nv_gtk.window, "window-state-event",
+                                     (void (*)(void))volt_chrome_on_win_state, 0, 0, 0);
+        if (nv_gtk.webview) {
+            nv_gtk.g_signal_connect_data(nv_gtk.webview, "load-changed",
+                                         (void (*)(void))volt_chrome_on_load_changed, 0, 0, 0);
+        }
+    }
+    if (nv_gtk.g_timeout_add) {
+        nv_gtk.g_timeout_add(60, volt_chrome_apply_saved_idle, 0);
+    } else if (nv_gtk.g_idle_add) {
+        nv_gtk.g_idle_add(volt_chrome_apply_saved_idle, 0);
+    } else {
+        volt_chrome_apply_saved_idle(0);
+    }
+    return 1;
+}
+
+static int volt_chrome_init_sub(int init_w, int init_h) {
+    if (init_w >= 640 && init_w <= 7680) volt_win_w = init_w;
+    if (init_h >= 420 && init_h <= 4320) volt_win_h = init_h;
+    volt_win_max = 0;
+    volt_win_dirty = 0;
+    volt_win_ready = 0;
+    volt_win_is_sub = 1;
+
+    if (!nv_wv_open || !nv_gtk.window || !nv_gtk.gtk_lib) return 0;
+    typedef void (*set_dec_fn)(void *, int);
+    set_dec_fn set_dec = (set_dec_fn)dlsym(nv_gtk.gtk_lib, "gtk_window_set_decorated");
+    if (set_dec) {
+        set_dec(nv_gtk.window, 0);
+    }
+    if (nv_gtk.webview && nv_gtk.wk_lib) {
+        typedef struct { double red; double green; double blue; double alpha; } volt_rgba;
+        typedef void (*set_bg_fn)(void *, const volt_rgba *);
+        set_bg_fn set_bg = (set_bg_fn)dlsym(nv_gtk.wk_lib, "webkit_web_view_set_background_color");
+        if (set_bg) {
+            volt_rgba bg = { 3.0 / 255.0, 9.0 / 255.0, 18.0 / 255.0, 1.0 };
+            set_bg(nv_gtk.webview, &bg);
+        }
+        if (!volt_win_signals_wired && nv_gtk.g_signal_connect_data) {
+            volt_win_signals_wired = 1;
+            nv_gtk.g_signal_connect_data(nv_gtk.webview, "load-changed",
+                                         (void (*)(void))volt_chrome_on_load_changed, 0, 0, 0);
+        }
+    }
+    if (nv_gtk.g_timeout_add) {
+        nv_gtk.g_timeout_add(60, volt_chrome_apply_saved_idle, 0);
+    }
+    return 1;
+}
+
+static int volt_chrome_pointer(int *rx, int *ry, unsigned int *ts) {
+    typedef void *(*disp_def_fn)(void);
+    typedef void *(*disp_seat_fn)(void *);
+    typedef void *(*seat_ptr_fn)(void *);
+    typedef void (*dev_pos_fn)(void *, void **, int *, int *);
+    typedef unsigned int (*cur_time_fn)(void);
+    disp_def_fn get_disp = (disp_def_fn)dlsym(nv_gtk.gtk_lib, "gdk_display_get_default");
+    disp_seat_fn get_seat = (disp_seat_fn)dlsym(nv_gtk.gtk_lib, "gdk_display_get_default_seat");
+    seat_ptr_fn get_ptr = (seat_ptr_fn)dlsym(nv_gtk.gtk_lib, "gdk_seat_get_pointer");
+    dev_pos_fn get_pos = (dev_pos_fn)dlsym(nv_gtk.gtk_lib, "gdk_device_get_position");
+    cur_time_fn cur_time = (cur_time_fn)dlsym(nv_gtk.gtk_lib, "gtk_get_current_event_time");
+    if (!get_disp || !get_seat || !get_ptr || !get_pos) return 0;
+    void *disp = get_disp();
+    void *seat = disp ? get_seat(disp) : 0;
+    void *ptr = seat ? get_ptr(seat) : 0;
+    if (!ptr) return 0;
+    void *scr = 0;
+    *rx = 0;
+    *ry = 0;
+    get_pos(ptr, &scr, rx, ry);
+    *ts = cur_time ? cur_time() : 0;
+    return 1;
+}
+
+static int volt_chrome_drag(void) {
+    if (!nv_wv_open || !nv_gtk.window || !nv_gtk.gtk_lib) return 0;
+    typedef void (*begin_drag_fn)(void *, int, int, int, unsigned int);
+    begin_drag_fn begin_drag = (begin_drag_fn)dlsym(nv_gtk.gtk_lib, "gtk_window_begin_move_drag");
+    if (!begin_drag) return 0;
+    int rx = 0, ry = 0;
+    unsigned int ts = 0;
+    if (!volt_chrome_pointer(&rx, &ry, &ts)) return 0;
+    begin_drag(nv_gtk.window, 1, rx, ry, ts);
+    return 1;
+}
+
+static int volt_chrome_resize(int edge) {
+    if (!nv_wv_open || !nv_gtk.window || !nv_gtk.gtk_lib) return 0;
+    typedef void (*begin_rsz_fn)(void *, int, int, int, int, unsigned int);
+    begin_rsz_fn begin_rsz = (begin_rsz_fn)dlsym(nv_gtk.gtk_lib, "gtk_window_begin_resize_drag");
+    if (!begin_rsz) return 0;
+    int rx = 0, ry = 0;
+    unsigned int ts = 0;
+    if (!volt_chrome_pointer(&rx, &ry, &ts)) return 0;
+    begin_rsz(nv_gtk.window, edge, 1, rx, ry, ts);
+    return 1;
+}
+
+static int volt_chrome_toggle_max(void) {
+    if (!nv_wv_open || !nv_gtk.window || !nv_gtk.gtk_lib) return 0;
+    typedef void (*win_fn)(void *);
+    if (volt_chrome_is_max()) {
+        volt_win_pending_max = 0;
+        win_fn unmax = (win_fn)dlsym(nv_gtk.gtk_lib, "gtk_window_unmaximize");
+        if (unmax) unmax(nv_gtk.window);
+        volt_win_max = 0;
+        volt_win_dirty = 1;
+        return 0;
+    }
+    volt_chrome_capture_bounds();
+    volt_win_pending_max = 1;
+    if (nv_gtk.gtk_window_maximize) nv_gtk.gtk_window_maximize(nv_gtk.window);
+    volt_win_max = 1;
+    volt_win_dirty = 1;
+    return 1;
+}
+
+static int volt_chrome_minimize(void) {
+    if (!nv_wv_open || !nv_gtk.window || !nv_gtk.gtk_lib) return 0;
+    typedef void (*win_fn)(void *);
+    win_fn iconify = (win_fn)dlsym(nv_gtk.gtk_lib, "gtk_window_iconify");
+    if (!iconify) return 0;
+    iconify(nv_gtk.window);
+    return 1;
+}
+#else
+static int volt_win_w = 1280;
+static int volt_win_h = 820;
+static int volt_win_max = 0;
+static int volt_win_pending_max = 0;
+static int volt_win_dirty = 0;
+static int volt_win_is_sub = 0;
+static double volt_chrome_zoom = 1.0;
+static int volt_chrome_init(int w, int h, int m) { volt_win_w = w; volt_win_h = h; volt_win_max = m; volt_win_is_sub = 0; return 0; }
+static int volt_chrome_init_sub(int w, int h) { volt_win_w = w; volt_win_h = h; volt_win_is_sub = 1; return 0; }
+static void volt_chrome_capture_bounds(void) {}
+static int volt_chrome_drag(void) { return 0; }
+static int volt_chrome_resize(int edge) { (void)edge; return 0; }
+static int volt_chrome_is_max(void) { return volt_win_max; }
+static int volt_chrome_toggle_max(void) { return 0; }
+static int volt_chrome_minimize(void) { return 0; }
+static int volt_chrome_set_zoom(double level) { volt_chrome_zoom = level; return 0; }
+#endif
+}
+
+// --- Window bounds persistence (<dataDir>/ui-window-state.json) --------------
+
+var cachedWinState = {}
+
+method windowStateFile(): string {
+    return path.join(core.dataDir(), "ui-window-state.json")
+}
+
+method clampWinDim(integer val, integer minVal, integer maxVal, integer fallback): integer {
+    if (val < minVal || val > maxVal) {
+        return fallback
+    }
+    return val
+}
+
+// Loads saved {width, height, maximized} (safe defaults 1280x820, false).
+method loadWindowState(): map<string, object> {
+    var width = 1280
+    var height = 820
+    var maximized = false
+    var filePath = windowStateFile()
+    if (os.isFile(filePath)) {
+        var parsed = json.parseOr(os.readFile(filePath), {})
+        if (typeOf(parsed) == "map") {
+            width = clampWinDim(intOf(parsed, "width", 1280), 800, 7680, 1280)
+            height = clampWinDim(intOf(parsed, "height", 820), 540, 4320, 820)
+            maximized = boolOf(parsed, "maximized", false)
+        }
+    }
+    cachedWinState = {"width": width, "height": height, "maximized": maximized}
+    return cachedWinState
+}
+
+method windowTrackedWidth(): integer {
+    // Platform: all; reads process-static C int volt_win_w and returns a boxed Novus integer by value.
+    c { return nv_int(volt_win_w); }
+}
+
+method windowTrackedHeight(): integer {
+    // Platform: all; reads process-static C int volt_win_h and returns a boxed Novus integer by value.
+    c { return nv_int(volt_win_h); }
+}
+
+method windowTrackedMaximized(): bool {
+    // Platform: all; reads process-static C int volt_win_max and returns a Novus bool by value.
+    c { return nv_bool(volt_win_max != 0); }
+}
+
+method windowStateDirty(): bool {
+    // Platform: all; reads process-static C int volt_win_dirty and returns a Novus bool by value.
+    c { return nv_bool(volt_win_dirty != 0); }
+}
+
+method windowClearDirty() {
+    // Platform: all; resets process-static C int volt_win_dirty to 0 (no heap/handle access).
+    c { volt_win_dirty = 0; }
+}
+
+method windowCaptureNow() {
+    // Platform: Linux GTK3 (no-op elsewhere); queries live nv_gtk.window bounds while nv_wv_open != 0.
+    c { volt_chrome_capture_bounds(); }
+}
+
+method windowIsSubWindow(): bool {
+    // Platform: all; reads process-static C int volt_win_is_sub and returns a Novus bool by value.
+    c { return nv_bool(volt_win_is_sub != 0); }
+}
+
+method saveWindowStateNow() {
+    if (windowIsSubWindow()) {
+        return
+    }
+    windowCaptureNow()
+    var width = clampWinDim(windowTrackedWidth(), 800, 7680, 1280)
+    var height = clampWinDim(windowTrackedHeight(), 540, 4320, 820)
+    var maximized = windowTrackedMaximized()
+    windowClearDirty()
+    var payload = {"width": width, "height": height, "maximized": maximized}
+    cachedWinState = payload
+    core.writeFileAtomic(windowStateFile(), json.stringify(payload) + "\n")
+}
+
+// Called from App.tick(): writes only when bounds or maximized state actually changed.
+method flushWindowStateIfDirty() {
+    windowCaptureNow()
+    if (windowStateDirty()) {
+        saveWindowStateNow()
+    }
+}
+
+method windowInitChrome(): bool {
+    if (cachedWinState.has("width") == false) {
+        loadWindowState()
+    }
+    var width = intOf(cachedWinState, "width", 1280)
+    var height = intOf(cachedWinState, "height", 820)
+    var maximizedFlag = 0
+    if (boolOf(cachedWinState, "maximized", false)) {
+        maximizedFlag = 1
+    }
+    // Platform: Linux GTK3/WebKit2GTK (stub elsewhere); passes Novus ints as C ints by value; no pointers retained.
+    c { return nv_bool(volt_chrome_init((int)nv_ival($width), (int)nv_ival($height), (int)nv_ival($maximizedFlag))); }
+}
+
+method windowInitSubChrome(integer width, integer height): bool {
+    // Platform: Linux GTK3/WebKit2GTK (stub elsewhere); passes Novus ints as C ints by value; no pointers retained.
+    c { return nv_bool(volt_chrome_init_sub((int)nv_ival($width), (int)nv_ival($height))); }
+}
+
+method windowBeginDrag(): bool {
+    // Platform: Linux GTK3 (stub elsewhere); invokes gtk_window_begin_move_drag on live nv_gtk.window, returns bool.
+    c { return nv_bool(volt_chrome_drag()); }
+}
+
+method windowBeginResize(integer edge): bool {
+    // Platform: Linux GTK3 (stub elsewhere); passes GdkWindowEdge int by value to gtk_window_begin_resize_drag, returns bool.
+    c { return nv_bool(volt_chrome_resize((int)nv_ival($edge))); }
+}
+
+method windowIsMaximized(): bool {
+    // Platform: Linux GTK3 (cached flag elsewhere); queries gtk_window_is_maximized on live nv_gtk.window, returns bool.
+    c { return nv_bool(volt_chrome_is_max()); }
+}
+
+method windowToggleMaximize(): bool {
+    // Platform: Linux GTK3 (stub elsewhere); toggles maximize on live nv_gtk.window, returns resulting bool state.
+    c { return nv_bool(volt_chrome_toggle_max()); }
+}
+
+method windowMinimize(): bool {
+    // Platform: Linux GTK3 (stub elsewhere); iconifies live nv_gtk.window via gtk_window_iconify.
+    c { return nv_bool(volt_chrome_minimize()); }
+}
+
+method windowSetZoom(float factor): bool {
+    // Platform: Linux WebKit2GTK (cached value elsewhere); passes Novus float as C double to webkit_web_view_set_zoom_level.
+    c { return nv_bool(volt_chrome_set_zoom(nv_fval($factor))); }
+}

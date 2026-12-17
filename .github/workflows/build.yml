@@ -1,6 +1,7 @@
-# Reusable build: the Novus backend for all targets and the installers of every platform, uploaded as
-# the artifacts backend-dist and assets-<target>. Called by release.yml (tag push) and beta.yml
-# (push to master). With `version`, app/package.json gets that version before the build.
+# Reusable build workflow for the unified native Novus VoltLauncher app.
+# Builds Linux (x64, arm64), Windows (x64, arm64), and macOS (arm64) binaries and installers,
+# uploading assets-<target> artifacts for release.yml (tag push) and beta.yml (push to master).
+# With `version`, project.nv, src/main.nv, and src/core/state.nv are updated before building.
 
 name: Build
 
@@ -8,7 +9,14 @@ on:
   workflow_call:
     inputs:
       version:
-        description: 'Version to build; empty keeps the version in app/package.json'
+        description: 'Version to build; empty keeps the version in project.nv'
+        type: string
+        required: false
+        default: ''
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional version override (e.g. 0.3.0-dev.test)'
         type: string
         required: false
         default: ''
@@ -17,18 +25,19 @@ permissions:
   contents: read
 
 env:
-  NOVUS_VERSION: v0.1.0-pre.alpha.8
+  NOVUS_VERSION: v0.1.0-pre.alpha.11
   ZIG_VERSION: 0.16.0
-  NODE_VERSION: 22
-  PNPM_VERSION: 10
 
 defaults:
   run:
     shell: bash
 
 jobs:
-  backend:
+  build-cross:
+    name: Build & Cross-Compile (Linux + Windows)
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
@@ -37,32 +46,71 @@ jobs:
         with:
           version: ${{ env.ZIG_VERSION }}
 
-      - name: Download novusc
+      - name: Cache Novus compiler
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/novus-bin
+          key: novus-${{ env.NOVUS_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install novusc
+        env:
+          NOVUS_BIN_DIR: ${{ runner.temp }}/novus-bin
         run: |
-          mkdir -p "$RUNNER_TEMP/bin"
-          curl -fsSL -o "$RUNNER_TEMP/bin/novusc" \
-            "https://github.com/ezTxmMC/novus/releases/download/${NOVUS_VERSION}/novusc-x86_64-linux-musl"
-          chmod +x "$RUNNER_TEMP/bin/novusc"
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/bin/novusc" version
+          bash scripts/install-novus.sh
+          echo "$NOVUS_BIN_DIR" >> "$GITHUB_PATH"
 
-      - name: Smoke test the host build
-        run: backend/scripts/smoke.sh --build
+      - name: Cache Novus dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.novus/deps
+          key: novus-deps-${{ hashFiles('project.nv') }}
 
-      - name: Cross compile all targets
-        run: backend/scripts/build-release.sh
+      - name: Fetch Novus dependencies
+        run: novusc deps
 
-      - name: Pack backend binaries
-        run: tar -C backend -czf backend-dist.tar.gz dist
+      - name: Resolve and apply build version
+        id: ver
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            python3 scripts/set-version.py --set "${{ inputs.version }}"
+          fi
+          VERSION="$(python3 scripts/set-version.py --get)"
+          echo "Building VoltLauncher $VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Typecheck
+        run: novusc check --offline
+
+      - name: Build host binary and Tailwind CSS
+        run: |
+          novusc build --offline -o volt-launcher
+          ./volt-launcher --build-css
+
+      - name: Run selftest and API smoke checks
+        run: python3 scripts/smoke.py --binary ./volt-launcher --expect-version "${{ steps.ver.outputs.version }}"
+
+      - name: Cross-compile Linux and Windows binaries
+        run: |
+          mkdir -p dist/linux-x64 dist/linux-arm64 dist/win-x64 dist/win-arm64
+          novusc build --offline --target x86_64-linux-gnu.2.28  --cflags "-s" -o dist/linux-x64/volt-launcher
+          novusc build --offline --target aarch64-linux-gnu.2.28 --cflags "-s" -o dist/linux-arm64/volt-launcher
+          novusc build --offline --target x86_64-windows-gnu     --cflags "-s" -o dist/win-x64/volt-launcher.exe
+          novusc build --offline --target aarch64-windows-gnu    --cflags "-s" -o dist/win-arm64/volt-launcher.exe
+          rm -f dist/*/*.pdb
+          ls -lh dist/*/*
+
+      - name: Pack compiled binaries and CSS
+        run: tar -czf dist-binaries.tar.gz dist public/app.css
 
       - uses: actions/upload-artifact@v4
         with:
-          name: backend-dist
-          path: backend-dist.tar.gz
+          name: dist-binaries
+          path: dist-binaries.tar.gz
           if-no-files-found: error
 
   linux:
-    needs: backend
+    name: Package ${{ matrix.target }}
+    needs: build-cross
     strategy:
       fail-fast: false
       matrix:
@@ -77,52 +125,24 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: backend-dist
+          name: dist-binaries
 
-      - name: Unpack backend binaries
-        run: tar -xzf backend-dist.tar.gz -C backend
+      - name: Unpack binaries and CSS
+        run: tar -xzf dist-binaries.tar.gz
 
-      - name: Install packaging tools
+      - name: Install Linux packaging tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y rpm flatpak flatpak-builder
-          # Ubuntu 24.04 blocks the unprivileged user namespaces flatpak-builder needs.
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          sudo flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-          sudo flatpak install -y --noninteractive flathub \
-            org.freedesktop.Platform//24.08 org.freedesktop.Sdk//24.08 org.electronjs.Electron2.BaseApp//24.08
+          sudo apt-get install -y rpm libfuse2 || sudo apt-get install -y rpm
 
-      - uses: pnpm/action-setup@v4
-        with:
-          version: ${{ env.PNPM_VERSION }}
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: pnpm
-          cache-dependency-path: app/pnpm-lock.yaml
-
-      - name: Set the app version
-        if: inputs.version != ''
-        working-directory: app
-        run: npm pkg set version="${{ inputs.version }}"
-
-      - name: Install and build app
-        working-directory: app
+      - name: Package Linux installers
         run: |
-          pnpm install --frozen-lockfile
-          pnpm build
-
-      - name: Package
-        working-directory: app
-        run: node scripts/package.mjs ${{ matrix.target }}
-
-      - name: Collect installers
-        run: |
-          mkdir -p upload
-          find app/release -maxdepth 1 -type f \( -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' \
-            -o -name '*.zip' -o -name '*.tar.gz' -o -name '*.flatpak' \) -exec cp {} upload/ \;
-          ls -la upload
+          bash scripts/package-linux.sh \
+            "${{ matrix.target }}" \
+            "${{ needs.build-cross.outputs.version }}" \
+            "dist/${{ matrix.target }}/volt-launcher" \
+            upload
+          ls -lh upload
 
       - uses: actions/upload-artifact@v4
         with:
@@ -131,48 +151,25 @@ jobs:
           if-no-files-found: error
 
   windows:
-    needs: backend
+    name: Package Windows (x64 + arm64)
+    needs: build-cross
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/download-artifact@v4
         with:
-          name: backend-dist
+          name: dist-binaries
 
-      - name: Unpack backend binaries
-        run: tar -xzf backend-dist.tar.gz -C backend
+      - name: Unpack binaries and CSS
+        run: tar -xzf dist-binaries.tar.gz
 
-      - uses: pnpm/action-setup@v4
-        with:
-          version: ${{ env.PNPM_VERSION }}
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: pnpm
-          cache-dependency-path: app/pnpm-lock.yaml
-
-      - name: Set the app version
-        if: inputs.version != ''
-        working-directory: app
-        run: npm pkg set version="${{ inputs.version }}"
-
-      - name: Install and build app
-        working-directory: app
+      - name: Package Windows installers
+        shell: pwsh
         run: |
-          pnpm install --frozen-lockfile
-          pnpm build
-
-      - name: Package
-        working-directory: app
-        run: node scripts/package.mjs win-x64 win-arm64
-
-      - name: Collect installers
-        run: |
-          mkdir -p upload
-          find app/release -maxdepth 1 -type f \( -name '*.exe' -o -name '*.msi' -o -name '*.zip' \) -exec cp {} upload/ \;
-          ls -la upload
+          ./scripts/package-windows.ps1 -Target win-x64   -Version "${{ needs.build-cross.outputs.version }}" -Binary dist/win-x64/volt-launcher.exe   -OutDir upload
+          ./scripts/package-windows.ps1 -Target win-arm64 -Version "${{ needs.build-cross.outputs.version }}" -Binary dist/win-arm64/volt-launcher.exe -OutDir upload
+          Get-ChildItem upload
 
       - uses: actions/upload-artifact@v4
         with:
@@ -181,51 +178,59 @@ jobs:
           if-no-files-found: error
 
   mac:
-    needs: backend
+    name: Build & Package macOS (arm64)
+    needs: build-cross
     runs-on: macos-14
-    env:
-      # Builds are unsigned. Add signing and notarization secrets to this job to change that.
-      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/download-artifact@v4
         with:
-          name: backend-dist
+          name: dist-binaries
 
-      - name: Unpack backend binaries
-        run: tar -xzf backend-dist.tar.gz -C backend
+      - name: Unpack prebuilt Tailwind CSS
+        run: tar -xzf dist-binaries.tar.gz public/app.css
 
-      - uses: pnpm/action-setup@v4
+      - name: Cache Novus compiler
+        uses: actions/cache@v4
         with:
-          version: ${{ env.PNPM_VERSION }}
+          path: ${{ runner.temp }}/novus-bin
+          key: novus-${{ env.NOVUS_VERSION }}-${{ runner.os }}-${{ runner.arch }}
 
-      - uses: actions/setup-node@v4
+      - name: Install novusc
+        env:
+          NOVUS_BIN_DIR: ${{ runner.temp }}/novus-bin
+        run: |
+          bash scripts/install-novus.sh
+          echo "$NOVUS_BIN_DIR" >> "$GITHUB_PATH"
+
+      - name: Cache Novus dependencies
+        uses: actions/cache@v4
         with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: pnpm
-          cache-dependency-path: app/pnpm-lock.yaml
+          path: ~/.novus/deps
+          key: novus-deps-${{ hashFiles('project.nv') }}
 
-      - name: Set the app version
-        if: inputs.version != ''
-        working-directory: app
-        run: npm pkg set version="${{ inputs.version }}"
+      - name: Fetch Novus dependencies
+        run: novusc deps
 
-      - name: Install and build app
-        working-directory: app
+      - name: Apply build version
+        run: python3 scripts/set-version.py --set "${{ needs.build-cross.outputs.version }}"
+
+      - name: Build native macOS binary
         run: |
-          pnpm install --frozen-lockfile
-          pnpm build
+          mkdir -p dist/mac-arm64
+          novusc build --offline -o dist/mac-arm64/volt-launcher
 
-      - name: Package
-        working-directory: app
-        run: node scripts/package.mjs mac-arm64
+      - name: Smoke test macOS binary
+        run: python3 scripts/smoke.py --binary dist/mac-arm64/volt-launcher --expect-version "${{ needs.build-cross.outputs.version }}"
 
-      - name: Collect installers
+      - name: Package macOS app, zip, and dmg
         run: |
-          mkdir -p upload
-          find app/release -maxdepth 1 -type f \( -name '*.dmg' -o -name '*.zip' \) -exec cp {} upload/ \;
-          ls -la upload
+          bash scripts/package-macos.sh \
+            "${{ needs.build-cross.outputs.version }}" \
+            dist/mac-arm64/volt-launcher \
+            upload
+          ls -lh upload
 
       - uses: actions/upload-artifact@v4
         with:

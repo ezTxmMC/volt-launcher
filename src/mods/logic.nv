@@ -1,0 +1,692 @@
+package mods
+
+import os
+import path
+import thread
+import time
+import src/core
+
+// Scanning, identification, update checks and updates of the content of a
+// profile (mods, resource packs, shader packs, data packs). Every function
+// takes a ContentLoc (store.nv); the mods endpoints pass the "mods" location.
+
+private final DISABLED_SUFFIX = ".disabled"
+private final BACKUP_DIR = ".volt-backup"
+
+// --- file names ------------------------------------------------------------------
+
+// The file extension of a content kind: jars for mods, zips for the packs.
+method contentExtension(string kind): string {
+    if (kind == "mods") {
+        return ".jar"
+    }
+    return ".zip"
+}
+
+// A content file name as it may appear on disk: <name>.jar|.zip or the same
+// with ".disabled", no path.
+method isContentFileName(string kind, string name): bool {
+    var ext = contentExtension(kind)
+    if (name.endsWith(ext) == false && name.endsWith(ext + DISABLED_SUFFIX) == false) {
+        return false
+    }
+    if (name.contains("/") || name.contains("\\") || name.contains("..") || name.contains(chr(0))) {
+        return false
+    }
+    if (name.startsWith(".") || name == ext || name == ext + DISABLED_SUFFIX) {
+        return false
+    }
+    return true
+}
+
+method isModFileName(string name): bool {
+    return isContentFileName("mods", name)
+}
+
+// 400 unless `name` is a valid file name of the kind.
+method requireContentFileName(string kind, string name): string {
+    if (isContentFileName(kind, name) == false) {
+        var ext = contentExtension(kind)
+        core.badRequest("invalid file name '" + name + "' (expected <name>" + ext + " or <name>" + ext + ".disabled, no path)")
+    }
+    return name
+}
+
+method requireModFileName(string name): string {
+    return requireContentFileName("mods", name)
+}
+
+method isEnabledName(string name): bool {
+    return name.endsWith(DISABLED_SUFFIX) == false
+}
+
+// The name without ".disabled" for a disabled file, the name itself otherwise.
+method enabledNameOf(string name): string {
+    if (isEnabledName(name)) {
+        return name
+    }
+    return name.substring(0, name.length() - DISABLED_SUFFIX.length())
+}
+
+// The name a file gets when its enabled state is flipped to `enabled`.
+method nameWithState(string name, bool enabled): string {
+    var base = enabledNameOf(name)
+    if (enabled) {
+        return base
+    }
+    return base + DISABLED_SUFFIX
+}
+
+// --- scanning ----------------------------------------------------------------------
+
+// The content file names of the location (sorted, files only; [] when the folder is missing).
+method contentFileNames(ContentLoc loc): array {
+    var names = []
+    if (os.isDir(loc.dir()) == false) {
+        return names
+    }
+    for (name in os.listDir(loc.dir())) {
+        if (isContentFileName(loc.kind(), name) && os.isFile(path.join(loc.dir(), name))) {
+            names.append(name)
+        }
+    }
+    return names
+}
+
+// {"sha1", "metadata"} of a file of the location; metadata only for mods.
+method hashOf(ContentLoc loc, string file): map<string, object> {
+    return fileInfoFor(file, os.fileSize(file), os.modifiedMillis(file), loc.kind() == "mods")
+}
+
+// One ModFile entry; `mods` is the store (sha1 -> entry).
+method modFile(ContentLoc loc, string name, map<string, object> mods): map<string, object> {
+    var file = path.join(loc.dir(), name)
+    var size = os.fileSize(file)
+    var info = hashOf(loc, file)
+    var sha = info["sha1"]
+    var source = core.none()
+    var update = core.none()
+    if (mods.has(sha) && core.isMap(mods[sha])) {
+        source = core.getOr(mods[sha], "source", core.none())
+        update = core.getOr(mods[sha], "update", core.none())
+    }
+    var metadata = core.none()
+    if (loc.kind() == "mods") {
+        metadata = info["metadata"]
+    }
+    return {
+        "fileName": name,
+        "enabled": isEnabledName(name),
+        "size": size,
+        "sha1": sha,
+        "metadata": metadata,
+        "source": source,
+        "update": update
+    }
+}
+
+// Cold reads (jars the cache does not know) run on this many threads: the work is reading and
+// hashing, so a few threads use the disk and the processor without holding many jars in memory.
+private final SCAN_THREADS = 6
+
+// Reads one file into the in-memory cache; a failing file is left to the sequential pass.
+method scanWorker(array files, bool withMetadata, integer next) {
+    while (true) {
+        var index = thread.add(next, 1) - 1
+        if (index >= files.length()) {
+            return
+        }
+        var file = "" + files[index]
+        var outcome = core.runTrapped(ScanOneTask{file = file, withMetadata = withMetadata})
+        if (outcome.failed()) {
+            core.logWarn("mods: cannot read " + file + ": " + outcome.error())
+        }
+    }
+}
+
+define class ScanOneTask {
+    private string file: get, set
+    private bool withMetadata: get, set
+
+    method run(): object {
+        fileInfoFor(file, os.fileSize(file), os.modifiedMillis(file), withMetadata)
+        return true
+    }
+}
+
+method warmColdScanFiles(array cold, bool withMetadata) {
+    if (cold.length() <= 1) {
+        return
+    }
+    var workers = SCAN_THREADS
+    if (workers > cold.length()) {
+        workers = cold.length()
+    }
+    var next = thread.counter(0)
+    var handles = []
+    var i = 0
+    while (i < workers) {
+        handles.append(thread scanWorker(cold, withMetadata, next))
+        i = i + 1
+    }
+    thread.joinAll(handles)
+}
+
+// ModFile[] of the location (the folder is not created here). The cache of earlier scans is loaded
+// first, so only new or changed files are read; those are read in parallel and the cache is saved.
+method scanContent(ContentLoc loc): array {
+    var mods = loadStore(loc)
+    var names = contentFileNames(loc)
+    scanCacheLoad(loc)
+    var withMetadata = loc.kind() == "mods"
+    var flag = "h"
+    if (withMetadata) {
+        flag = "m"
+    }
+    // The files the in-memory cache (filled from disk above) does not know yet.
+    var cold = []
+    for (name in names) {
+        var file = path.join(loc.dir(), name)
+        if (fileInfoKnown(file, os.fileSize(file), os.modifiedMillis(file), flag) == false) {
+            cold.append(file)
+        }
+    }
+    warmColdScanFiles(cold, withMetadata)
+    var out = []
+    var rows = []
+    for (name in names) {
+        var entry = modFile(loc, name, mods)
+        out.append(entry)
+        var filePath = path.join(loc.dir(), name)
+        rows.append({
+            "name": name, "size": os.fileSize(filePath), "modified": os.modifiedMillis(filePath),
+            "sha1": entry["sha1"], "metadata": entry["metadata"]
+        })
+    }
+    if (cold.length() > 0 || os.isFile(scanCachePath(loc)) == false) {
+        if (os.isDir(path.dirname(loc.store())) || names.length() > 0) {
+            scanCacheSave(loc, rows)
+        }
+    }
+    return out
+}
+
+// True when a file other than `except` has this sha1.
+method otherFileHasSha(ContentLoc loc, string except, string sha): bool {
+    for (name in contentFileNames(loc)) {
+        if (name != except) {
+            var info = hashOf(loc, path.join(loc.dir(), name))
+            if (info["sha1"] == sha) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// --- small helpers ----------------------------------------------------------------------
+
+method toFloat(integer value): float {
+    float result = value
+    return result
+}
+
+// The step `done` of `total`, mapped into from..to.
+method stepProgress(float from, float to, integer done, integer total): float {
+    if (total <= 0) {
+        return to
+    }
+    return from + (to - from) * toFloat(done) / toFloat(total)
+}
+
+method uniqueStrings(array values): array {
+    var seen = {}
+    var out = []
+    for (item in values) {
+        if (core.isString(item) && seen.has(item) == false) {
+            seen[item] = true
+            out.append(item)
+        }
+    }
+    return out
+}
+
+method slice(array values, integer from, integer to): array {
+    var out = []
+    var i = from
+    while (i < to && i < values.length()) {
+        out.append(values[i])
+        i = i + 1
+    }
+    return out
+}
+
+// --- identify ---------------------------------------------------------------------------
+
+// Identifies one batch of unknown file hashes on Modrinth and saves matched sources.
+method identifyChunk(string jobId, ContentLoc loc, array chunk, map<string, object> nameBySha, map<string, object> metadataBySha): integer {
+    var versions = versionsByHash(chunk)
+    var projectIds = []
+    for (sha in chunk) {
+        if (versions.has(sha) && core.isMap(versions[sha])) {
+            projectIds.append(field(versions[sha], "project_id"))
+        }
+    }
+    var titles = projectTitlesOrEmpty(uniqueStrings(projectIds))
+    core.checkCancelled(jobId)
+    var puts = []
+    var found = 0
+    for (sha in chunk) {
+        if (versions.has(sha) && core.isMap(versions[sha])) {
+            var source = sourceOf(versions[sha], titles, metadataBySha[sha])
+            if (core.isNull(source) == false) {
+                puts.append({"sha1": sha, "fileName": nameBySha[sha], "source": source})
+                found = found + 1
+            }
+        }
+    }
+    if (puts.length() > 0) {
+        changeStore(loc, puts, [])
+    }
+    return found
+}
+
+// Asks Modrinth for every file without a source and records what it knows.
+// Progress goes from `from` to `to`. Returns {"total", "identified", "unknown", "queried"}.
+method identifyContent(string jobId, ContentLoc loc, float from, float to): map<string, object> {
+    core.jobProgress(jobId, from, "Lese Dateien")
+    var files = scanContent(loc)
+    var pending = []
+    var nameBySha = {}
+    var metadataBySha = {}
+    for (entry in files) {
+        var sha = entry["sha1"]
+        if (core.isNull(entry["source"]) && nameBySha.has(sha) == false) {
+            pending.append(sha)
+            nameBySha[sha] = entry["fileName"]
+            metadataBySha[sha] = entry["metadata"]
+        }
+    }
+    var found = 0
+    var done = 0
+    while (done < pending.length()) {
+        core.checkCancelled(jobId)
+        var chunk = slice(pending, done, done + MODRINTH_BATCH)
+        core.jobProgress(jobId, stepProgress(from, to, done, pending.length()), "Identifiziere " + (done + chunk.length()) + " / " + pending.length())
+        found = found + identifyChunk(jobId, loc, chunk, nameBySha, metadataBySha)
+        done = done + chunk.length()
+    }
+    core.jobProgress(jobId, to, "" + found + " von " + pending.length() + " Dateien erkannt")
+    var identified = 0
+    for (entry in scanContent(loc)) {
+        if (core.isNull(entry["source"]) == false) {
+            identified = identified + 1
+        }
+    }
+    return {"total": files.length(), "identified": identified, "unknown": files.length() - identified, "queried": pending.length()}
+}
+
+// The ModFile source of a Modrinth version object, or null when it lacks ids.
+method sourceOf(object version, map<string, object> titles, object metadata): object {
+    var projectId = textField(version, "project_id")
+    var versionId = textField(version, "id")
+    if (core.isNull(projectId) || core.isNull(versionId)) {
+        return core.none()
+    }
+    var name = core.none()
+    if (titles.has(projectId)) {
+        name = titles[projectId]
+    }
+    if (core.isNull(name)) {
+        name = textField(metadata, "name")
+    }
+    if (core.isNull(name)) {
+        name = textField(version, "name")
+    }
+    return {
+        "provider": "modrinth",
+        "projectId": projectId,
+        "versionId": versionId,
+        "versionNumber": textField(version, "version_number"),
+        "name": name
+    }
+}
+
+// --- check updates ------------------------------------------------------------------------
+
+method stringArray(object value): array {
+    var out = []
+    if (core.isArray(value)) {
+        for (item in value) {
+            if (core.isString(item)) {
+                out.append(item)
+            }
+        }
+    }
+    return out
+}
+
+// The ModFile update of a latest-version object, or null when it is the
+// installed version (or unusable).
+method updateOf(object version, string currentSha, object source): object {
+    var versionId = textField(version, "id")
+    var file = primaryFile(version)
+    if (core.isNull(versionId) || core.isNull(file)) {
+        return core.none()
+    }
+    if (versionId == field(source, "versionId")) {
+        return core.none()
+    }
+    var sha = textField(field(file, "hashes"), "sha1")
+    var url = textField(file, "url")
+    var fileName = textField(file, "filename")
+    if (core.isNull(sha) || core.isNull(url) || core.isNull(fileName)) {
+        return core.none()
+    }
+    sha = sha.toLower()
+    if (sha == currentSha) {
+        return core.none()
+    }
+    return {
+        "versionId": versionId,
+        "versionNumber": textField(version, "version_number"),
+        "fileName": fileName,
+        "sha1": sha,
+        "url": url,
+        "gameVersions": stringArray(field(version, "game_versions")),
+        "loaders": stringArray(field(version, "loaders"))
+    }
+}
+
+// Identifies unknown files, then asks Modrinth for the latest version of every
+// identified one (for `loaders` and `gameVersions`) and stores `update`.
+method checkContent(string jobId, ContentLoc loc, array loaders, array gameVersions): map<string, object> {
+    var identify = identifyContent(jobId, loc, 0.0, 0.4)
+    core.checkCancelled(jobId)
+    var files = scanContent(loc)
+    var hashes = []
+    var sourceBySha = {}
+    for (entry in files) {
+        var sha = entry["sha1"]
+        if (core.isNull(entry["source"]) == false && sourceBySha.has(sha) == false) {
+            hashes.append(sha)
+            sourceBySha[sha] = entry["source"]
+        }
+    }
+    var updates = 0
+    var done = 0
+    while (done < hashes.length()) {
+        core.checkCancelled(jobId)
+        var chunk = slice(hashes, done, done + MODRINTH_BATCH)
+        core.jobProgress(jobId, stepProgress(0.4, 1.0, done, hashes.length()), "Prüfe Updates " + (done + chunk.length()) + " / " + hashes.length())
+        var latest = latestVersionsByHash(chunk, loaders, gameVersions)
+        var puts = []
+        for (sha in chunk) {
+            var update = core.none()
+            if (latest.has(sha) && core.isMap(latest[sha])) {
+                update = updateOf(latest[sha], sha, sourceBySha[sha])
+            }
+            if (core.isNull(update) == false) {
+                updates = updates + 1
+            }
+            puts.append({"sha1": sha, "update": update})
+        }
+        changeStore(loc, puts, [])
+        done = done + chunk.length()
+    }
+    core.jobProgress(jobId, 1.0, "" + updates + " Updates verfügbar")
+    return {
+        "total": files.length(),
+        "identified": identify["identified"],
+        "checked": hashes.length(),
+        "updates": updates
+    }
+}
+
+// --- install an update / version ---------------------------------------------------
+
+define class WriteBytesTask {
+    private string target: get, set
+    private string content: get, set
+
+    method run(): object {
+        os.writeFile(target, content)
+        return true
+    }
+}
+
+// <dir>/.volt-backup/<fileName>.<timestamp>, made unique.
+method backupPath(string dir, string fileName): string {
+    var backupDir = core.ensureDir(path.join(dir, BACKUP_DIR))
+    var stamp = time.format(time.now(), "%Y%m%dT%H%M%SZ")
+    var target = path.join(backupDir, fileName + "." + stamp)
+    var suffix = 1
+    while (os.exists(target)) {
+        target = path.join(backupDir, fileName + "." + stamp + "-" + suffix)
+        suffix = suffix + 1
+    }
+    return target
+}
+
+// Writes downloaded content to a temporary file, backs up the old file, and moves the download into place.
+method swapDownloadedFile(string dir, string fileName, string targetName, string content): string {
+    var oldFile = path.join(dir, fileName)
+    var targetFile = path.join(dir, targetName)
+    // Never ends in the content extension, so a scan never lists a half written download.
+    var downloadPath = path.join(dir, ".volt-download-" + core.newId() + ".tmp")
+    var written = core.runTrapped(WriteBytesTask{target = downloadPath, content = content})
+    if (written.failed()) {
+        os.remove(downloadPath)
+        core.internal("cannot write " + downloadPath + ": " + written.error())
+    }
+    var backup = backupPath(dir, fileName)
+    if (os.rename(oldFile, backup) == false) {
+        os.remove(downloadPath)
+        core.internal("cannot move '" + fileName + "' to " + BACKUP_DIR)
+    }
+    if (os.rename(downloadPath, targetFile) == false) {
+        os.rename(backup, oldFile)
+        os.remove(downloadPath)
+        core.internal("cannot move the download to '" + targetName + "'")
+    }
+    return backup
+}
+
+// Persists the updated file's source metadata and removes the superseded hash when unused.
+method recordInstalledUpdate(ContentLoc loc, map<string, object> current, map<string, object> update, string targetName, string newSha1) {
+    var oldSource = current["source"]
+    var newSource = {
+        "provider": "modrinth",
+        "projectId": field(oldSource, "projectId"),
+        "versionId": core.getOr(update, "versionId", core.none()),
+        "versionNumber": core.getOr(update, "versionNumber", core.none()),
+        "name": field(oldSource, "name")
+    }
+    var removes = []
+    if (current["sha1"] != newSha1 && otherFileHasSha(loc, targetName, current["sha1"]) == false) {
+        removes.append(current["sha1"])
+    }
+    changeStore(loc, [{"sha1": newSha1, "fileName": targetName, "source": newSource, "update": core.none()}], removes)
+}
+
+// Replaces the file with the release described by `update`
+// ({versionId, versionNumber, fileName, sha1, url}). The download is verified
+// before the old file moves to .volt-backup. Keeps the enabled state. Returns the new ModFile.
+method installUpdate(string jobId, ContentLoc loc, string fileName, map<string, object> update, float from, float to): map<string, object> {
+    requireContentFileName(loc.kind(), fileName)
+    var dir = loc.dir()
+    var current = modFile(loc, fileName, loadStore(loc))
+    var newBase = core.getOr(update, "fileName", "")
+    if (core.isString(newBase) == false || isContentFileName(loc.kind(), newBase) == false || newBase.endsWith(DISABLED_SUFFIX)) {
+        core.upstream("Modrinth named the new version of '" + fileName + "' with an unusable file name")
+    }
+    var targetName = "" + newBase
+    if (isEnabledName(fileName) == false) {
+        targetName = targetName + DISABLED_SUFFIX
+    }
+    if (targetName != fileName && os.exists(path.join(dir, targetName))) {
+        core.conflict("'" + targetName + "' already exists in the folder")
+    }
+    var expected = ("" + core.getOr(update, "sha1", "")).toLower()
+
+    core.jobProgress(jobId, from, "Lade " + newBase)
+    var content = modrinthDownload("" + core.getOr(update, "url", ""))
+    var got = sha1Hex(content)
+    if (got != expected) {
+        core.upstream("sha1 mismatch for " + newBase + ": expected " + expected + ", got " + got)
+    }
+    core.checkCancelled(jobId)
+    core.jobProgress(jobId, from + (to - from) * 0.8, "Installiere " + newBase)
+
+    var backup = swapDownloadedFile(dir, fileName, targetName, content)
+    core.logInfo("mods: " + loc.profileId() + ": " + loc.kind() + ": " + fileName + " -> " + targetName + " (backup " + backup + ")")
+    recordInstalledUpdate(loc, current, update, targetName, got)
+    core.jobProgress(jobId, to, newBase + " installiert")
+    return modFile(loc, targetName, loadStore(loc))
+}
+
+// Installs the update the store knows for the file.
+method updateContent(string jobId, ContentLoc loc, string fileName, float from, float to): map<string, object> {
+    requireContentFileName(loc.kind(), fileName)
+    if (os.isFile(path.join(loc.dir(), fileName)) == false) {
+        core.notFound("file '" + fileName + "' not found")
+    }
+    var current = modFile(loc, fileName, loadStore(loc))
+    var update = current["update"]
+    if (core.isMap(update) == false) {
+        core.conflict("no update known for '" + fileName + "' (run check-updates first)")
+    }
+    return installUpdate(jobId, loc, fileName, update, from, to)
+}
+
+// Installs every known update of the location, one by one; the job's progress
+// runs from from to to. Used by the update-all job.
+method updateAllContent(string jobId, ContentLoc loc): map<string, object> {
+    var names = []
+    for (entry in scanContent(loc)) {
+        if (core.isMap(entry["update"])) {
+            names.append(entry["fileName"])
+        }
+    }
+    var updated = []
+    var failed = []
+    var i = 0
+    while (i < names.length()) {
+        core.checkCancelled(jobId)
+        var name = names[i]
+        var from = stepProgress(0.0, 1.0, i, names.length())
+        var to = stepProgress(0.0, 1.0, i + 1, names.length())
+        core.jobProgress(jobId, from, "Update " + (i + 1) + " / " + names.length() + ": " + name)
+        var outcome = core.runTrapped(UpdateOneTask{jobId = jobId, loc = loc, fileName = name, from = from, to = to})
+        i = i + 1
+        if (outcome.failed()) {
+            if (core.isCancelFailure(outcome.error())) {
+                core.raiseCancelled()
+            }
+            var failure = core.decodeFailure(outcome.error())
+            core.logWarn("mods: " + loc.profileId() + ": update of " + name + " failed: " + failure["message"])
+            failed.append({"fileName": name, "error": failure["message"]})
+            continue
+        }
+        updated.append({"from": name, "to": outcome.result()["fileName"]})
+    }
+    if (names.length() > 0 && failed.length() == names.length()) {
+        var messages = []
+        for (failedItem in failed) {
+            messages.append(failedItem["fileName"] + ": " + failedItem["error"])
+        }
+        core.fail(502, "upstream", "no update could be installed - " + messages.join("; "))
+    }
+    core.jobProgress(jobId, 1.0, "" + updated.length() + " von " + names.length() + " aktualisiert")
+    return {"updated": updated, "failed": failed}
+}
+
+define class UpdateOneTask {
+    private string jobId: get, set
+    private ContentLoc loc: get, set
+    private string fileName: get, set
+    private float from: get, set
+    private float to: get, set
+
+    method run(): object {
+        return updateContent(jobId, loc, fileName, from, to)
+    }
+}
+
+// --- toggle / delete ------------------------------------------------------------------------
+
+// Renames x to x.disabled or back. Returns the new ModFile.
+method toggleContent(ContentLoc loc, string fileName): map<string, object> {
+    requireContentFileName(loc.kind(), fileName)
+    var dir = loc.dir()
+    var file = path.join(dir, fileName)
+    if (os.isFile(file) == false) {
+        core.notFound("file '" + fileName + "' not found")
+    }
+    var targetName = nameWithState(fileName, isEnabledName(fileName) == false)
+    var target = path.join(dir, targetName)
+    if (os.exists(target)) {
+        core.conflict("'" + targetName + "' already exists in the folder")
+    }
+    if (os.rename(file, target) == false) {
+        core.internal("cannot rename '" + fileName + "' to '" + targetName + "'")
+    }
+    var result = modFile(loc, targetName, loadStore(loc))
+    if (core.isNull(result["source"]) == false) {
+        changeStore(loc, [{"sha1": result["sha1"], "fileName": targetName}], [])
+    }
+    return result
+}
+
+// Switches every file of the location to `enabled`. Files whose target name is
+// taken are skipped and listed. Returns {changed, enabled, skipped}.
+method toggleAllContent(ContentLoc loc, bool enabled): map<string, object> {
+    var mods = loadStore(loc)
+    var changed = 0
+    var skipped = []
+    var puts = []
+    for (name in contentFileNames(loc)) {
+        if (isEnabledName(name) == enabled) {
+            continue
+        }
+        var targetName = nameWithState(name, enabled)
+        var target = path.join(loc.dir(), targetName)
+        if (os.exists(target) || os.rename(path.join(loc.dir(), name), target) == false) {
+            skipped.append(name)
+            continue
+        }
+        changed = changed + 1
+        var info = modFile(loc, targetName, mods)
+        if (core.isNull(info["source"]) == false) {
+            puts.append({"sha1": info["sha1"], "fileName": targetName})
+        }
+    }
+    if (puts.length() > 0) {
+        changeStore(loc, puts, [])
+    }
+    var state = "disabled"
+    if (enabled) {
+        state = "enabled"
+    }
+    core.logInfo("mods: " + loc.profileId() + ": " + loc.kind() + ": " + changed + " file(s) " + state)
+    return {"changed": changed, "enabled": enabled, "skipped": skipped}
+}
+
+method deleteContent(ContentLoc loc, string fileName): map<string, object> {
+    requireContentFileName(loc.kind(), fileName)
+    var dir = loc.dir()
+    var file = path.join(dir, fileName)
+    if (os.isFile(file) == false) {
+        core.notFound("file '" + fileName + "' not found")
+    }
+    var info = hashOf(loc, file)
+    if (os.remove(file) == false) {
+        core.internal("cannot delete '" + fileName + "'")
+    }
+    var sha = info["sha1"]
+    if (otherFileHasSha(loc, fileName, sha) == false && loadStore(loc).has(sha)) {
+        changeStore(loc, [], [sha])
+    }
+    core.logInfo("mods: " + loc.profileId() + ": " + loc.kind() + ": deleted " + fileName)
+    return {"deleted": fileName}
+}

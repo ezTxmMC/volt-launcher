@@ -1,0 +1,332 @@
+<?nv
+import base64
+import os
+import src/ui/shared
+
+// Character & Skins library view: live front/back skin preview, apply to Microsoft account,
+// upload PNG (via browser file input + bridge or local path), rename, delete.
+
+ref array skins = []
+ref string appliedId = ""
+ref string previewId = ""
+ref bool showBack = false
+
+// Upload modal
+ref bool showUpload = false
+ref string uploadName = ""
+ref bool uploadSlim = false
+ref string uploadPath = ""
+
+// Rename modal
+ref string renameId = ""
+ref string renameText = ""
+
+method mount() {
+    reload()
+}
+
+method onBridge(string event, object data) {
+    if (event == "volt:skinStaged") {
+        if (uploadName == "" && shared.stagedSkinName() != "") {
+            uploadName = shared.stagedSkinName()
+        }
+        return
+    }
+    if (event != "volt:async") {
+        return
+    }
+    var tag = shared.strOf(data, "tag", "")
+    handleAsyncResult(tag, shared.asyncTakeResult(tag))
+}
+
+method handleAsyncResult(string tag, map<string, object> response) {
+    if (tag == "skins:list") {
+        handleSkinsList(response)
+        return
+    }
+    if (tag == "skins:apply") {
+        handleSkinApply(response)
+        return
+    }
+    if (tag == "skins:upload") {
+        handleSkinUpload(response)
+        return
+    }
+    if (tag == "skins:rename") {
+        handleSkinRename(response)
+        return
+    }
+    if (tag == "skins:delete") {
+        handleSkinDelete(response)
+    }
+}
+
+method handleSkinsList(map<string, object> response) {
+    if (shared.boolOf(response, "ok", false) == false || typeOf(response["body"]) != "map") {
+        return
+    }
+    skins = shared.arrOf(response["body"], "skins")
+    appliedId = shared.strOf(response["body"], "selectedSkinId", "")
+    if (previewId != "") {
+        return
+    }
+    if (appliedId != "") {
+        previewId = appliedId
+        return
+    }
+    if (skins.length() > 0) {
+        previewId = shared.strOf(skins[0], "id", "")
+    }
+}
+
+method handleSkinApply(map<string, object> response) {
+    if (shared.boolOf(response, "ok", false) == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("skins.applyFailed")))
+        return
+    }
+    shared.toastAdd("info", shared.tr("skins.applying"))
+    reload()
+}
+
+method handleSkinUpload(map<string, object> response) {
+    if (shared.boolOf(response, "ok", false) == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("skins.uploadFailed")))
+        return
+    }
+    showUpload = false
+    shared.clearStagedSkin()
+    shared.toastAdd("success", shared.tr("skins.uploaded"))
+    reload()
+}
+
+method handleSkinRename(map<string, object> response) {
+    if (shared.boolOf(response, "ok", false) == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.renameFailed")))
+        return
+    }
+    renameId = ""
+    renameText = ""
+    reload()
+}
+
+method handleSkinDelete(map<string, object> response) {
+    if (shared.boolOf(response, "ok", false) == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.deleteFailed")))
+        return
+    }
+    shared.toastAdd("success", shared.tr("skins.deleted"))
+    reload()
+}
+
+method reload() {
+    shared.asyncGet("skins:list", "/api/skins")
+}
+
+method activePreview(): map<string, object> {
+    for (skin in skins) {
+        if (shared.strOf(skin, "id", "") == previewId) {
+            return skin
+        }
+    }
+    if (skins.length() > 0) {
+        previewId = shared.strOf(skins[0], "id", "")
+        return skins[0]
+    }
+    return {}
+}
+
+method selectPreview(string skinId) {
+    previewId = skinId
+}
+
+method applySkin(string skinId) {
+    shared.asyncPost("skins:apply", "/api/skins/" + shared.urlEncodeSeg(skinId) + "/select", {})
+}
+
+method openUploadModal() {
+    shared.clearStagedSkin()
+    uploadName = ""
+    uploadSlim = false
+    uploadPath = ""
+    showUpload = true
+}
+
+method submitUpload() {
+    var skinName = uploadName.trim()
+    var imageBase64 = shared.stagedSkinBase64()
+    if (imageBase64 == "" && uploadPath.trim() != "") {
+        var filePath = uploadPath.trim()
+        if (os.isFile(filePath)) {
+            imageBase64 = base64.encode(os.readFile(filePath))
+        }
+    }
+    if (skinName == "" || imageBase64 == "") {
+        shared.toastAdd("error", shared.tr("skins.missingFields"))
+        return
+    }
+    shared.asyncPost("skins:upload", "/api/skins", {"name": skinName, "slim": uploadSlim, "imageBase64": imageBase64})
+}
+
+method startRename(string skinId, string currentName) {
+    renameId = skinId
+    renameText = currentName
+}
+
+method submitRename() {
+    if (renameId == "" || renameText.trim() == "") {
+        return
+    }
+    shared.asyncPatch("skins:rename", "/api/skins/" + shared.urlEncodeSeg(renameId), {"name": renameText.trim()})
+}
+
+method deleteSkin(string skinId) {
+    if (previewId == skinId) {
+        previewId = ""
+    }
+    shared.asyncDelete("skins:delete", "/api/skins/" + shared.urlEncodeSeg(skinId))
+}
+?>
+<div class="volt-page grid gap-5 p-6">
+    <div class="flex flex-wrap items-center justify-between gap-4">
+        <div>
+            <h1 class="text-[20px] font-bold">{shared.tr("skins.title")}</h1>
+            <p class="mt-0.5 text-[13.5px] text-muted">{shared.tr("skins.subtitle")}</p>
+        </div>
+        <button type="button" class="volt-btn volt-btn-launch volt-btn-md" @click="openUploadModal">
+            {@html shared.iconSvg("upload", "size-4")}
+            {shared.tr("skins.upload")}
+        </button>
+    </div>
+
+    {#if skins.length() == 0}
+        <div class="volt-card flex flex-col items-center gap-3 py-14 text-center">
+            <div class="grid size-12 place-items-center rounded-xl bg-accent-soft text-accent">{@html shared.iconSvg("shirt", "size-6")}</div>
+            <h3 class="text-[16px] font-bold">{shared.tr("skins.empty")}</h3>
+            <p class="text-[13.5px] text-muted">{shared.tr("skins.emptyHint")}</p>
+            <button type="button" class="volt-btn volt-btn-primary volt-btn-md mt-1" @click="openUploadModal">{shared.tr("skins.upload")}</button>
+        </div>
+    {:else}
+        <?nv var previewSkin = activePreview() ?>
+        <?nv var previewSkinId = shared.strOf(previewSkin, "id", "") ?>
+        <?nv var previewSlimFlag = shared.pickStr(shared.boolOf(previewSkin, "slim", false), "true", "false") ?>
+        <?nv var previewBackFlag = shared.pickStr(showBack, "true", "false") ?>
+        <div class="grid gap-4 lg:grid-cols-[300px_1fr]">
+            <div class="volt-card flex min-w-0 flex-col items-center gap-4">
+                <div class="flex w-full min-w-0 items-center justify-between gap-2">
+                    <h3 class="truncate text-[15px] font-bold">{shared.strOf(previewSkin, "name", "")}</h3>
+                    {#if previewSkinId == appliedId}
+                        <span class="rounded bg-accent-soft px-2 py-0.5 text-[11.5px] font-semibold text-accent">{shared.tr("skins.active")}</span>
+                    {/if}
+                </div>
+                <div class="relative grid h-[290px] w-full place-items-center rounded-xl bg-white/[0.03]">
+                    <canvas
+                        data-skin-src={shared.strOf(previewSkin, "imageDataUrl", shared.DEFAULT_SKIN_DATA_URL)}
+                        data-skin-mode="full"
+                        data-skin-slim={previewSlimFlag}
+                        data-skin-back={previewBackFlag}
+                        data-skin-drag="true"
+                        class="h-[270px] w-[210px] cursor-grab active:cursor-grabbing"
+                    ></canvas>
+                </div>
+                <div class="flex gap-2">
+                    <button type="button" class="volt-btn volt-btn-sm" class:volt-btn-primary={showBack == false} class:volt-btn-secondary={showBack} @click={showBack = false}>{shared.tr("skins.front")}</button>
+                    <button type="button" class="volt-btn volt-btn-sm" class:volt-btn-primary={showBack} class:volt-btn-secondary={showBack == false} @click={showBack = true}>{shared.tr("skins.back")}</button>
+                </div>
+                <button
+                    type="button"
+                    class="volt-btn volt-btn-launch volt-btn-md w-full"
+                    disabled={previewSkinId == appliedId}
+                    @click='applySkin(previewSkin["id"])'
+                >
+                    {@html shared.iconSvg("shirt", "size-4")}
+                    {shared.tr("skins.apply")}
+                </button>
+            </div>
+
+            <div class="volt-card">
+                <div class="grid grid-cols-[repeat(auto-fill,minmax(195px,1fr))] gap-3">
+                    {#for skin in skins}
+                        <?nv var skinId = shared.strOf(skin, "id", "") ?>
+                        <div
+                            class="grid gap-3 rounded-xl border p-3 transition-colors"
+                            class:border-[var(--accent-border-active)]={skinId == previewSkinId}
+                            class:bg-accent-soft={skinId == previewSkinId}
+                            class:border-line={skinId != previewSkinId}
+                            class:bg-white/[0.02]={skinId != previewSkinId}
+                        >
+                            <button type="button" @click='selectPreview(skin["id"])' class="flex items-center gap-3 text-left">
+                                <canvas
+                                    width="48"
+                                    height="48"
+                                    data-skin-src={shared.strOf(skin, "imageDataUrl", shared.DEFAULT_SKIN_DATA_URL)}
+                                    data-skin-mode="head"
+                                    class="volt-pixelated size-12 shrink-0 rounded-lg bg-black/30"
+                                ></canvas>
+                                <span class="flex min-w-0 flex-1 flex-col gap-1 overflow-hidden">
+                                    <span class="truncate text-[14px] font-semibold">{shared.strOf(skin, "name", "")}</span>
+                                    <span class="flex flex-wrap gap-1 text-[11px]">
+                                        {#if shared.boolOf(skin, "slim", false)}
+                                            <span class="rounded bg-surface-3 px-1.5 py-0.5 text-subtle">Slim</span>
+                                        {/if}
+                                        {#if skinId == appliedId}
+                                            <span class="rounded bg-accent-soft px-1.5 py-0.5 text-accent">{shared.tr("skins.active")}</span>
+                                        {/if}
+                                    </span>
+                                </span>
+                            </button>
+                            <div class="flex flex-wrap gap-1.5">
+                                <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" disabled={skinId == appliedId} @click='applySkin(skin["id"])'>{shared.tr("skins.apply")}</button>
+                                <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm" @click='startRename(skin["id"], skin["name"])'>{@html shared.iconSvg("pencil", "size-3.5")}</button>
+                                <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm text-danger-text" @click='deleteSkin(skin["id"])'>{@html shared.iconSvg("trash", "size-3.5")}</button>
+                            </div>
+                        </div>
+                    {/for}
+                </div>
+            </div>
+        </div>
+    {/if}
+
+    {#if showUpload}
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-md">
+            <form @submit="submitUpload" class="volt-modal-box grid w-full max-w-[460px] gap-4 rounded-2xl border border-line-strong bg-surface-strong p-6 shadow-pop">
+                <h3 class="text-[16px] font-bold">{shared.tr("skins.upload")}</h3>
+                <div class="grid gap-1">
+                    <label class="text-[12px] font-semibold text-muted">{shared.tr("skins.nameLabel")}</label>
+                    <input class="volt-input" bind="uploadName" placeholder={shared.tr("skins.namePlaceholder")} />
+                </div>
+                <div class="grid gap-1.5">
+                    <label class="text-[12px] font-semibold text-muted">{shared.tr("skins.pickPng")}</label>
+                    <input type="file" accept="image/png" onchange="window.voltPickSkinFile&&window.voltPickSkinFile(this)" class="volt-input text-[12.5px]" />
+                    {#if shared.stagedSkinBase64() != ""}
+                        <p class="text-[12px] text-success">{shared.tr("skins.fileLoaded")} ({shared.stagedSkinName()})</p>
+                    {/if}
+                </div>
+                <div class="grid gap-1">
+                    <label class="text-[12px] font-semibold text-muted">{shared.tr("skins.orLocalPath")}</label>
+                    <input class="volt-input" bind="uploadPath" placeholder="/home/.../skin.png" />
+                </div>
+                <div class="flex gap-2">
+                    <button type="button" class="volt-btn volt-btn-sm flex-1" class:volt-btn-primary={uploadSlim == false} class:volt-btn-secondary={uploadSlim} @click={uploadSlim = false}>{shared.tr("skins.classic")}</button>
+                    <button type="button" class="volt-btn volt-btn-sm flex-1" class:volt-btn-primary={uploadSlim} class:volt-btn-secondary={uploadSlim == false} @click={uploadSlim = true}>{shared.tr("skins.slim")}</button>
+                </div>
+                <div class="flex justify-end gap-2">
+                    <button type="button" class="volt-btn volt-btn-ghost volt-btn-md" @click={showUpload = false}>{shared.tr("common.cancel")}</button>
+                    <button type="submit" class="volt-btn volt-btn-launch volt-btn-md">{shared.tr("skins.upload")}</button>
+                </div>
+            </form>
+        </div>
+    {/if}
+
+    {#if renameId != ""}
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-md">
+            <form @submit="submitRename" class="volt-modal-box grid w-full max-w-[400px] gap-4 rounded-2xl border border-line-strong bg-surface-strong p-6 shadow-pop">
+                <h3 class="text-[16px] font-bold">{shared.tr("common.rename")}</h3>
+                <input class="volt-input" bind="renameText" autofocus />
+                <div class="flex justify-end gap-2">
+                    <button type="button" class="volt-btn volt-btn-ghost volt-btn-md" @click={renameId = ""}>{shared.tr("common.cancel")}</button>
+                    <button type="submit" class="volt-btn volt-btn-launch volt-btn-md">{shared.tr("common.save")}</button>
+                </div>
+            </form>
+        </div>
+    {/if}
+</div>

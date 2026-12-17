@@ -1,0 +1,749 @@
+package system
+
+import src/core
+import json
+import os
+import path
+import strings
+import thread
+import time
+import src/launch/meta
+
+// News feed endpoints:
+//   GET /api/news/volt                                             VoltLauncher release news from project news/*.md files
+//   GET /api/news/minecraft[?type=release|snapshot&offset=0&limit=18&q=&force=1]
+//                                                                  All official Minecraft: Java Edition releases or snapshots (paginated)
+//   GET /api/news/minecraft/detail?path=                           Full patch notes for one Java Edition release/snapshot
+
+private final NEWS_MC_INDEX_URL = "https://launchercontent.mojang.com/v2/javaPatchNotes.json"
+private final NEWS_MC_BASE_URL = "https://launchercontent.mojang.com"
+private final NEWS_MC_CACHE_SECONDS = 900
+private final NEWS_GH_CONTENTS_URL = "https://api.github.com/repos/Volt-Launcher/volt-launcher/contents/news"
+
+var newsLock = thread.mutex()
+var newsMcReleaseCache = []
+var newsMcSnapshotCache = []
+var newsMcCachedAt = 0
+var newsMcDetailCache = {}   // contentPath -> {at, item}
+var newsGhVoltCache = []
+var newsGhVoltCachedAt = 0
+
+// --- route ------------------------------------------------------------------
+
+method newsParseNonNegInt(string raw, integer fallback): integer {
+    var trimmed = raw.trim()
+    if (trimmed == "" || strings.isNumeric(trimmed) == false || trimmed.contains(".")) {
+        return fallback
+    }
+    var val = parseInt(trimmed)
+    if (val < 0) {
+        return fallback
+    }
+    return val
+}
+
+method systemNewsRoute(string verb, array<string> segments, map<string, string> query): map<string, object> {
+    if (verb != "GET") {
+        return core.methodNotAllowed(verb, segments)
+    }
+    var force = core.getOr(query, "force", "") == "1" || core.getOr(query, "force", "") == "true"
+    if (segments.length() == 2 && segments[1] == "volt") {
+        return core.ok({"items": systemVoltNews(force)})
+    }
+    if (segments.length() == 2 && segments[1] == "minecraft") {
+        var wantType = ("" + core.getOr(query, "type", "release")).toLower()
+        if (wantType != "snapshot") {
+            wantType = "release"
+        }
+        var offset = newsParseNonNegInt("" + core.getOr(query, "offset", "0"), 0)
+        var limit = newsParseNonNegInt("" + core.getOr(query, "limit", "0"), 0)
+        var needle = ("" + core.getOr(query, "q", "")).trim().toLower()
+        return core.ok(systemMinecraftNewsPage(wantType, offset, limit, needle, force))
+    }
+    if (segments.length() == 3 && segments[1] == "minecraft" && segments[2] == "detail") {
+        var cp = "" + core.getOr(query, "path", "")
+        if (cp == "") {
+            core.badRequest("missing 'path' query parameter")
+        }
+        return core.ok(systemMinecraftNewsDetail(cp))
+    }
+    core.notFound("no such news endpoint")
+    return {}
+}
+
+// --- safe HTML & Markdown rendering -----------------------------------------
+
+method newsEscapeHtml(string text): string {
+    var out = text.replace("&", "&amp;")
+    out = out.replace("<", "&lt;")
+    out = out.replace(">", "&gt;")
+    out = out.replace("\"", "&quot;")
+    return out
+}
+
+method newsSafeUrl(string raw): string {
+    var trimmedUrl = raw.trim()
+    if (trimmedUrl.startsWith("https://") || trimmedUrl.startsWith("http://")) {
+        return trimmedUrl
+    }
+    return ""
+}
+
+method newsIndexFrom(string text, string needle, integer from): integer {
+    if (from <= 0) {
+        return text.indexOf(needle)
+    }
+    if (from >= text.length()) {
+        return -1
+    }
+    var rel = text.substring(from, text.length()).indexOf(needle)
+    if (rel < 0) {
+        return -1
+    }
+    return from + rel
+}
+
+method newsTryRenderLink(string line, integer at, integer length): map<string, object> {
+    var closeBracket = newsIndexFrom(line, "]", at + 1)
+    if (closeBracket <= at + 1 || closeBracket + 1 >= length || line.charAt(closeBracket + 1) != "(") {
+        return {"next": -1}
+    }
+    var closeParen = newsIndexFrom(line, ")", closeBracket + 2)
+    if (closeParen <= closeBracket + 2) {
+        return {"next": -1}
+    }
+    var label = line.substring(at + 1, closeBracket)
+    var href = newsSafeUrl(line.substring(closeBracket + 2, closeParen))
+    var rendered = newsEscapeHtml(label)
+    if (href != "") {
+        rendered = "<a href=\"" + newsEscapeHtml(href) + "\" target=\"_blank\" rel=\"noopener noreferrer\">" + newsRenderInline(label) + "</a>"
+    }
+    return {"html": rendered, "next": closeParen + 1}
+}
+
+// Renders inline Markdown (**bold**, *italic*, `code`, [label](url)) on escaped text.
+method newsRenderInline(string line): string {
+    var out = ""
+    var length = line.length()
+    var i = 0
+    while (i < length) {
+        var ch = line.charAt(i)
+        if (ch == "`") {
+            var end = newsIndexFrom(line, "`", i + 1)
+            if (end > i + 1) {
+                out = out + "<code>" + newsEscapeHtml(line.substring(i + 1, end)) + "</code>"
+                i = end + 1
+                continue
+            }
+        }
+        if (ch == "*" && i + 1 < length && line.charAt(i + 1) == "*") {
+            var end = newsIndexFrom(line, "**", i + 2)
+            if (end > i + 2) {
+                out = out + "<strong>" + newsRenderInline(line.substring(i + 2, end)) + "</strong>"
+                i = end + 2
+                continue
+            }
+        }
+        if (ch == "[") {
+            var link = newsTryRenderLink(line, i, length)
+            integer nextIndex = link["next"]
+            if (nextIndex > 0) {
+                string linkHtml = link["html"]
+                out = out + linkHtml
+                i = nextIndex
+                continue
+            }
+        }
+        if (ch == "*") {
+            var end = newsIndexFrom(line, "*", i + 1)
+            if (end > i + 1) {
+                out = out + "<em>" + newsEscapeHtml(line.substring(i + 1, end)) + "</em>"
+                i = end + 1
+                continue
+            }
+        }
+        out = out + newsEscapeHtml(ch)
+        i = i + 1
+    }
+    return out
+}
+
+method newsMdFlushParagraph(array html, map<string, object> state) {
+    array paraLines = state["paraLines"]
+    if (paraLines.length() > 0) {
+        html.append("<p>" + newsRenderInline(paraLines.join(" ")) + "</p>")
+        state["paraLines"] = []
+    }
+}
+
+method newsMdCloseLists(array html, map<string, object> state) {
+    if (state["inUl"] == true) {
+        html.append("</ul>")
+        state["inUl"] = false
+    }
+    if (state["inOl"] == true) {
+        html.append("</ol>")
+        state["inOl"] = false
+    }
+}
+
+method newsMdFlushBlocks(array html, map<string, object> state) {
+    newsMdFlushParagraph(html, state)
+    newsMdCloseLists(html, state)
+}
+
+method newsMdHeadingTag(string trimmed): string {
+    if (trimmed.startsWith("#### ")) {
+        return "<h4>" + newsRenderInline(trimmed.substring(5, trimmed.length())) + "</h4>"
+    }
+    if (trimmed.startsWith("### ")) {
+        return "<h3>" + newsRenderInline(trimmed.substring(4, trimmed.length())) + "</h3>"
+    }
+    if (trimmed.startsWith("## ")) {
+        return "<h2>" + newsRenderInline(trimmed.substring(3, trimmed.length())) + "</h2>"
+    }
+    if (trimmed.startsWith("# ")) {
+        return "<h1>" + newsRenderInline(trimmed.substring(2, trimmed.length())) + "</h1>"
+    }
+    return ""
+}
+
+method newsMdHandleCodeLine(array html, map<string, object> state, string raw, string trimmed) {
+    array codeLines = state["codeLines"]
+    if (trimmed.startsWith("```")) {
+        html.append("<pre><code>" + newsEscapeHtml(codeLines.join("\n")) + "</code></pre>")
+        state["codeLines"] = []
+        state["inCode"] = false
+        return
+    }
+    codeLines.append(raw)
+    state["codeLines"] = codeLines
+}
+
+method newsMdHandleListItem(array html, map<string, object> state, string trimmed): bool {
+    if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
+        newsMdFlushParagraph(html, state)
+        if (state["inOl"] == true) {
+            html.append("</ol>")
+            state["inOl"] = false
+        }
+        if (state["inUl"] == false) {
+            html.append("<ul>")
+            state["inUl"] = true
+        }
+        html.append("<li>" + newsRenderInline(trimmed.substring(2, trimmed.length())) + "</li>")
+        return true
+    }
+    var dot = trimmed.indexOf(". ")
+    if (dot > 0 && dot <= 3 && strings.isNumeric(trimmed.substring(0, dot))) {
+        newsMdFlushParagraph(html, state)
+        if (state["inUl"] == true) {
+            html.append("</ul>")
+            state["inUl"] = false
+        }
+        if (state["inOl"] == false) {
+            html.append("<ol>")
+            state["inOl"] = true
+        }
+        html.append("<li>" + newsRenderInline(trimmed.substring(dot + 2, trimmed.length())) + "</li>")
+        return true
+    }
+    return false
+}
+
+method newsMdProcessLine(array html, map<string, object> state, string raw) {
+    var trimmed = raw.trim()
+    if (state["inCode"] == true) {
+        newsMdHandleCodeLine(html, state, raw, trimmed)
+        return
+    }
+    if (trimmed.startsWith("```")) {
+        newsMdFlushBlocks(html, state)
+        state["inCode"] = true
+        state["codeLines"] = []
+        return
+    }
+    if (trimmed == "") {
+        newsMdFlushBlocks(html, state)
+        return
+    }
+    var heading = newsMdHeadingTag(trimmed)
+    if (heading != "") {
+        newsMdFlushBlocks(html, state)
+        html.append(heading)
+        return
+    }
+    if (trimmed == "---" || trimmed == "***") {
+        newsMdFlushBlocks(html, state)
+        html.append("<hr />")
+        return
+    }
+    if (trimmed.startsWith("> ")) {
+        newsMdFlushBlocks(html, state)
+        html.append("<blockquote>" + newsRenderInline(trimmed.substring(2, trimmed.length())) + "</blockquote>")
+        return
+    }
+    if (newsMdHandleListItem(html, state, trimmed)) {
+        return
+    }
+    newsMdCloseLists(html, state)
+    array paraLines = state["paraLines"]
+    paraLines.append(trimmed)
+    state["paraLines"] = paraLines
+}
+
+// Converts Markdown document body to clean HTML matching `.markdown` styles in app.css.
+method newsMarkdownToHtml(string md): string {
+    var norm = md.replace("\r\n", "\n").replace("\r", "\n")
+    var lines = norm.split("\n")
+    var html = []
+    var state = {
+        "inUl": false,
+        "inOl": false,
+        "inCode": false,
+        "codeLines": [],
+        "paraLines": []
+    }
+    var i = 0
+    while (i < lines.length()) {
+        string rawLine = lines[i]
+        newsMdProcessLine(html, state, rawLine)
+        i = i + 1
+    }
+    array codeLines = state["codeLines"]
+    if (state["inCode"] == true && codeLines.length() > 0) {
+        html.append("<pre><code>" + newsEscapeHtml(codeLines.join("\n")) + "</code></pre>")
+    }
+    newsMdFlushBlocks(html, state)
+    return html.join("\n")
+}
+
+// --- VoltLauncher news from project `news/*.md` -----------------------------
+
+method newsFindLocalDir(): string {
+    var candidates = [
+        path.join(os.cwd(), "news")
+    ]
+    var exe = os.exePath()
+    if (exe == "") {
+        exe = os.realpath("/proc/self/exe")
+    }
+    if (exe != "") {
+        var exeDir = path.dirname(exe)
+        candidates.append(path.join(exeDir, "news"))
+        candidates.append(path.join(path.dirname(exeDir), "news"))
+    }
+    for (dir in candidates) {
+        if (os.isDir(dir)) {
+            return dir
+        }
+    }
+    return ""
+}
+
+method newsStripQuotes(string raw): string {
+    var trimmed = raw.trim()
+    if (trimmed.length() >= 2) {
+        if ((trimmed.startsWith("\"") && trimmed.endsWith("\"")) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+            return trimmed.substring(1, trimmed.length() - 1)
+        }
+    }
+    return trimmed
+}
+
+method newsSplitFrontmatter(string norm): map<string, object> {
+    var fields = {}
+    if (norm.startsWith("---\n") == false) {
+        return {"fields": fields, "body": norm}
+    }
+    var closeIdx = newsIndexFrom(norm, "\n---\n", 4)
+    if (closeIdx <= 0) {
+        return {"fields": fields, "body": norm}
+    }
+    var fm = norm.substring(4, closeIdx)
+    var body = norm.substring(closeIdx + 5, norm.length())
+    for (line in fm.split("\n")) {
+        var colon = line.indexOf(":")
+        if (colon > 0) {
+            var key = line.substring(0, colon).trim().toLower()
+            var val = newsStripQuotes(line.substring(colon + 1, line.length()))
+            if (key != "" && val != "") {
+                fields[key] = val
+            }
+        }
+    }
+    return {"fields": fields, "body": body}
+}
+
+method newsFallbackTitle(string body, string stem): string {
+    for (line in body.split("\n")) {
+        var trimmed = line.trim()
+        if (trimmed.startsWith("# ")) {
+            return trimmed.substring(2, trimmed.length()).trim()
+        }
+    }
+    return "VoltLauncher " + stem
+}
+
+method newsFallbackSummary(string body): string {
+    for (line in body.split("\n")) {
+        var trimmed = line.trim()
+        if (trimmed != "" && trimmed.startsWith("#") == false && trimmed.startsWith("-") == false && trimmed.startsWith("*") == false && trimmed.startsWith("```") == false) {
+            return trimmed
+        }
+    }
+    return ""
+}
+
+// Parses one Markdown file (optional YAML frontmatter `--- ... ---`) into a news item map.
+method newsParseMarkdownEntry(string fileName, string rawText, integer modifiedUnix): map<string, object> {
+    var stem = fileName
+    if (stem.toLower().endsWith(".md")) {
+        stem = stem.substring(0, stem.length() - 3)
+    }
+    var norm = rawText.replace("\r\n", "\n").replace("\r", "\n")
+    var parsed = newsSplitFrontmatter(norm)
+    var frontmatter = parsed["fields"]
+    string body = parsed["body"]
+
+    var title = "" + core.getOr(frontmatter, "title", "")
+    var version = "" + core.getOr(frontmatter, "version", "")
+    var date = "" + core.getOr(frontmatter, "date", "")
+    var summary = "" + core.getOr(frontmatter, "summary", "")
+    var tag = "" + core.getOr(frontmatter, "tag", "Update")
+
+    // Fallbacks when frontmatter fields are omitted
+    if (version == "" && stem.length() > 0 && strings.isDigit(stem.charAt(0))) {
+        version = stem
+    }
+    if (title == "") {
+        title = newsFallbackTitle(body, stem)
+    }
+    if (date == "" && modifiedUnix > 0) {
+        var iso = time.iso(modifiedUnix)
+        if (iso.length() >= 10) {
+            date = iso.substring(0, 10)
+        }
+    }
+    if (summary == "") {
+        summary = newsFallbackSummary(body)
+    }
+
+    return {
+        "id": stem,
+        "fileName": fileName,
+        "title": title,
+        "version": version,
+        "date": date,
+        "tag": tag,
+        "summary": summary,
+        "bodyHtml": newsMarkdownToHtml(body)
+    }
+}
+
+method newsVoltIsNewer(object candidate, object currentBest): bool {
+    var bestDate = "" + core.getOr(currentBest, "date", "")
+    var candDate = "" + core.getOr(candidate, "date", "")
+    if (candDate != bestDate) {
+        return candDate > bestDate
+    }
+    var bestVer = "" + core.getOr(currentBest, "version", core.getOr(currentBest, "id", ""))
+    var candVer = "" + core.getOr(candidate, "version", core.getOr(candidate, "id", ""))
+    return candVer > bestVer
+}
+
+// Sorts VoltLauncher news newest-first (date desc, then version/id desc).
+method newsSortVolt(array items): array {
+    var out = []
+    for (item in items) {
+        out.append(item)
+    }
+    var count = out.length()
+    var i = 0
+    while (i < count) {
+        var best = i
+        var j = i + 1
+        while (j < count) {
+            if (newsVoltIsNewer(out[j], out[best])) {
+                best = j
+            }
+            j = j + 1
+        }
+        if (best != i) {
+            var swapped = out[i]
+            out[i] = out[best]
+            out[best] = swapped
+        }
+        i = i + 1
+    }
+    return out
+}
+
+define class FetchGhVoltNewsTask {
+    method run(): object {
+        var listing = meta.launchFetchJson(NEWS_GH_CONTENTS_URL)
+        if (core.isArray(listing) == false) {
+            return []
+        }
+        var items = []
+        for (entry in listing) {
+            if (core.isMap(entry) == false) {
+                continue
+            }
+            var name = "" + core.getOr(entry, "name", "")
+            var dlUrl = "" + core.getOr(entry, "download_url", "")
+            if (name.toLower().endsWith(".md") == false || dlUrl == "") {
+                continue
+            }
+            var raw = meta.launchFetchText(dlUrl)
+            if (raw != "") {
+                items.append(newsParseMarkdownEntry(name, raw, 0))
+            }
+        }
+        return newsSortVolt(items)
+    }
+}
+
+method systemVoltNews(bool force): array {
+    var dir = newsFindLocalDir()
+    if (dir != "") {
+        var items = []
+        for (entry in os.listDir(dir)) {
+            if (entry.toLower().endsWith(".md") == false) {
+                continue
+            }
+            var full = path.join(dir, entry)
+            if (os.isFile(full) == false) {
+                continue
+            }
+            var content = os.readFile(full)
+            var mod = os.modified(full)
+            items.append(newsParseMarkdownEntry(entry, content, mod))
+        }
+        return newsSortVolt(items)
+    }
+
+    // Fallback when running the standalone binary outside the repository checkout: fetch from GitHub `news/`.
+    var now = time.now()
+    var cached = ""
+    sync (newsLock) {
+        if (force == false && newsGhVoltCachedAt > 0 && now - newsGhVoltCachedAt < NEWS_MC_CACHE_SECONDS) {
+            cached = json.stringify(newsGhVoltCache)
+        }
+    }
+    if (cached != "") {
+        return json.parse(cached)
+    }
+    var outcome = core.runTrapped(FetchGhVoltNewsTask{})
+    if (outcome.failed() == false && core.isArray(outcome.result())) {
+        var fresh = outcome.result()
+        var text = json.stringify(fresh)
+        sync (newsLock) {
+            newsGhVoltCache = json.parse(text)
+            newsGhVoltCachedAt = now
+        }
+        return fresh
+    }
+    return []
+}
+
+// --- Official Minecraft: Java Edition release patch notes -------------------
+
+method newsMcImageUrl(object imgObj): string {
+    if (core.isMap(imgObj) == false) {
+        return ""
+    }
+    var url = "" + core.getOr(imgObj, "url", "")
+    if (url.startsWith("/")) {
+        return NEWS_MC_BASE_URL + url
+    }
+    if (url.startsWith("https://") || url.startsWith("http://")) {
+        return url
+    }
+    return ""
+}
+
+// Strips any dangerous tags (<script>, <style>, <iframe>) from Mojang patch note HTML
+// and ensures relative /v2/ image paths point to launchercontent.mojang.com.
+method newsSanitizeMcHtml(string html): string {
+    var cleaned = html
+    // Remove script/style/iframe blocks if ever present
+    for (tag in ["script", "style", "iframe"]) {
+        while (true) {
+            var low = cleaned.toLower()
+            var start = low.indexOf("<" + tag)
+            if (start < 0) {
+                break
+            }
+            var end = newsIndexFrom(low, "</" + tag + ">", start)
+            if (end < 0) {
+                cleaned = cleaned.substring(0, start)
+                break
+            }
+            cleaned = cleaned.substring(0, start) + cleaned.substring(end + tag.length() + 3, cleaned.length())
+        }
+    }
+    cleaned = cleaned.replace("src=\"/v2/", "src=\"" + NEWS_MC_BASE_URL + "/v2/")
+    cleaned = cleaned.replace("src=/v2/", "src=" + NEWS_MC_BASE_URL + "/v2/")
+    return cleaned
+}
+
+method newsFormatMcEntry(object entry, string kind): map<string, object> {
+    var version = "" + core.getOr(entry, "version", "")
+    var shortText = ("" + core.getOr(entry, "shortText", "")).replace("\r\n", "\n").trim()
+    if (shortText.length() > 240) {
+        shortText = shortText.substring(0, 237) + "..."
+    }
+    return {
+        "id": "" + core.getOr(entry, "id", version),
+        "version": version,
+        "type": kind,
+        "title": "" + core.getOr(entry, "title", ""),
+        "date": "" + core.getOr(entry, "date", ""),
+        "imageUrl": newsMcImageUrl(core.getOr(entry, "image", core.none())),
+        "contentPath": "" + core.getOr(entry, "contentPath", ""),
+        "summary": shortText
+    }
+}
+
+method newsCollectMcEntries(array entries): map<string, object> {
+    var releases = []
+    var snapshots = []
+    for (entry in entries) {
+        if (core.isMap(entry) == false) {
+            continue
+        }
+        var kind = ("" + core.getOr(entry, "type", "")).toLower()
+        if (kind != "release" && kind != "snapshot") {
+            continue
+        }
+        var row = newsFormatMcEntry(entry, kind)
+        if (kind == "release") {
+            releases.append(row)
+        }
+        if (kind == "snapshot") {
+            snapshots.append(row)
+        }
+    }
+    return {"releases": releases, "snapshots": snapshots}
+}
+
+method newsFilterMcEntries(array source, string needle): array {
+    if (needle == "") {
+        return source
+    }
+    var matched = []
+    for (entry in source) {
+        var version = ("" + core.getOr(entry, "version", "")).toLower()
+        var title = ("" + core.getOr(entry, "title", "")).toLower()
+        var summary = ("" + core.getOr(entry, "summary", "")).toLower()
+        if (version.contains(needle) || title.contains(needle) || summary.contains(needle)) {
+            matched.append(entry)
+        }
+    }
+    return matched
+}
+
+method systemMinecraftNewsPage(string wantType, integer offset, integer limit, string needle, bool force): map<string, object> {
+    var allItems = systemMinecraftNews(wantType, force)
+    var filtered = newsFilterMcEntries(allItems, needle)
+    var total = filtered.length()
+    var safeOffset = offset
+    if (safeOffset > total) {
+        safeOffset = total
+    }
+    var endIdx = total
+    if (limit > 0 && safeOffset + limit < endIdx) {
+        endIdx = safeOffset + limit
+    }
+    var pageItems = []
+    var idx = safeOffset
+    while (idx < endIdx) {
+        pageItems.append(filtered[idx])
+        idx = idx + 1
+    }
+    return {
+        "items": pageItems,
+        "total": total,
+        "offset": safeOffset,
+        "limit": limit,
+        "hasMore": endIdx < total
+    }
+}
+
+method systemMinecraftNews(string wantType, bool force): array {
+    var now = time.now()
+    var cached = ""
+    sync (newsLock) {
+        if (force == false && newsMcCachedAt > 0 && now - newsMcCachedAt < NEWS_MC_CACHE_SECONDS) {
+            var sourceCache = newsMcReleaseCache
+            if (wantType == "snapshot") {
+                sourceCache = newsMcSnapshotCache
+            }
+            cached = json.stringify(sourceCache)
+        }
+    }
+    if (cached != "") {
+        return json.parse(cached)
+    }
+
+    var doc = meta.launchFetchJson(NEWS_MC_INDEX_URL)
+    if (core.isMap(doc) == false || core.isArray(core.getOr(doc, "entries", 0)) == false) {
+        core.upstream("Minecraft-News konnten nicht von Mojang geladen werden")
+    }
+
+    array entries = doc["entries"]
+    var collected = newsCollectMcEntries(entries)
+    array releases = collected["releases"]
+    array snapshots = collected["snapshots"]
+    var relText = json.stringify(releases)
+    var snapText = json.stringify(snapshots)
+    sync (newsLock) {
+        newsMcReleaseCache = json.parse(relText)
+        newsMcSnapshotCache = json.parse(snapText)
+        newsMcCachedAt = now
+    }
+    if (wantType == "snapshot") {
+        return snapshots
+    }
+    return releases
+}
+
+method systemMinecraftNewsDetail(string contentPath): map<string, object> {
+    if (contentPath.startsWith("javaPatchNotes/") == false || contentPath.endsWith(".json") == false || contentPath.contains("..") || contentPath.contains("\\")) {
+        core.badRequest("invalid patch notes path")
+    }
+    var now = time.now()
+    var cached = ""
+    sync (newsLock) {
+        if (newsMcDetailCache.has(contentPath)) {
+            var entry = newsMcDetailCache[contentPath]
+            if (now - entry["at"] < NEWS_MC_CACHE_SECONDS) {
+                cached = entry["text"]
+            }
+        }
+    }
+    if (cached != "") {
+        return json.parse(cached)
+    }
+
+    var url = NEWS_MC_BASE_URL + "/v2/" + contentPath
+    var doc = meta.launchFetchJson(url)
+    if (core.isMap(doc) == false) {
+        core.upstream("Patchnotes konnten nicht geladen werden")
+    }
+
+    var detail = {
+        "id": "" + core.getOr(doc, "id", ""),
+        "version": "" + core.getOr(doc, "version", ""),
+        "title": "" + core.getOr(doc, "title", ""),
+        "date": "" + core.getOr(doc, "date", ""),
+        "imageUrl": newsMcImageUrl(core.getOr(doc, "image", core.none())),
+        "bodyHtml": newsSanitizeMcHtml("" + core.getOr(doc, "body", ""))
+    }
+    var text = json.stringify(detail)
+    sync (newsLock) {
+        newsMcDetailCache[contentPath] = {"at": now, "text": text}
+    }
+    return detail
+}

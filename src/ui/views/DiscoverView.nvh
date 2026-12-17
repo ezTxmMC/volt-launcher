@@ -1,0 +1,480 @@
+<?nv
+import src/ui/shared
+// Global Discover browser: Modrinth, CurseForge, Technic, FTB + install target profile selector + filters + pagination.
+
+ref array profiles = []
+ref array providers = []
+ref string providerId = "modrinth"
+ref string kind = "mod"
+ref string query = ""
+ref string sortBy = "relevance"
+ref string filterMcVersion = ""
+ref string filterLoader = ""
+ref integer offset = 0
+ref integer pageLimit = 18
+ref integer totalHits = 0
+ref array hits = []
+ref bool loading = false
+ref string searchError = ""
+ref map<string, string> installedByProject = {}
+ref integer actionGen = 0
+
+method mount() {
+    var response = shared.apiGet("/api/profiles")
+    if (response["ok"] && typeOf(response["body"]) == "array") {
+        profiles = response["body"]
+    }
+    shared.asyncGet("disc:providers", "/api/providers")
+    loadInstalledForTarget()
+    reconcileDiscoverInstalls()
+    runSearch()
+}
+
+method onBridge(string event, object data) {
+    if (event == "volt:live") {
+        reconcileDiscoverInstalls()
+        return
+    }
+    if (event != "volt:async") {
+        return
+    }
+    var tag = shared.strOf(data, "tag", "")
+    var response = shared.asyncTakeResult(tag)
+    handleAsyncResult(tag, response)
+}
+
+method handleAsyncResult(string tag, map<string, object> response) {
+    if (tag == "disc:providers") {
+        if (shared.boolOf(response, "ok", false) && typeOf(response["body"]) == "array") {
+            providers = response["body"]
+        }
+        return
+    }
+    if (tag == "disc:search") {
+        handleSearchResult(response)
+        return
+    }
+    if (tag == "disc:installed") {
+        handleInstalledResult(response)
+        return
+    }
+    if (tag.startsWith("disc:install:")) {
+        handleInstallResponse(tag.substring(13, tag.length()), response)
+        return
+    }
+    if (tag.startsWith("disc:remove:")) {
+        handleRemoveResponse(tag.substring(12, tag.length()), response)
+    }
+}
+
+method handleInstalledResult(map<string, object> response) {
+    installedByProject = {}
+    if (shared.boolOf(response, "ok", false) && typeOf(response["body"]) == "array") {
+        installedByProject = shared.installedProjectsFromContent(response["body"])
+    }
+    actionGen = actionGen + 1
+}
+
+method handleInstallResponse(string key, map<string, object> response) {
+    if (shared.boolOf(response, "ok", false) == false) {
+        shared.clearInstallPending(key)
+        actionGen = actionGen + 1
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.installFailed")))
+        return
+    }
+    var job = shared.mapOf(response, "body")
+    shared.markInstallJob(key, shared.strOf(job, "id", ""))
+    actionGen = actionGen + 1
+    reconcileDiscoverInstalls()
+}
+
+method handleRemoveResponse(string key, map<string, object> response) {
+    shared.clearRemovePending(key)
+    if (shared.boolOf(response, "ok", false) == false) {
+        actionGen = actionGen + 1
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.removeFailed")))
+        return
+    }
+    var removedId = shared.keyItemId(key)
+    if (removedId != "" && installedByProject.has(removedId)) {
+        installedByProject.remove(removedId)
+    }
+    shared.toastAdd("success", shared.tr("common.remove"))
+    loadInstalledForTarget()
+    actionGen = actionGen + 1
+}
+
+method reconcileDiscoverInstalls() {
+    var targetId = shared.discoverTargetId()
+    if (targetId == "") {
+        return
+    }
+    var finished = shared.reconcilePendingInstalls(targetId + "|")
+    if (finished.length() == 0) {
+        return
+    }
+    var needRefresh = false
+    for (entry in finished) {
+        var state = shared.strOf(entry, "state", "")
+        if (state == "failed") {
+            shared.toastAdd("error", shared.strOf(entry, "error", shared.tr("common.installFailed")))
+            continue
+        }
+        if (state == "done") {
+            needRefresh = true
+            applyInstalledEntries(shared.arrOf(entry, "installed"))
+        }
+    }
+    if (needRefresh) {
+        loadInstalledForTarget()
+    }
+    actionGen = actionGen + 1
+}
+
+method applyInstalledEntries(array entries) {
+    var folder = shared.contentFolderForKind(kind)
+    for (installed in entries) {
+        var pid = shared.strOf(installed, "projectId", "")
+        var fileName = shared.strOf(installed, "fileName", "")
+        var itemFolder = shared.strOf(installed, "folder", "")
+        if (pid != "" && fileName != "" && (folder == "" || itemFolder == folder)) {
+            installedByProject[pid] = fileName
+        }
+    }
+}
+
+method loadInstalledForTarget() {
+    var targetId = shared.discoverTargetId()
+    var folder = shared.contentFolderForKind(kind)
+    if (targetId == "" || folder == "") {
+        installedByProject = {}
+        return
+    }
+    shared.asyncGet("disc:installed", "/api/profiles/" + shared.urlEncodeSeg(targetId) + "/content/" + folder)
+}
+
+method handleSearchResult(map<string, object> response) {
+    loading = false
+    if (shared.boolOf(response, "ok", false) == false) {
+        searchError = shared.strOf(response, "error", shared.tr("discover.searchFailed"))
+        hits = []
+        totalHits = 0
+        return
+    }
+    if (typeOf(response["body"]) == "map") {
+        hits = shared.arrOf(response["body"], "items")
+        totalHits = shared.intOf(response["body"], "total", hits.length())
+    }
+}
+
+method targetProfile(): map<string, object> {
+    var targetId = shared.discoverTargetId()
+    if (targetId == "") {
+        return {}
+    }
+    for (profile in profiles) {
+        if (shared.strOf(profile, "id", "") == targetId) {
+            return profile
+        }
+    }
+    return {}
+}
+
+method selectTarget(string profileId) {
+    shared.setDiscoverTargetId(profileId)
+    var target = targetProfile()
+    if (target.has("id")) {
+        filterMcVersion = shared.strOf(target, "minecraftVersion", "")
+        var loader = shared.strOf(target, "loader", "vanilla")
+        filterLoader = ""
+        if (kind == "mod" && loader != "vanilla") {
+            filterLoader = loader
+        }
+    }
+    offset = 0
+    loadInstalledForTarget()
+    runSearch()
+}
+
+method selectProvider(string selectedProvider) {
+    providerId = selectedProvider
+    if (selectedProvider == "technic" || selectedProvider == "ftb") {
+        kind = "modpack"
+    }
+    offset = 0
+    loadInstalledForTarget()
+    runSearch()
+}
+
+method selectKind(string selectedKind) {
+    kind = selectedKind
+    offset = 0
+    loadInstalledForTarget()
+    runSearch()
+}
+
+method selectLoader(string selectedLoader) {
+    filterLoader = selectedLoader
+    offset = 0
+    runSearch()
+}
+
+method selectSort(string selectedSort) {
+    sortBy = selectedSort
+    offset = 0
+    runSearch()
+}
+
+method submitSearch() {
+    offset = 0
+    runSearch()
+}
+
+method prevPage() {
+    if (offset >= pageLimit) {
+        offset = offset - pageLimit
+        runSearch()
+    }
+}
+
+method nextPage() {
+    if (offset + pageLimit < totalHits) {
+        offset = offset + pageLimit
+        runSearch()
+    }
+}
+
+method runSearch() {
+    loading = true
+    searchError = ""
+    var queryParams = {
+        "q": query,
+        "kind": kind,
+        "sort": sortBy,
+        "offset": "" + offset,
+        "limit": "" + pageLimit
+    }
+    if (filterMcVersion.trim() != "") {
+        queryParams["gameVersion"] = filterMcVersion.trim()
+    }
+    if (filterLoader.trim() != "") {
+        queryParams["loader"] = filterLoader.trim()
+    }
+    shared.asyncGetQ("disc:search", "/api/providers/" + shared.urlEncodeSeg(providerId) + "/search", queryParams)
+}
+
+method hitActionKey(string projectId, string itemKind): string {
+    return shared.installKey(shared.discoverTargetId(), itemKind, projectId)
+}
+
+method isHitInstalling(string projectId, string itemKind): bool {
+    var unusedGen = actionGen
+    return shared.isInstallPending(hitActionKey(projectId, itemKind))
+}
+
+method isHitRemoving(string projectId, string itemKind): bool {
+    var unusedGen = actionGen
+    return shared.isRemovePending(hitActionKey(projectId, itemKind))
+}
+
+method isHitInstalled(string projectId, string itemKind): bool {
+    var unusedGen = actionGen
+    if (shared.discoverTargetId() == "" || shared.contentFolderForKind(itemKind) == "") {
+        return false
+    }
+    return installedByProject.has(projectId)
+}
+
+method quickInstall(string projectId, string title, string itemKind) {
+    if (itemKind == "modpack" || itemKind == "datapack") {
+        openProjectDetail(providerId, projectId)
+        return
+    }
+    var targetId = shared.discoverTargetId()
+    if (targetId == "") {
+        openProjectDetail(providerId, projectId)
+        return
+    }
+    var key = hitActionKey(projectId, itemKind)
+    if (shared.isInstallPending(key) || shared.isRemovePending(key)) {
+        return
+    }
+    shared.markInstallStarting(key)
+    actionGen = actionGen + 1
+    var body = {
+        "provider": providerId,
+        "projectId": projectId,
+        "kind": itemKind,
+        "withDependencies": true
+    }
+    shared.asyncPost("disc:install:" + key, "/api/profiles/" + shared.urlEncodeSeg(targetId) + "/content/install", body)
+    shared.toastAdd("info", shared.tr("common.installingItem") + " " + title + "...")
+}
+
+method quickRemove(string projectId, string title, string itemKind) {
+    var targetId = shared.discoverTargetId()
+    var folder = shared.contentFolderForKind(itemKind)
+    if (targetId == "" || folder == "" || installedByProject.has(projectId) == false) {
+        return
+    }
+    var key = hitActionKey(projectId, itemKind)
+    if (shared.isRemovePending(key) || shared.isInstallPending(key)) {
+        return
+    }
+    var fileName = installedByProject[projectId]
+    shared.markRemovePending(key)
+    actionGen = actionGen + 1
+    var endpoint = "/api/profiles/" + shared.urlEncodeSeg(targetId) + "/content/" + folder + "/" + shared.urlEncodeSeg(fileName)
+    shared.asyncDelete("disc:remove:" + key, endpoint)
+}
+
+method openProjectDetail(string selectedProvider, string projectId) {
+    emit("openproject", selectedProvider + ":" + projectId)
+}
+
+method profileOptionLabel(map<string, object> profile): string {
+    var name = shared.strOf(profile, "name", "")
+    var mcVersion = shared.strOf(profile, "minecraftVersion", "")
+    var loaderLabel = shared.loaderName(shared.strOf(profile, "loader", "vanilla"))
+    return name + " (" + mcVersion + ", " + loaderLabel + ")"
+}
+?>
+<div class="volt-page grid gap-4 p-6">
+    <div class="flex flex-wrap items-center gap-3 rounded-xl border border-line bg-surface px-4 py-3">
+        <span class="inline-flex items-center gap-2 text-[12px] font-bold tracking-[0.12em] text-muted uppercase">
+            {@html shared.iconSvg("download", "size-3.5 text-accent")}
+            {shared.tr("discover.target")}
+        </span>
+        <select class="volt-input w-72 max-w-full" @change="selectTarget($value)" value={shared.discoverTargetId()}>
+            <option value="">{shared.tr("discover.target.none")}</option>
+            {#for profile in profiles}
+                <option value={shared.strOf(profile, "id", "")} selected={shared.strOf(profile, "id", "") == shared.discoverTargetId()}>
+                    {profileOptionLabel(profile)}
+                </option>
+            {/for}
+        </select>
+        <div class="ml-auto flex flex-wrap gap-1.5">
+            {#for provider in providers}
+                <?nv var currentProviderId = shared.strOf(provider, "id", "") ?>
+                <?nv var isAvailable = shared.boolOf(provider, "configured", true) ?>
+                <button
+                    type="button"
+                    disabled={isAvailable == false}
+                    @click='selectProvider(provider["id"])'
+                    class="volt-btn volt-btn-sm"
+                    class:volt-btn-primary={providerId == currentProviderId}
+                    class:volt-btn-secondary={providerId != currentProviderId}
+                >
+                    {shared.providerName(currentProviderId)}
+                </button>
+            {/for}
+        </div>
+    </div>
+
+    <div class="grid gap-3">
+        <div class="flex w-fit flex-wrap gap-1 rounded-xl border border-line bg-surface-2 p-1">
+            <button type="button" @click='selectKind("mod")' class="volt-btn volt-btn-sm" class:volt-btn-primary={kind == "mod"} class:volt-btn-ghost={kind != "mod"}>{shared.tr("discover.kind.mod")}</button>
+            <button type="button" @click='selectKind("modpack")' class="volt-btn volt-btn-sm" class:volt-btn-primary={kind == "modpack"} class:volt-btn-ghost={kind != "modpack"}>{shared.tr("discover.kind.modpack")}</button>
+            <button type="button" @click='selectKind("resourcepack")' class="volt-btn volt-btn-sm" class:volt-btn-primary={kind == "resourcepack"} class:volt-btn-ghost={kind != "resourcepack"}>{shared.tr("discover.kind.resourcepack")}</button>
+            <button type="button" @click='selectKind("shader")' class="volt-btn volt-btn-sm" class:volt-btn-primary={kind == "shader"} class:volt-btn-ghost={kind != "shader"}>{shared.tr("discover.kind.shader")}</button>
+            <button type="button" @click='selectKind("datapack")' class="volt-btn volt-btn-sm" class:volt-btn-primary={kind == "datapack"} class:volt-btn-ghost={kind != "datapack"}>{shared.tr("discover.kind.datapack")}</button>
+        </div>
+
+        <form @submit="submitSearch" class="flex flex-wrap items-center gap-2">
+            <input class="volt-input min-w-[200px] flex-1" type="search" bind="query" placeholder={shared.tr("common.search")} />
+            <input class="volt-input w-28 shrink-0" bind="filterMcVersion" placeholder="MC 1.21.4" />
+            <select class="volt-input w-36 shrink-0" @change="selectLoader($value)" value={filterLoader}>
+                <option value="" selected={filterLoader == ""}>{shared.tr("discover.allLoaders")}</option>
+                <option value="fabric" selected={filterLoader == "fabric"}>Fabric</option>
+                <option value="forge" selected={filterLoader == "forge"}>Forge</option>
+                <option value="neoforge" selected={filterLoader == "neoforge"}>NeoForge</option>
+                <option value="quilt" selected={filterLoader == "quilt"}>Quilt</option>
+            </select>
+            <select class="volt-input w-36 shrink-0" @change="selectSort($value)" value={sortBy}>
+                <option value="relevance" selected={sortBy == "relevance"}>{shared.tr("discover.sort.relevance")}</option>
+                <option value="downloads" selected={sortBy == "downloads"}>{shared.tr("discover.sort.downloads")}</option>
+                <option value="updated" selected={sortBy == "updated"}>{shared.tr("discover.sort.updated")}</option>
+                <option value="newest" selected={sortBy == "newest"}>{shared.tr("discover.sort.newest")}</option>
+            </select>
+            <button type="submit" class="volt-btn volt-btn-launch h-[38px] shrink-0 px-4 text-[13.5px]">
+                {@html shared.iconSvg("search", "size-3.5")}
+                {shared.tr("common.searchBtn")}
+            </button>
+        </form>
+    </div>
+
+    {#if searchError != ""}
+        <div class="rounded-xl border border-danger/30 bg-danger-soft px-4 py-3 text-[13.5px] text-danger-text">{searchError}</div>
+    {/if}
+
+    {#if loading}
+        <p class="py-12 text-center text-muted">{shared.tr("common.loading")}</p>
+    {:else if hits.length() == 0}
+        <p class="py-12 text-center text-muted">{shared.tr("discover.empty")}</p>
+    {:else}
+        <div class="volt-stagger grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+            {#for hit in hits}
+                <div class="volt-card-lift flex flex-col gap-3 rounded-xl border border-line bg-[var(--card-solid)] p-4">
+                    <div class="flex items-start gap-3">
+                        {#if shared.strOf(hit, "iconUrl", "") != ""}
+                            <img src={shared.strOf(hit, "iconUrl", "")} alt="" class="size-12 shrink-0 rounded-xl object-cover" />
+                        {:else}
+                            <div class="grid size-12 shrink-0 place-items-center rounded-xl bg-surface-3 text-lg font-bold text-subtle">{shared.initialOf(shared.strOf(hit, "name", "?"))}</div>
+                        {/if}
+                        <div class="min-w-0 flex-1">
+                            <button type="button" @click='openProjectDetail(providerId, hit["id"])' class="block truncate text-left text-[15px] font-bold hover:text-accent">
+                                {shared.strOf(hit, "name", "")}
+                            </button>
+                            <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11.5px] text-subtle">
+                                <span>{shared.strOf(hit, "author", "")}</span>
+                                <span>&middot;</span>
+                                <span>{shared.formatNumber(shared.intOf(hit, "downloads", 0))} DL</span>
+                            </div>
+                        </div>
+                    </div>
+                    <p class="line-clamp-2 flex-1 text-[13px] text-muted">{shared.strOf(hit, "summary", "")}</p>
+                    <div class="flex items-center justify-between gap-2 pt-1">
+                        <span class="rounded bg-white/[0.06] px-2 py-0.5 text-[11.5px] font-semibold text-subtle">{shared.providerName(providerId)}</span>
+                        <?nv var hitId = shared.strOf(hit, "id", "") ?>
+                        <?nv var hitKind = shared.strOf(hit, "kind", kind) ?>
+                        <?nv var hitInstalling = isHitInstalling(hitId, hitKind) ?>
+                        <?nv var hitRemoving = isHitRemoving(hitId, hitKind) ?>
+                        <?nv var hitInstalled = isHitInstalled(hitId, hitKind) ?>
+                        <div class="flex items-center gap-1.5">
+                            <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm" @click='openProjectDetail(providerId, hit["id"])'>Details</button>
+                            {#if hitInstalling}
+                                <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" disabled={true}>
+                                    {@html shared.iconSvg("loader", "size-3 animate-spin")}
+                                    {shared.tr("common.installing")}
+                                </button>
+                            {:else if hitRemoving}
+                                <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" disabled={true}>
+                                    {@html shared.iconSvg("loader", "size-3 animate-spin")}
+                                    {shared.tr("common.removing")}
+                                </button>
+                            {:else if hitInstalled}
+                                <button type="button" class="volt-btn volt-btn-danger volt-btn-sm" @click='quickRemove(hit["id"], hit["name"], hitKind)'>
+                                    {@html shared.iconSvg("trash", "size-3")}
+                                    {shared.tr("common.remove")}
+                                </button>
+                            {:else}
+                                <button type="button" class="volt-btn volt-btn-primary volt-btn-sm" @click='quickInstall(hit["id"], hit["name"], hitKind)'>
+                                    {@html shared.iconSvg("download", "size-3")}
+                                    {shared.tr("common.install")}
+                                </button>
+                            {/if}
+                        </div>
+                    </div>
+                </div>
+            {/for}
+        </div>
+
+        <div class="flex items-center justify-between pt-2 text-[13px] text-muted">
+            <span>{offset + 1}–{offset + hits.length()} / {totalHits}</span>
+            <div class="flex gap-2">
+                <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" disabled={offset == 0} @click="prevPage">{shared.tr("discover.prev")}</button>
+                <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" disabled={offset + pageLimit >= totalHits} @click="nextPage">{shared.tr("discover.next")}</button>
+            </div>
+        </div>
+    {/if}
+</div>

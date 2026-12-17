@@ -1,0 +1,219 @@
+package mods
+
+import base64
+import bytes
+import os
+import path
+import thread
+import toml
+import src/core
+
+// Embedded icon extraction from local mod .jar and pack .zip files, cached by SHA-1.
+// Supports Fabric/Quilt icon declarations, Forge/NeoForge logoFile, mcmod.info, and pack.png.
+
+private final ICON_META_LIMIT = 2097152
+private final ICON_IMAGE_LIMIT = 524288
+private final ICON_META_ENTRIES = [
+    "fabric.mod.json", "quilt.mod.json", "META-INF/neoforge.mods.toml", "META-INF/mods.toml",
+    "mcmod.info", "pack.png", "icon.png", "logo.png"
+]
+
+var jarIconLock = thread.mutex()
+var jarIconCache = {}
+
+method normalizeIconEntryPath(string rawPath): string {
+    var cleaned = rawPath.trim().replace("\\", "/")
+    while (cleaned.startsWith("/")) {
+        cleaned = cleaned.substring(1, cleaned.length())
+    }
+    while (cleaned.startsWith("./")) {
+        cleaned = cleaned.substring(2, cleaned.length())
+    }
+    return cleaned
+}
+
+method iconPathFromValue(object rawValue): string {
+    if (core.isString(rawValue)) {
+        return normalizeIconEntryPath("" + rawValue)
+    }
+    if (core.isMap(rawValue) == false) {
+        return ""
+    }
+    var chosen = ""
+    for (sizeKey in rawValue) {
+        if (core.isString(rawValue[sizeKey])) {
+            var candidate = normalizeIconEntryPath("" + rawValue[sizeKey])
+            if (candidate != "") {
+                chosen = candidate
+            }
+        }
+    }
+    return chosen
+}
+
+method fabricOrQuiltIconPath(string data, map<string, object> entries): string {
+    var fabricText = zipReadNamed(data, entries, "fabric.mod.json", ICON_META_LIMIT)
+    if (fabricText != "") {
+        var parsed = parseJsonLenient(fabricText)
+        var found = iconPathFromValue(field(parsed, "icon"))
+        if (found != "") {
+            return found
+        }
+    }
+    var quiltText = zipReadNamed(data, entries, "quilt.mod.json", ICON_META_LIMIT)
+    if (quiltText == "") {
+        return ""
+    }
+    var quiltParsed = parseJsonLenient(quiltText)
+    var loaderMeta = field(field(quiltParsed, "quilt_loader"), "metadata")
+    var quiltIcon = iconPathFromValue(field(loaderMeta, "icon"))
+    if (quiltIcon != "") {
+        return quiltIcon
+    }
+    return iconPathFromValue(field(field(quiltParsed, "metadata"), "icon"))
+}
+
+method tomlLogoPath(string rawText): string {
+    var source = stripBom(rawText)
+    var parsed = toml.parseOr(source, core.none())
+    if (core.isMap(parsed)) {
+        var modList = field(parsed, "mods")
+        if (core.isArray(modList) && modList.length() > 0 && core.isMap(modList[0])) {
+            var modLogo = iconPathFromValue(field(modList[0], "logoFile"))
+            if (modLogo != "") {
+                return modLogo
+            }
+        }
+        var rootLogo = iconPathFromValue(field(parsed, "logoFile"))
+        if (rootLogo != "") {
+            return rootLogo
+        }
+    }
+    var fallback = scanFirstModsTable(source)
+    return iconPathFromValue(field(fallback, "logoFile"))
+}
+
+method forgeOrLegacyIconPath(string data, map<string, object> entries): string {
+    for (tomlName in ["META-INF/neoforge.mods.toml", "META-INF/mods.toml"]) {
+        var tomlText = zipReadNamed(data, entries, tomlName, ICON_META_LIMIT)
+        if (tomlText != "") {
+            var logo = tomlLogoPath(tomlText)
+            if (logo != "") {
+                return logo
+            }
+        }
+    }
+    var mcmodText = zipReadNamed(data, entries, "mcmod.info", ICON_META_LIMIT)
+    if (mcmodText == "") {
+        return ""
+    }
+    var parsed = parseJsonLenient(mcmodText)
+    var list = parsed
+    if (core.isMap(parsed)) {
+        list = field(parsed, "modList")
+    }
+    if (core.isArray(list) && list.length() > 0 && core.isMap(list[0])) {
+        return iconPathFromValue(field(list[0], "logoFile"))
+    }
+    return ""
+}
+
+method sniffImageMime(string raw): string {
+    var byteLen = bytes.size(raw)
+    if (byteLen >= 4 && bytes.u8(raw, 0) == 0x89 && bytes.u8(raw, 1) == 0x50 && bytes.u8(raw, 2) == 0x4E && bytes.u8(raw, 3) == 0x47) {
+        return "image/png"
+    }
+    if (byteLen >= 3 && bytes.u8(raw, 0) == 0xFF && bytes.u8(raw, 1) == 0xD8 && bytes.u8(raw, 2) == 0xFF) {
+        return "image/jpeg"
+    }
+    if (byteLen >= 4 && bytes.u8(raw, 0) == 0x47 && bytes.u8(raw, 1) == 0x49 && bytes.u8(raw, 2) == 0x46 && bytes.u8(raw, 3) == 0x38) {
+        return "image/gif"
+    }
+    if (byteLen >= 12 && bytes.u8(raw, 0) == 0x52 && bytes.u8(raw, 1) == 0x49 && bytes.u8(raw, 2) == 0x46 && bytes.u8(raw, 3) == 0x46) {
+        if (bytes.u8(raw, 8) == 0x57 && bytes.u8(raw, 9) == 0x45 && bytes.u8(raw, 10) == 0x42 && bytes.u8(raw, 11) == 0x50) {
+            return "image/webp"
+        }
+    }
+    return ""
+}
+
+method readIconEntryDataUrl(string data, map<string, object> entries, string entryPath): string {
+    if (entryPath == "") {
+        return ""
+    }
+    var lookup = entries
+    if (lookup.has(entryPath) == false) {
+        lookup = zipEntriesNamed(data, [entryPath])
+    }
+    if (lookup.has(entryPath) == false) {
+        return ""
+    }
+    var raw = zipRead(data, lookup[entryPath], ICON_IMAGE_LIMIT)
+    var mime = sniffImageMime(raw)
+    if (mime == "") {
+        return ""
+    }
+    return "data:" + mime + ";base64," + base64.encode(raw)
+}
+
+method extractArchiveIcon(string filePath, string kind): string {
+    var data = os.readFile(filePath)
+    if (kind != "mods") {
+        var packEntries = zipEntriesNamed(data, ["pack.png"])
+        return readIconEntryDataUrl(data, packEntries, "pack.png")
+    }
+    var entries = zipEntriesNamed(data, ICON_META_ENTRIES)
+    var declared = fabricOrQuiltIconPath(data, entries)
+    if (declared == "") {
+        declared = forgeOrLegacyIconPath(data, entries)
+    }
+    var fromDeclared = readIconEntryDataUrl(data, entries, declared)
+    if (fromDeclared != "") {
+        return fromDeclared
+    }
+    for (fallback in ["pack.png", "icon.png", "logo.png"]) {
+        var found = readIconEntryDataUrl(data, entries, fallback)
+        if (found != "") {
+            return found
+        }
+    }
+    return ""
+}
+
+define class ExtractArchiveIconTask {
+    private string filePath: get, set
+    private string kind: get, set
+
+    method run(): object {
+        return extractArchiveIcon(filePath, kind)
+    }
+}
+
+method contentFileIcon(ContentLoc loc, string fileName): map<string, object> {
+    var filePath = path.join(loc.dir(), fileName)
+    if (os.isFile(filePath) == false) {
+        core.notFound("file '" + fileName + "' not found")
+    }
+    var info = hashOf(loc, filePath)
+    var sha1 = "" + info["sha1"]
+    var cached = ""
+    var hasCached = false
+    sync (jarIconLock) {
+        if (jarIconCache.has(sha1)) {
+            cached = "" + jarIconCache[sha1]
+            hasCached = true
+        }
+    }
+    if (hasCached) {
+        return {"dataUrl": cached}
+    }
+    var outcome = core.runTrapped(ExtractArchiveIconTask{filePath = filePath, kind = loc.kind()})
+    var dataUrl = ""
+    if (outcome.failed() == false && core.isString(outcome.result())) {
+        dataUrl = "" + outcome.result()
+    }
+    sync (jarIconLock) {
+        jarIconCache[sha1] = dataUrl
+    }
+    return {"dataUrl": dataUrl}
+}

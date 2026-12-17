@@ -1,0 +1,190 @@
+package shared
+
+import bridge
+import bytes
+import os
+import path
+import thread
+import web
+import src/core
+import src/gamedata
+
+// Live log tailing backend for the standalone `--logs-window <profileId>` window.
+// Runs on a parked `virtual` thread so the GTK/WebKit UI thread never blocks on disk I/O.
+
+private final LOG_WIN_TAIL_BYTES = 196608
+
+var logWinLock = thread.mutex()
+var logWinProfileId = ""
+var logWinActiveLogId = "launcher"
+var logWinText = ""
+var logWinTotalBytes = 0
+var logWinLastSig = ""
+var logWinWatcherStarted = false
+
+method setLogsWindowTarget(string profileId, string logId) {
+    sync (logWinLock) {
+        logWinProfileId = profileId
+        if (logId != "") {
+            logWinActiveLogId = logId
+        }
+        logWinLastSig = ""
+    }
+}
+
+method logsWindowTargetProfile(): string {
+    var out = ""
+    sync (logWinLock) {
+        out = logWinProfileId
+    }
+    return out
+}
+
+method logsWindowSnapshot(): map<string, object> {
+    var txt = ""
+    var sz = 0
+    var lid = "launcher"
+    sync (logWinLock) {
+        txt = logWinText
+        sz = logWinTotalBytes
+        lid = logWinActiveLogId
+    }
+    return {"text": txt, "size": sz, "logId": lid}
+}
+
+method logsWinEscape(string text): string {
+    var out = text.replace("&", "&amp;")
+    out = out.replace("<", "&lt;")
+    out = out.replace(">", "&gt;")
+    return out
+}
+
+// Classifies a Minecraft/VoltLauncher log line into "error" | "warn" | "volt" | "info".
+method logLineLevel(string line): string {
+    var up = line.toUpper()
+    if (line.startsWith("[VoltLauncher]")) {
+        return "volt"
+    }
+    if (up.contains("/ERROR]") || up.contains("/FATAL]") || up.contains(" ERROR ") || up.contains(" FATAL ") || up.contains("EXCEPTION") || line.startsWith("Caused by:") || line.startsWith("\tat ")) {
+        return "error"
+    }
+    if (up.contains("/WARN]") || up.contains(" WARN ")) {
+        return "warn"
+    }
+    return "info"
+}
+
+method logLineMatchesFilter(string level, string levelFilter): bool {
+    if (levelFilter == "all") {
+        return true
+    }
+    if (levelFilter == "error") {
+        return level == "error"
+    }
+    if (levelFilter == "warn") {
+        return level == "warn" || level == "error"
+    }
+    if (levelFilter == "info") {
+        return level == "info" || level == "volt"
+    }
+    return true
+}
+
+method logLineClass(string level): string {
+    if (level == "error") {
+        return "text-danger-text bg-danger-soft/40 px-1.5 rounded"
+    }
+    if (level == "warn") {
+        return "text-warning"
+    }
+    if (level == "volt") {
+        return "text-accent"
+    }
+    return "text-fg/85"
+}
+
+// Formats filtered log lines into syntax-colored HTML spans for fast rendering.
+method renderColoredLogHtml(string rawText, string levelFilter, string searchQuery): string {
+    if (rawText == "") {
+        return "<div class=\"py-8 text-center text-subtle\">Warte auf Log-Ausgabe...</div>"
+    }
+    var needle = searchQuery.trim().toLower()
+    var lines = rawText.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    var out = []
+    var shown = 0
+    for (line in lines) {
+        if (line == "" && lines.length() == 1) {
+            continue
+        }
+        var level = logLineLevel(line)
+        if (logLineMatchesFilter(level, levelFilter) == false) {
+            continue
+        }
+        if (needle != "" && line.toLower().contains(needle) == false) {
+            continue
+        }
+        var cls = logLineClass(level)
+        out.append("<div class=\"leading-5 whitespace-pre-wrap break-all " + cls + "\">" + logsWinEscape(line) + "</div>")
+        shown = shown + 1
+    }
+    if (shown == 0) {
+        return "<div class=\"py-8 text-center text-subtle\">" + tr("logs.noFilterMatch") + "</div>"
+    }
+    return out.join("")
+}
+
+method readLogsWindowOnce(): bool {
+    var pid = ""
+    var lid = "launcher"
+    var prevSig = ""
+    sync (logWinLock) {
+        pid = logWinProfileId
+        lid = logWinActiveLogId
+        prevSig = logWinLastSig
+    }
+    if (pid == "") {
+        return false
+    }
+    var res = apiGetQ("/api/profiles/" + urlEncodeSeg(pid) + "/logs/" + urlEncodeSeg(lid), {"offset": "-1", "maxBytes": "" + LOG_WIN_TAIL_BYTES})
+    if (res["ok"] == false || typeOf(res["body"]) != "map") {
+        return false
+    }
+    var body = res["body"]
+    var txt = strOf(body, "text", "")
+    var sz = intOf(body, "size", bytes.size(txt))
+    var sig = lid + ":" + sz + ":" + bytes.size(txt)
+    if (sig == prevSig) {
+        return false
+    }
+    sync (logWinLock) {
+        if (logWinProfileId == pid && logWinActiveLogId == lid) {
+            logWinText = txt
+            logWinTotalBytes = sz
+            logWinLastSig = sig
+        }
+    }
+    return true
+}
+
+method logsWindowWatcherLoop() {
+    while (true) {
+        var changed = readLogsWindowOnce()
+        if (changed) {
+            bridge.emit("volt:logUpdate", {"ok": true})
+        }
+        thread.sleep(250)
+    }
+}
+
+method startLogsWindowWatcher() {
+    var start = false
+    sync (logWinLock) {
+        if (logWinWatcherStarted == false) {
+            logWinWatcherStarted = true
+            start = true
+        }
+    }
+    if (start) {
+        virtual logsWindowWatcherLoop()
+    }
+}

@@ -1,0 +1,585 @@
+<?nv
+import src/core
+import src/ui/shared
+
+// Saves & Game Data View for one profile: Worlds, Servers, Screenshots, Logs, Backups.
+
+prop string profileId = ""
+
+ref map<string, object> profile = {}
+ref string tab = "worlds"
+ref string loadedFor = ""
+
+ref array worlds = []
+ref array servers = []
+ref array screenshots = []
+ref array logs = []
+ref array backups = []
+
+// Server add form
+ref string newSrvName = ""
+ref string newSrvAddr = ""
+
+// Screenshot lightbox
+ref string lightboxName = ""
+
+// Log viewer
+ref string activeLogId = ""
+ref string activeLogText = ""
+
+// Backup create
+ref string backupLabel = ""
+
+method mount() {
+    loadAll()
+}
+
+method tick() {
+    if (profileId != "" && profileId != loadedFor) {
+        loadAll()
+    }
+}
+
+method onBridge(string event, object data) {
+    if (event != "volt:async") {
+        return
+    }
+    var tag = shared.strOf(data, "tag", "")
+    var response = shared.asyncTakeResult(tag)
+    handleAsyncResult(tag, response)
+}
+
+method handleAsyncResult(string tag, map<string, object> response) {
+    if (tag == "saves:worlds") {
+        worlds = pickArray(response, "worlds")
+        return
+    }
+    if (tag == "saves:servers") {
+        servers = pickArray(response, "servers")
+        return
+    }
+    if (tag == "saves:shots") {
+        screenshots = pickArray(response, "screenshots")
+        return
+    }
+    if (tag == "saves:logs") {
+        handleLogsListResult(response)
+        return
+    }
+    if (tag == "saves:logText") {
+        handleLogTextResult(response)
+        return
+    }
+    if (tag == "saves:backups") {
+        backups = pickArray(response, "backups")
+        return
+    }
+}
+
+method handleLogsListResult(map<string, object> response) {
+    logs = pickArray(response, "logs")
+    if (activeLogId == "" && logs.length() > 0) {
+        openLog(shared.strOf(logs[0], "id", ""))
+    }
+}
+
+method handleLogTextResult(map<string, object> response) {
+    activeLogText = ""
+    if (shared.boolOf(response, "ok", false) && typeOf(response["body"]) == "map") {
+        activeLogText = shared.strOf(response["body"], "text", "")
+    }
+}
+
+method loadAll() {
+    if (profileId == "") {
+        return
+    }
+    loadedFor = profileId
+    var response = shared.apiGet("/api/profiles/" + shared.urlEncodeSeg(profileId))
+    if (response["ok"] && typeOf(response["body"]) == "map") {
+        profile = response["body"]
+    }
+    loadTab()
+}
+
+method setTab(string nextTab) {
+    tab = nextTab
+    loadTab()
+}
+
+method loadTab() {
+    if (profileId == "") {
+        return
+    }
+    var basePath = "/api/profiles/" + shared.urlEncodeSeg(profileId)
+    if (tab == "worlds") {
+        shared.asyncGet("saves:worlds", basePath + "/worlds")
+        return
+    }
+    if (tab == "servers") {
+        shared.asyncGet("saves:servers", basePath + "/servers")
+        return
+    }
+    if (tab == "screenshots") {
+        shared.asyncGet("saves:shots", basePath + "/screenshots")
+        return
+    }
+    if (tab == "logs") {
+        shared.asyncGet("saves:logs", basePath + "/logs")
+        return
+    }
+    if (tab == "backups") {
+        shared.asyncGet("saves:backups", basePath + "/backups")
+        return
+    }
+}
+
+method pickArray(map<string, object> response, string key): array {
+    if (response["ok"] && typeOf(response["body"]) == "map") {
+        return shared.arrOf(response["body"], key)
+    }
+    return []
+}
+
+// --- Worlds ------------------------------------------------------------------
+
+method deleteWorld(string folder) {
+    var response = shared.apiDelete("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/worlds/" + shared.urlEncodeSeg(folder))
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.deleteFailed")))
+        return
+    }
+    shared.toastAdd("success", shared.tr("saves.worldDeleted"))
+    loadTab()
+}
+
+method duplicateWorld(string folder, string name) {
+    var response = shared.apiPost("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/worlds/" + shared.urlEncodeSeg(folder) + "/duplicate", {"name": name + " Copy"})
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.duplicateFailed")))
+        return
+    }
+    shared.toastAdd("info", shared.tr("saves.worldDuplicating"))
+}
+
+// --- Servers -----------------------------------------------------------------
+
+method addServer() {
+    var serverName = newSrvName.trim()
+    var address = newSrvAddr.trim()
+    if (address == "") {
+        return
+    }
+    if (serverName == "") {
+        serverName = address
+    }
+    var response = shared.apiPost("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/servers", {"name": serverName, "address": address})
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("saves.serverAddFailed")))
+        return
+    }
+    newSrvName = ""
+    newSrvAddr = ""
+    shared.toastAdd("success", shared.tr("saves.serverAdded"))
+    loadTab()
+}
+
+method deleteServer(integer serverIndex) {
+    var response = shared.apiDelete("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/servers/" + serverIndex)
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.deleteFailed")))
+        return
+    }
+    loadTab()
+}
+
+method quickJoinServer(string address) {
+    var response = shared.apiPost("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/launch", {"quickPlay": {"mode": "multiplayer", "server": address}})
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.startFailed")))
+        return
+    }
+    shared.toastAdd("info", shared.tr("saves.launchingOn") + " " + address + "...")
+}
+
+// --- Screenshots -------------------------------------------------------------
+
+method openShot(string fileName) {
+    lightboxName = fileName
+}
+
+method closeLightbox() {
+    lightboxName = ""
+}
+
+method shotIndexByName(string fileName): integer {
+    var idx = 0
+    while (idx < screenshots.length()) {
+        if (shared.strOf(screenshots[idx], "fileName", "") == fileName) {
+            return idx
+        }
+        idx = idx + 1
+    }
+    return -1
+}
+
+method prevShot() {
+    if (screenshots.length() <= 1) {
+        return
+    }
+    var idx = shotIndexByName(lightboxName)
+    if (idx <= 0) {
+        idx = screenshots.length()
+    }
+    lightboxName = shared.strOf(screenshots[idx - 1], "fileName", "")
+}
+
+method nextShot() {
+    if (screenshots.length() <= 1) {
+        return
+    }
+    var idx = shotIndexByName(lightboxName)
+    var nextIdx = idx + 1
+    if (nextIdx >= screenshots.length()) {
+        nextIdx = 0
+    }
+    lightboxName = shared.strOf(screenshots[nextIdx], "fileName", "")
+}
+
+method lightboxMetaText(): string {
+    var idx = shotIndexByName(lightboxName)
+    if (idx < 0) {
+        return ""
+    }
+    var shot = screenshots[idx]
+    var dateStr = shared.formatShortDate(shared.strOf(shot, "takenAt", ""))
+    var sizeStr = shared.formatBytes(shared.intOf(shot, "sizeBytes", 0))
+    return dateStr + " · " + sizeStr
+}
+
+method deleteShot(string fileName) {
+    shared.apiDelete("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/screenshots/" + shared.urlEncodeSeg(fileName))
+    if (lightboxName == fileName) {
+        closeLightbox()
+    }
+    loadTab()
+}
+
+method openShotsFolder() {
+    var response = shared.apiPost("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/screenshots/open-folder", {})
+    if (response["ok"] && typeOf(response["body"]) == "map") {
+        shared.openFolderPath(shared.strOf(response["body"], "path", ""))
+    }
+}
+
+// --- Logs --------------------------------------------------------------------
+
+method openLog(string logId) {
+    activeLogId = logId
+    activeLogText = shared.tr("saves.loadingLog")
+    shared.asyncGetQ("saves:logText", "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/logs/" + shared.urlEncodeSeg(logId), {"offset": "0", "maxBytes": "65536"})
+}
+
+method clearActiveLog() {
+    if (activeLogId == "") {
+        return
+    }
+    shared.apiDelete("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/logs/" + shared.urlEncodeSeg(activeLogId))
+    activeLogText = ""
+    loadTab()
+}
+
+method openLiveLogsWindow() {
+    if (profileId != "") {
+        core.spawnLogsWindow(profileId)
+    }
+}
+
+// --- Backups -----------------------------------------------------------------
+
+method createBackup() {
+    var label = backupLabel.trim()
+    if (label == "") {
+        label = "Manual Backup"
+    }
+    var response = shared.apiPost("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/backups", {"label": label})
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("saves.backupFailed")))
+        return
+    }
+    backupLabel = ""
+    shared.toastAdd("info", shared.tr("saves.backupCreating"))
+}
+
+method restoreBackup(string backupId) {
+    var response = shared.apiPost("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/backups/" + shared.urlEncodeSeg(backupId) + "/restore", {})
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("saves.restoreFailed")))
+        return
+    }
+    shared.toastAdd("info", shared.tr("saves.backupRestoring"))
+}
+
+method deleteBackup(string backupId) {
+    shared.apiDelete("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/backups/" + shared.urlEncodeSeg(backupId))
+    shared.toastAdd("success", shared.tr("saves.backupDeleted"))
+    loadTab()
+}
+
+method openBackupsFolder() {
+    var response = shared.apiPost("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/backups/open-folder", {})
+    if (response["ok"] && typeOf(response["body"]) == "map") {
+        shared.openFolderPath(shared.strOf(response["body"], "path", ""))
+    }
+}
+
+method goBack() {
+    emit("openprofile", profileId)
+}
+?>
+<div class="volt-page grid gap-5 p-6">
+    <div class="grid gap-3">
+        <button type="button" @click="goBack" class="inline-flex w-fit items-center gap-1.5 text-[13px] font-medium text-muted hover:text-fg">
+            {@html shared.iconSvg("arrow-left", "size-4")}
+            {shared.tr("saves.back")}
+        </button>
+        <div>
+            <p class="text-[11.5px] font-bold tracking-[0.14em] text-subtle uppercase">{shared.tr("saves.title")}</p>
+            <h2 class="text-[20px] font-bold tracking-[0.06em] uppercase">{shared.strOf(profile, "name", "")}</h2>
+        </div>
+    </div>
+
+    <div class="flex flex-wrap items-center gap-1.5 rounded-xl border border-line bg-surface-2 p-1.5">
+        <button type="button" @click='setTab("worlds")' class="volt-btn volt-btn-sm" class:volt-btn-primary={tab == "worlds"} class:volt-btn-ghost={tab != "worlds"}>{shared.tr("saves.tab.worlds")}</button>
+        <button type="button" @click='setTab("servers")' class="volt-btn volt-btn-sm" class:volt-btn-primary={tab == "servers"} class:volt-btn-ghost={tab != "servers"}>{shared.tr("saves.tab.servers")}</button>
+        <button type="button" @click='setTab("screenshots")' class="volt-btn volt-btn-sm" class:volt-btn-primary={tab == "screenshots"} class:volt-btn-ghost={tab != "screenshots"}>{shared.tr("saves.tab.screenshots")}</button>
+        <button type="button" @click='setTab("logs")' class="volt-btn volt-btn-sm" class:volt-btn-primary={tab == "logs"} class:volt-btn-ghost={tab != "logs"}>{shared.tr("saves.tab.logs")}</button>
+        <button type="button" @click='setTab("backups")' class="volt-btn volt-btn-sm" class:volt-btn-primary={tab == "backups"} class:volt-btn-ghost={tab != "backups"}>{shared.tr("saves.tab.backups")}</button>
+        <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm ml-auto" @click="loadTab">{@html shared.iconSvg("refresh", "size-3.5")}</button>
+    </div>
+
+    {#if tab == "worlds"}
+        <div class="volt-card flex min-w-0 flex-col gap-3">
+            {#if worlds.length() == 0}
+                <p class="py-8 text-center text-muted">{shared.tr("saves.worlds.empty")}</p>
+            {:else}
+                {#for world in worlds}
+                    <div class="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-surface-2 px-4 py-3">
+                        <div class="min-w-0 flex-1">
+                            <div class="truncate text-[14.5px] font-semibold">{shared.strOf(world, "name", shared.strOf(world, "folderName", ""))}</div>
+                            <div class="text-[12px] text-subtle">
+                                {shared.strOf(world, "folderName", "")} &middot; {shared.formatBytes(shared.intOf(world, "sizeBytes", 0))}
+                                {#if shared.strOf(world, "gameMode", "") != ""}
+                                    &middot; {shared.strOf(world, "gameMode", "")}
+                                {/if}
+                            </div>
+                        </div>
+                        <div class="flex items-center gap-1.5">
+                            <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click='duplicateWorld(world["folderName"], world["name"])'>{shared.tr("profile.duplicate")}</button>
+                            <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm text-danger-text" @click='deleteWorld(world["folderName"])'>{@html shared.iconSvg("trash", "size-3.5")}</button>
+                        </div>
+                    </div>
+                {/for}
+            {/if}
+        </div>
+
+    {:else if tab == "servers"}
+        <div class="volt-card grid gap-4">
+            <form @submit="addServer" class="flex flex-wrap items-center gap-2">
+                <input class="volt-input w-48" bind="newSrvName" placeholder={shared.tr("saves.servers.namePlaceholder")} />
+                <input class="volt-input flex-1" bind="newSrvAddr" placeholder="play.example.net" />
+                <button type="submit" class="volt-btn volt-btn-primary volt-btn-md" disabled={newSrvAddr.trim() == ""}>
+                    {@html shared.iconSvg("plus", "size-3.5")}
+                    {shared.tr("saves.servers.add")}
+                </button>
+            </form>
+            {#if servers.length() == 0}
+                <p class="py-6 text-center text-muted">{shared.tr("saves.servers.empty")}</p>
+            {:else}
+                <div class="flex min-w-0 flex-col gap-2">
+                    {#for server, serverIndex in servers}
+                        <?nv var serverIcon = shared.strOf(server, "icon", "") ?>
+                        <div class="flex min-w-0 items-center justify-between gap-3 rounded-lg border border-line bg-surface-2 px-4 py-2.5">
+                            <div class="flex min-w-0 flex-1 items-center gap-3">
+                                {#if serverIcon != ""}
+                                    <img src={serverIcon} alt="" class="volt-pixelated size-8 shrink-0 rounded-md" />
+                                {:else}
+                                    <div class="grid size-8 shrink-0 place-items-center rounded-md bg-surface-3 text-subtle">{@html shared.iconSvg("server", "size-4")}</div>
+                                {/if}
+                                <div class="min-w-0 flex-1">
+                                    <div class="truncate text-[14px] font-semibold">{shared.strOf(server, "name", "")}</div>
+                                    <div class="truncate text-[12px] text-subtle">{shared.strOf(server, "address", "")}</div>
+                                </div>
+                            </div>
+                            <div class="flex shrink-0 items-center gap-1.5">
+                                <button type="button" class="volt-btn volt-btn-primary volt-btn-sm" @click='quickJoinServer(server["address"])'>
+                                    {@html shared.iconSvg("play", "size-3")}
+                                    {shared.tr("profile.play")}
+                                </button>
+                                <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm text-danger-text" @click="deleteServer(serverIndex)">{@html shared.iconSvg("trash", "size-3.5")}</button>
+                            </div>
+                        </div>
+                    {/for}
+                </div>
+            {/if}
+        </div>
+
+    {:else if tab == "screenshots"}
+        <div class="volt-card grid gap-4">
+            <div class="flex items-center justify-between gap-2">
+                <span class="text-[12.5px] font-semibold text-muted">{screenshots.length()} {shared.tr("saves.tab.screenshots")}</span>
+                <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="openShotsFolder">
+                    {@html shared.iconSvg("folder", "size-3.5")}
+                    {shared.tr("common.openFolder")}
+                </button>
+            </div>
+            {#if screenshots.length() == 0}
+                <p class="py-8 text-center text-muted">{shared.tr("saves.screenshots.empty")}</p>
+            {:else}
+                <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+                    {#for screenshot in screenshots}
+                        <?nv var shotFile = shared.strOf(screenshot, "fileName", "") ?>
+                        <div class="group overflow-hidden rounded-xl border border-line bg-surface-2 transition-colors hover:border-[var(--accent-border)]">
+                            <button type="button" @click="openShot(shotFile)" class="block w-full text-left">
+                                <div
+                                    class="volt-shot-frame relative aspect-video w-full bg-surface-3"
+                                    data-shot-profile={profileId}
+                                    data-shot-file={shotFile}
+                                    data-shot-mode="thumb"
+                                    data-shot-state="loading"
+                                >
+                                    <img class="volt-shot-img h-full w-full object-cover group-hover:scale-105" alt={shotFile} />
+                                    <div class="volt-shot-spinner absolute inset-0 flex items-center justify-center text-accent">
+                                        {@html shared.iconSvg("loader", "size-5 animate-spin")}
+                                    </div>
+                                    <div class="volt-shot-err absolute inset-0 flex-col items-center justify-center gap-1 text-[11.5px] text-subtle">
+                                        {@html shared.iconSvg("image", "size-5")}
+                                        <span>{shared.tr("common.error")}</span>
+                                    </div>
+                                </div>
+                            </button>
+                            <div class="flex items-center justify-between gap-2 px-3 py-2">
+                                <div class="min-w-0">
+                                    <div class="truncate text-[12px] font-semibold" title={shotFile}>{shotFile}</div>
+                                    <div class="text-[11px] text-subtle">{shared.formatShortDate(shared.strOf(screenshot, "takenAt", ""))} &middot; {shared.formatBytes(shared.intOf(screenshot, "sizeBytes", 0))}</div>
+                                </div>
+                                <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm shrink-0 text-danger-text" @click="deleteShot(shotFile)" title={shared.tr("common.delete")}>
+                                    {@html shared.iconSvg("trash", "size-3.5")}
+                                </button>
+                            </div>
+                        </div>
+                    {/for}
+                </div>
+            {/if}
+        </div>
+
+    {:else if tab == "logs"}
+        <div class="grid gap-4 lg:grid-cols-[260px_1fr]">
+            <div class="volt-card grid max-h-[520px] content-start gap-1.5 overflow-y-auto">
+                {#if logs.length() == 0}
+                    <p class="py-4 text-center text-[13px] text-muted">{shared.tr("saves.logs.empty")}</p>
+                {:else}
+                    {#for logEntry in logs}
+                        <?nv var isActiveLog = shared.strOf(logEntry, "id", "") == activeLogId ?>
+                        <button
+                            type="button"
+                            @click='openLog(logEntry["id"])'
+                            class="flex flex-col rounded-lg border px-3 py-2 text-left text-[12.5px] transition-colors"
+                            class:border-[var(--accent-border-active)]={isActiveLog}
+                            class:bg-accent-soft={isActiveLog}
+                            class:border-line={isActiveLog == false}
+                        >
+                            <span class="truncate font-semibold">{shared.strOf(logEntry, "label", shared.strOf(logEntry, "id", ""))}</span>
+                            <span class="text-[11px] text-subtle">{shared.formatBytes(shared.intOf(logEntry, "sizeBytes", 0))}</span>
+                        </button>
+                    {/for}
+                {/if}
+            </div>
+            <div class="volt-card flex flex-col gap-3">
+                <div class="flex items-center justify-between">
+                    <span class="font-mono text-[13px] font-semibold">{activeLogId}</span>
+                    <div class="flex gap-1.5">
+                        <button type="button" class="volt-btn volt-btn-primary volt-btn-sm" @click="openLiveLogsWindow">
+                            {@html shared.iconSvg("external", "size-3.5")}
+                            {shared.tr("saves.logs.liveWindow")}
+                        </button>
+                        {#if activeLogId != ""}
+                            <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="openLog(activeLogId)">{shared.tr("common.refresh")}</button>
+                            <button type="button" class="volt-btn volt-btn-danger volt-btn-sm" @click="clearActiveLog">{shared.tr("common.delete")}</button>
+                        {/if}
+                    </div>
+                </div>
+                <pre class="max-h-[460px] overflow-auto rounded-lg border border-line bg-black/40 p-3 font-mono text-[12px] leading-relaxed whitespace-pre-wrap text-muted">{activeLogText}</pre>
+            </div>
+        </div>
+
+    {:else if tab == "backups"}
+        <div class="volt-card grid gap-4">
+            <div class="flex flex-wrap items-center gap-2">
+                <form @submit="createBackup" class="flex flex-1 items-center gap-2">
+                    <input class="volt-input max-w-xs" bind="backupLabel" placeholder={shared.tr("saves.backups.labelPlaceholder")} />
+                    <button type="submit" class="volt-btn volt-btn-primary volt-btn-md">{shared.tr("saves.backups.create")}</button>
+                </form>
+                <button type="button" class="volt-btn volt-btn-secondary volt-btn-md" @click="openBackupsFolder">
+                    {@html shared.iconSvg("folder", "size-3.5")}
+                    {shared.tr("common.openFolder")}
+                </button>
+            </div>
+            {#if backups.length() == 0}
+                <p class="py-6 text-center text-muted">{shared.tr("saves.backups.empty")}</p>
+            {:else}
+                <div class="grid gap-2">
+                    {#for backup in backups}
+                        <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-surface-2 px-4 py-2.5">
+                            <div>
+                                <div class="text-[14px] font-semibold">{shared.strOf(backup, "label", shared.strOf(backup, "id", ""))}</div>
+                                <div class="text-[12px] text-subtle">{shared.formatShortDate(shared.strOf(backup, "createdAt", ""))} &middot; {shared.formatBytes(shared.intOf(backup, "sizeBytes", 0))}</div>
+                            </div>
+                            <div class="flex items-center gap-1.5">
+                                <button type="button" class="volt-btn volt-btn-primary volt-btn-sm" @click='restoreBackup(backup["id"])'>{shared.tr("saves.backups.restore")}</button>
+                                <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm text-danger-text" @click='deleteBackup(backup["id"])'>{@html shared.iconSvg("trash", "size-3.5")}</button>
+                            </div>
+                        </div>
+                    {/for}
+                </div>
+            {/if}
+        </div>
+    {/if}
+
+    {#if lightboxName != ""}
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-6 backdrop-blur-md">
+            <div class="volt-modal-box grid max-h-[92vh] w-full max-w-[1100px] gap-3 rounded-2xl border border-line-strong bg-surface-strong p-4 shadow-pop">
+                <div class="flex items-center justify-between gap-3">
+                    <div class="min-w-0">
+                        <div class="truncate text-[14px] font-bold">{lightboxName}</div>
+                        <div class="text-[11.5px] text-subtle">{lightboxMetaText()}</div>
+                    </div>
+                    <div class="flex items-center gap-1.5">
+                        {#if screenshots.length() > 1}
+                            <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="prevShot">&larr;</button>
+                            <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="nextShot">&rarr;</button>
+                        {/if}
+                        <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm text-danger-text" @click="deleteShot(lightboxName)" title={shared.tr("common.delete")}>{@html shared.iconSvg("trash", "size-4")}</button>
+                        <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm" @click="closeLightbox" title={shared.tr("common.close")}>{@html shared.iconSvg("x", "size-4")}</button>
+                    </div>
+                </div>
+                <div
+                    class="volt-shot-frame relative flex min-h-[280px] max-h-[76vh] w-full items-center justify-center rounded-xl bg-black/40"
+                    data-shot-profile={profileId}
+                    data-shot-file={lightboxName}
+                    data-shot-mode="full"
+                    data-shot-state="loading"
+                >
+                    <img class="volt-shot-img max-h-[76vh] max-w-full rounded-lg object-contain" alt={lightboxName} />
+                    <div class="volt-shot-spinner absolute inset-0 flex items-center justify-center text-accent">
+                        {@html shared.iconSvg("loader", "size-7 animate-spin")}
+                    </div>
+                    <div class="volt-shot-err absolute inset-0 flex-col items-center justify-center gap-2 text-[13px] text-danger-text">
+                        {@html shared.iconSvg("alert-triangle", "size-6")}
+                        <span>{shared.tr("common.screenshotLoadFailed")}</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+    {/if}
+</div>

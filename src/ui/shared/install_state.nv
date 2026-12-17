@@ -1,0 +1,139 @@
+package shared
+
+// Shared content-install & remove UI tracking so buttons disable with a spinner
+// while installs/removals are in flight and flip cleanly to Remove once installed.
+
+var uiPendingInstalls = {}
+var uiPendingRemovals = {}
+
+method contentFolderForKind(string kind): string {
+    if (kind == "mod") {
+        return "mods"
+    }
+    if (kind == "resourcepack") {
+        return "resourcepacks"
+    }
+    if (kind == "shader") {
+        return "shaderpacks"
+    }
+    return ""
+}
+
+method installKey(string profileId, string kind, string itemId): string {
+    return profileId + "|" + kind + "|" + itemId
+}
+
+method keyItemId(string key): string {
+    var parts = key.split("|")
+    if (parts.length() == 0) {
+        return ""
+    }
+    return parts[parts.length() - 1]
+}
+
+method markInstallStarting(string key) {
+    uiPendingInstalls[key] = "starting"
+}
+
+method markInstallJob(string key, string jobId) {
+    if (jobId == "") {
+        clearInstallPending(key)
+        return
+    }
+    uiPendingInstalls[key] = jobId
+}
+
+method clearInstallPending(string key) {
+    if (uiPendingInstalls.has(key)) {
+        uiPendingInstalls.remove(key)
+    }
+}
+
+method isInstallPending(string key): bool {
+    return uiPendingInstalls.has(key)
+}
+
+method markRemovePending(string key) {
+    uiPendingRemovals[key] = true
+}
+
+method clearRemovePending(string key) {
+    if (uiPendingRemovals.has(key)) {
+        uiPendingRemovals.remove(key)
+    }
+}
+
+method isRemovePending(string key): bool {
+    return uiPendingRemovals.has(key)
+}
+
+method liveJobById(string jobId): map<string, object> {
+    if (jobId == "" || jobId == "starting") {
+        return {}
+    }
+    for (job in liveJobs()) {
+        if (strOf(job, "id", "") == jobId) {
+            return job
+        }
+    }
+    return {}
+}
+
+// Checks pending install jobs matching `keyPrefix`, clears finished ones, and returns
+// completion summaries [{key, state, error, installed}].
+method reconcilePendingInstalls(string keyPrefix): array {
+    var finished = []
+    var toClear = []
+    for (key in uiPendingInstalls) {
+        if (keyPrefix != "" && key.startsWith(keyPrefix) == false) {
+            continue
+        }
+        var jobId = "" + uiPendingInstalls[key]
+        if (jobId == "starting") {
+            continue
+        }
+        var job = liveJobById(jobId)
+        var state = strOf(job, "state", "")
+        if (state != "done" && state != "failed" && state != "cancelled") {
+            continue
+        }
+        toClear.append(key)
+        var resultObj = mapOf(job, "result")
+        finished.append({
+            "key": key,
+            "state": state,
+            "error": strOf(job, "error", ""),
+            "installed": arrOf(resultObj, "installed")
+        })
+    }
+    for (doneKey in toClear) {
+        uiPendingInstalls.remove(doneKey)
+    }
+    return finished
+}
+
+method installedProjectsFromContent(array items): map<string, string> {
+    var byProject = {}
+    for (item in items) {
+        var source = mapOf(item, "source")
+        var projectId = strOf(source, "projectId", "")
+        var fileName = strOf(item, "fileName", "")
+        if (projectId != "" && fileName != "") {
+            byProject[projectId] = fileName
+        }
+    }
+    return byProject
+}
+
+method installedVersionsFromContent(array items): map<string, string> {
+    var byVersion = {}
+    for (item in items) {
+        var source = mapOf(item, "source")
+        var versionId = strOf(source, "versionId", "")
+        var fileName = strOf(item, "fileName", "")
+        if (versionId != "" && fileName != "") {
+            byVersion[versionId] = fileName
+        }
+    }
+    return byVersion
+}

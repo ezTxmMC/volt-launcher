@@ -1,0 +1,214 @@
+package system
+
+import os
+import path
+import strings
+import src/core
+import src/launch/meta
+
+// Host hardware info, launcher storage breakdown, and safe cache cleanup for Settings.
+//
+//   GET  /api/settings/system-info   {os, arch, cpuCores, totalMemoryMb, availableMemoryMb, hasGamemode, hasMangohud, launcherVersion, dataDir}
+//   GET  /api/settings/storage       {totalBytes, items: [{id, path, bytes, clearable}]}
+//   POST /api/settings/cache/clear   {freedBytes, cleared}
+
+method systemHasBinary(string toolName): bool {
+    if (meta.launchOsName() != "linux") {
+        return false
+    }
+    return os.run("which " + meta.launchQ(toolName) + " >/dev/null 2>&1")["code"] == 0
+}
+
+method systemReadMeminfoKb(string key): integer {
+    if (os.isFile("/proc/meminfo") == false) {
+        return 0
+    }
+    var prefix = key + ":"
+    for (line in os.readFile("/proc/meminfo").split("\n")) {
+        if (line.startsWith(prefix) == false) {
+            continue
+        }
+        var rest = line.substring(prefix.length(), line.length()).trim()
+        var parts = strings.words(rest)
+        if (parts.length() > 0 && strings.isNumeric(parts[0]) && parts[0].contains(".") == false) {
+            return parseInt(parts[0])
+        }
+    }
+    return 0
+}
+
+method systemMemoryStats(): map<string, integer> {
+    var system = meta.launchOsName()
+    if (system == "linux") {
+        var totalKb = systemReadMeminfoKb("MemTotal")
+        var availKb = systemReadMeminfoKb("MemAvailable")
+        if (totalKb > 0) {
+            var totalMb = totalKb / 1024
+            var availMb = availKb / 1024
+            if (availMb <= 0) {
+                availMb = totalMb / 2
+            }
+            return {"total": totalMb, "available": availMb}
+        }
+    }
+    if (system == "osx") {
+        var raw = os.run("sysctl -n hw.memsize 2>/dev/null")["output"].trim()
+        if (raw != "" && strings.isNumeric(raw) && raw.contains(".") == false) {
+            var totalMb = parseInt(raw) / (1024 * 1024)
+            return {"total": totalMb, "available": totalMb / 2}
+        }
+    }
+    return {"total": 8192, "available": 4096}
+}
+
+method systemCpuCores(): integer {
+    var system = meta.launchOsName()
+    if (system == "linux") {
+        var out = os.run("nproc 2>/dev/null")["output"].trim()
+        if (out != "" && strings.isNumeric(out) && out.contains(".") == false) {
+            return parseInt(out)
+        }
+    }
+    if (system == "osx") {
+        var out = os.run("sysctl -n hw.ncpu 2>/dev/null")["output"].trim()
+        if (out != "" && strings.isNumeric(out) && out.contains(".") == false) {
+            return parseInt(out)
+        }
+    }
+    var envCores = os.env("NUMBER_OF_PROCESSORS").trim()
+    if (envCores != "" && strings.isNumeric(envCores) && envCores.contains(".") == false) {
+        return parseInt(envCores)
+    }
+    return 4
+}
+
+method systemInfoPayload(): map<string, object> {
+    var mem = systemMemoryStats()
+    return {
+        "os": meta.launchOsName(),
+        "arch": meta.launchArch(),
+        "cpuCores": systemCpuCores(),
+        "totalMemoryMb": mem["total"],
+        "availableMemoryMb": mem["available"],
+        "hasGamemode": systemHasBinary("gamemoderun"),
+        "hasMangohud": systemHasBinary("mangohud"),
+        "launcherVersion": core.version(),
+        "dataDir": core.dataDir()
+    }
+}
+
+method systemWalkBytes(string dir, integer depth): integer {
+    if (depth > 16 || os.isDir(dir) == false) {
+        return 0
+    }
+    var total = 0
+    for (name in os.listDir(dir)) {
+        var full = path.join(dir, name)
+        if (os.isDir(full)) {
+            total = total + systemWalkBytes(full, depth + 1)
+            continue
+        }
+        if (os.isFile(full)) {
+            var size = os.fileSize(full)
+            if (size > 0) {
+                total = total + size
+            }
+        }
+    }
+    return total
+}
+
+method systemDirBytes(string dir): integer {
+    if (os.isDir(dir) == false) {
+        return 0
+    }
+    if (meta.launchOsName() == "linux") {
+        var res = os.run("du -sb " + meta.launchQ(dir) + " 2>/dev/null")
+        if (res["code"] == 0) {
+            var parts = strings.words(res["output"].trim())
+            if (parts.length() > 0 && strings.isNumeric(parts[0]) && parts[0].contains(".") == false) {
+                return parseInt(parts[0])
+            }
+        }
+    }
+    return systemWalkBytes(dir, 0)
+}
+
+method systemStoragePayload(): map<string, object> {
+    var sharedDir = path.join(core.dataDir(), "shared")
+    var entries = [
+        {"id": "profiles", "path": core.profilesRoot(), "clearable": false},
+        {"id": "assets", "path": path.join(sharedDir, "assets"), "clearable": false},
+        {"id": "libraries", "path": path.join(sharedDir, "libraries"), "clearable": false},
+        {"id": "runtimes", "path": meta.launchRuntimesDir(), "clearable": false},
+        {"id": "backups", "path": path.join(core.dataDir(), "backups"), "clearable": false},
+        {"id": "logs", "path": path.join(core.dataDir(), "logs"), "clearable": false},
+        {"id": "updates", "path": path.join(core.dataDir(), "updates"), "clearable": false},
+        {"id": "cache", "path": path.join(core.dataDir(), "cache"), "clearable": true}
+    ]
+    var items = []
+    var totalBytes = 0
+    for (entry in entries) {
+        var dirPath = "" + entry["path"]
+        var sizeBytes = systemDirBytes(dirPath)
+        totalBytes = totalBytes + sizeBytes
+        items.append({
+            "id": entry["id"],
+            "path": dirPath,
+            "bytes": sizeBytes,
+            "clearable": entry["clearable"]
+        })
+    }
+    return {"totalBytes": totalBytes, "items": items}
+}
+
+method systemClearDirContents(string dir): integer {
+    if (os.isDir(dir) == false) {
+        return 0
+    }
+    var before = systemDirBytes(dir)
+    for (name in os.listDir(dir)) {
+        var full = path.join(dir, name)
+        if (os.isDir(full)) {
+            os.removeAll(full)
+            continue
+        }
+        os.remove(full)
+    }
+    var after = systemDirBytes(dir)
+    var freed = before - after
+    if (freed < 0) {
+        return 0
+    }
+    return freed
+}
+
+method systemClearCaches(): map<string, object> {
+    var cacheDir = path.join(core.dataDir(), "cache")
+    var runtimeDownloads = path.join(meta.launchRuntimesDir(), "downloads")
+    var freed = systemClearDirContents(cacheDir) + systemClearDirContents(runtimeDownloads)
+    core.logInfo("settings: cleared launcher caches (" + freed + " bytes freed)")
+    return {"freedBytes": freed, "cleared": ["cache", "runtimeDownloads"]}
+}
+
+method systemSettingsExtraRoute(string verb, array<string> segments): map<string, object> {
+    if (segments.length() == 2 && segments[1] == "system-info") {
+        if (verb != "GET") {
+            return core.methodNotAllowed(verb, segments)
+        }
+        return core.ok(systemInfoPayload())
+    }
+    if (segments.length() == 2 && segments[1] == "storage") {
+        if (verb != "GET") {
+            return core.methodNotAllowed(verb, segments)
+        }
+        return core.ok(systemStoragePayload())
+    }
+    if (segments.length() == 3 && segments[1] == "cache" && segments[2] == "clear") {
+        if (verb != "POST") {
+            return core.methodNotAllowed(verb, segments)
+        }
+        return core.ok(systemClearCaches())
+    }
+    return systemDirectoriesRoute(verb, segments)
+}

@@ -1,0 +1,972 @@
+package common
+
+import bytes
+
+// CurseForge descriptions are HTML; the launcher renders descriptions as Markdown.
+// htmlToMarkdown converts the one into the other (docs/ARCHITECTURE.md, "Discover /
+// Provider"). Novus strings are byte strings: every offset below is a byte offset,
+// and multi-byte UTF-8 characters are only ever copied whole, never split.
+//
+// Pipeline: htTokens (HTML -> tokens, entities decoded in text and attributes,
+// comments, declarations, script, style and iframes dropped) -> HtmlWriter (tokens ->
+// Markdown, one token at a time) -> htTidy.
+
+// --- bytes and predicates ----------------------------------------------------------
+
+method htLower(integer byteVal): integer {
+    if (byteVal >= 65 && byteVal <= 90) {
+        return byteVal + 32
+    }
+    return byteVal
+}
+
+method htIsLetter(integer byteVal): bool {
+    return (byteVal >= 97 && byteVal <= 122) || (byteVal >= 65 && byteVal <= 90)
+}
+
+method htIsNameByte(integer byteVal): bool {
+    return htIsLetter(byteVal) || (byteVal >= 48 && byteVal <= 57) || byteVal == 45 || byteVal == 58 || byteVal == 95
+}
+
+method htIsSpace(integer byteVal): bool {
+    return byteVal == 32 || byteVal == 9 || byteVal == 10 || byteVal == 13 || byteVal == 12
+}
+
+// The value of one hex digit (or of a decimal digit when hex is false), -1 otherwise.
+method htDigit(integer byteVal, bool hex): integer {
+    if (byteVal >= 48 && byteVal <= 57) {
+        return byteVal - 48
+    }
+    if (hex && byteVal >= 97 && byteVal <= 102) {
+        return byteVal - 87
+    }
+    if (hex && byteVal >= 65 && byteVal <= 70) {
+        return byteVal - 55
+    }
+    return -1
+}
+
+// Whether `needle` occurs in `text` at byte offset `at`.
+method htMatchAt(string text, integer at, string needle): bool {
+    var needleLen = bytes.size(needle)
+    if (at < 0 || at + needleLen > bytes.size(text)) {
+        return false
+    }
+    var k = 0
+    while (k < needleLen) {
+        if (bytes.u8(text, at + k) != bytes.u8(needle, k)) {
+            return false
+        }
+        k = k + 1
+    }
+    return true
+}
+
+// The byte offset of `needle` in `text` at or after `from`, or -1.
+method htFind(string text, string needle, integer from): integer {
+    var last = bytes.size(text) - bytes.size(needle)
+    var i = from
+    while (i <= last) {
+        if (htMatchAt(text, i, needle)) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// Whether the lower case `name` is at `at` (any letter case) and not followed by a name byte.
+method htNameAt(string html, integer at, string name): bool {
+    var nameLen = bytes.size(name)
+    if (at < 0 || at + nameLen > bytes.size(html)) {
+        return false
+    }
+    var k = 0
+    while (k < nameLen) {
+        if (htLower(bytes.u8(html, at + k)) != bytes.u8(name, k)) {
+            return false
+        }
+        k = k + 1
+    }
+    return at + nameLen == bytes.size(html) || htIsNameByte(bytes.u8(html, at + nameLen)) == false
+}
+
+// The byte offset of "</name" (any letter case) at or after `from`, or -1.
+method htFindClose(string html, string name, integer from): integer {
+    var last = bytes.size(html) - bytes.size(name) - 2
+    var i = from
+    while (i <= last) {
+        if (bytes.u8(html, i) == 60 && bytes.u8(html, i + 1) == 47 && htNameAt(html, i + 2, name)) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// --- entities ----------------------------------------------------------------------
+
+// The UTF-8 bytes of one code point.
+method htUtf8(integer cp): string {
+    if (cp < 0x80) {
+        return bytes.putU8(cp)
+    }
+    if (cp < 0x800) {
+        return bytes.putU8(0xC0 | (cp >> 6)) + bytes.putU8(0x80 | (cp & 0x3F))
+    }
+    if (cp < 0x10000) {
+        return bytes.putU8(0xE0 | (cp >> 12)) + bytes.putU8(0x80 | ((cp >> 6) & 0x3F)) + bytes.putU8(0x80 | (cp & 0x3F))
+    }
+    return bytes.putU8(0xF0 | (cp >> 18)) + bytes.putU8(0x80 | ((cp >> 12) & 0x3F)) + bytes.putU8(0x80 | ((cp >> 6) & 0x3F)) + bytes.putU8(0x80 | (cp & 0x3F))
+}
+
+// What a named character reference stands for, "" for a name not listed here.
+method htNamedEntity(string name): string {
+    if (name == "amp") {
+        return "&"
+    }
+    if (name == "lt") {
+        return "<"
+    }
+    if (name == "gt") {
+        return ">"
+    }
+    if (name == "quot") {
+        return "\""
+    }
+    if (name == "apos") {
+        return "'"
+    }
+    if (name == "nbsp") {
+        return " "
+    }
+    if (name == "mdash") {
+        return htUtf8(0x2014)
+    }
+    if (name == "ndash") {
+        return htUtf8(0x2013)
+    }
+    if (name == "hellip") {
+        return htUtf8(0x2026)
+    }
+    return ""
+}
+
+method htNumericReference(string name, integer nextOffset): map<string, object> {
+    var hex = false
+    var first = 1
+    if (bytes.size(name) > 1 && (bytes.u8(name, 1) == 120 || bytes.u8(name, 1) == 88)) {
+        hex = true
+        first = 2
+    }
+    var base = 10
+    if (hex) {
+        base = 16
+    }
+    var value = 0
+    var digits = 0
+    var k = first
+    while (k < bytes.size(name) && value <= 0x10FFFF) {
+        var digit = htDigit(bytes.u8(name, k), hex)
+        if (digit < 0) {
+            break
+        }
+        value = value * base + digit
+        digits = digits + 1
+        k = k + 1
+    }
+    if (digits == 0 || k < bytes.size(name) || value == 0 || value > 0x10FFFF) {
+        return {"ok": false}
+    }
+    return {"ok": true, "v": htUtf8(value), "n": nextOffset}
+}
+
+// The character reference at `at` (a "&"): {"ok": true, "v": text, "n": offset after
+// the ";"} or {"ok": false}. Numeric references take decimal or hex (&#39; &#x27;).
+method htReference(string text, integer at): map<string, object> {
+    var size = bytes.size(text)
+    var end = at + 1
+    while (end < size && end <= at + 10 && bytes.u8(text, end) != 59) {
+        end = end + 1
+    }
+    if (end >= size || end == at + 1 || bytes.u8(text, end) != 59) {
+        return {"ok": false}
+    }
+    var name = bytes.slice(text, at + 1, end)
+    if (bytes.u8(name, 0) == 35) {
+        return htNumericReference(name, end + 1)
+    }
+    var named = htNamedEntity(name)
+    if (named == "") {
+        return {"ok": false}
+    }
+    return {"ok": true, "v": named, "n": end + 1}
+}
+
+// Decodes the character references of a text node or an attribute value.
+method htDecode(string text): string {
+    if (text.contains("&") == false) {
+        return text
+    }
+    var size = bytes.size(text)
+    var result = ""
+    var i = 0
+    while (i < size) {
+        var amp = htFind(text, "&", i)
+        if (amp < 0) {
+            result = result + bytes.slice(text, i, size)
+            break
+        }
+        result = result + bytes.slice(text, i, amp)
+        var ref = htReference(text, amp)
+        if (ref["ok"] == true) {
+            result = result + "" + ref["v"]
+            i = ref["n"]
+            continue
+        }
+        result = result + "&"
+        i = amp + 1
+    }
+    return result
+}
+
+// --- tokens ------------------------------------------------------------------------
+//
+// {"k": "t", "v": text}                          text, entities decoded
+// {"k": "o", "n": name, "a": attrs, "c": bool}  opening tag (c: self-closing); names lower case
+// {"k": "c", "n": name}                          closing tag
+
+// Appends every element of `extra` to `tokens`.
+method htAppendAll(array tokens, array extra) {
+    for (tok in extra) {
+        tokens.append(tok)
+    }
+}
+
+// A text token for html[from, to), when there is any text.
+method htTextTokens(string html, integer from, integer to): array {
+    if (to <= from) {
+        return []
+    }
+    return [{"k": "t", "v": htDecode(bytes.slice(html, from, to))}]
+}
+
+// The attribute `key` as text, "" when absent.
+method htAttr(object attrs, string key): string {
+    if (attrs.has(key) == false) {
+        return ""
+    }
+    return "" + attrs[key]
+}
+
+method htSkipSpace(string html, integer pos, integer size): integer {
+    var cursor = pos
+    while (cursor < size && htIsSpace(bytes.u8(html, cursor))) {
+        cursor = cursor + 1
+    }
+    return cursor
+}
+
+method htAttrValue(string html, integer pos, integer size): map<string, object> {
+    var cursor = htSkipSpace(html, pos, size)
+    var quote = 0
+    if (cursor < size) {
+        quote = bytes.u8(html, cursor)
+    }
+    if (quote == 34 || quote == 39) {
+        var quotedStart = cursor + 1
+        var quotedEnd = quotedStart
+        while (quotedEnd < size && bytes.u8(html, quotedEnd) != quote) {
+            quotedEnd = quotedEnd + 1
+        }
+        var quoted = ""
+        if (quotedStart <= size && quotedEnd <= size) {
+            quoted = htDecode(bytes.slice(html, quotedStart, quotedEnd))
+        }
+        return {"value": quoted, "next": quotedEnd + 1}
+    }
+    var plainEnd = cursor
+    while (plainEnd < size && htIsSpace(bytes.u8(html, plainEnd)) == false && bytes.u8(html, plainEnd) != 62) {
+        plainEnd = plainEnd + 1
+    }
+    var plain = ""
+    if (cursor <= size && plainEnd <= size) {
+        plain = htDecode(bytes.slice(html, cursor, plainEnd))
+    }
+    return {"value": plain, "next": plainEnd}
+}
+
+method htReadAttr(string html, integer pos, integer size, object attrs): integer {
+    var cursor = pos
+    while (cursor < size && htIsSpace(bytes.u8(html, cursor)) == false && bytes.u8(html, cursor) != 61 && bytes.u8(html, cursor) != 62 && bytes.u8(html, cursor) != 47) {
+        cursor = cursor + 1
+    }
+    if (cursor == pos) {
+        cursor = cursor + 1
+    }
+    var attr = bytes.slice(html, pos, cursor).toLower()
+    var value = ""
+    var nextPos = cursor
+    var eqPos = htSkipSpace(html, cursor, size)
+    if (eqPos < size && bytes.u8(html, eqPos) == 61) {
+        var parsed = htAttrValue(html, eqPos + 1, size)
+        value = "" + parsed["value"]
+        nextPos = parsed["next"]
+    }
+    if (attr != "" && attrs.has(attr) == false) {
+        attrs[attr] = value
+    }
+    return nextPos
+}
+
+// The tag that starts at `at`: {"tok": token, "next": offset after its ">"}.
+method htTag(string html, integer at): map<string, object> {
+    var size = bytes.size(html)
+    var i = at + 1
+    var closing = false
+    if (bytes.u8(html, i) == 47) {
+        closing = true
+        i = i + 1
+    }
+    var start = i
+    while (i < size && htIsNameByte(bytes.u8(html, i))) {
+        i = i + 1
+    }
+    var name = bytes.slice(html, start, i).toLower()
+    var attrs = {}
+    var selfClosing = false
+    while (i < size) {
+        var byteVal = bytes.u8(html, i)
+        if (byteVal == 62) {
+            i = i + 1
+            break
+        }
+        if (byteVal == 47) {
+            selfClosing = true
+            i = i + 1
+            continue
+        }
+        if (htIsSpace(byteVal)) {
+            i = i + 1
+            continue
+        }
+        i = htReadAttr(html, i, size, attrs)
+    }
+    if (i > size) {
+        i = size
+    }
+    if (closing) {
+        return {"tok": {"k": "c", "n": name}, "next": i}
+    }
+    return {"tok": {"k": "o", "n": name, "a": attrs, "c": selfClosing}, "next": i}
+}
+
+// The link a YouTube embed stands for, [Video](https://www.youtube.com/watch?v=ID);
+// no tokens for any other iframe.
+method htVideoTokens(object attrs): array {
+    var src = htAttr(attrs, "src")
+    var at = src.indexOf("/embed/")
+    if (at < 0 || src.contains("youtube") == false) {
+        return []
+    }
+    var id = src.substring(at + 7, bytes.size(src))
+    var end = 0
+    while (end < bytes.size(id) && bytes.u8(id, end) != 63 && bytes.u8(id, end) != 38 && bytes.u8(id, end) != 47 && bytes.u8(id, end) != 35) {
+        end = end + 1
+    }
+    id = bytes.slice(id, 0, end)
+    if (id == "") {
+        return []
+    }
+    var k = 0
+    while (k < bytes.size(id)) {
+        var byteVal = bytes.u8(id, k)
+        if (htIsNameByte(byteVal) == false || byteVal == 58) {
+            return []
+        }
+        k = k + 1
+    }
+    return [{"k": "o", "n": "a", "a": {"href": "https://www.youtube.com/watch?v=" + id}, "c": false}, {"k": "t", "v": "Video"}, {"k": "c", "n": "a"}]
+}
+
+method htSkipMarkup(string html, integer at, integer nextByte): integer {
+    var size = bytes.size(html)
+    if (htMatchAt(html, at, "<!--")) {
+        var commentEnd = htFind(html, "-->", at + 4)
+        if (commentEnd < 0) {
+            return size
+        }
+        return commentEnd + 3
+    }
+    if (nextByte == 33 || nextByte == 63) {
+        var declEnd = htFind(html, ">", at + 1)
+        if (declEnd < 0) {
+            return size
+        }
+        return declEnd + 1
+    }
+    return -1
+}
+
+method htSkipRawElement(string html, string name, integer from): integer {
+    var size = bytes.size(html)
+    var contentEnd = htFindClose(html, name, from)
+    if (contentEnd < 0) {
+        return size
+    }
+    var closeEnd = htFind(html, ">", contentEnd)
+    if (closeEnd < 0) {
+        return size
+    }
+    return closeEnd + 1
+}
+
+method htConsumeTag(string html, integer at, array tokens): integer {
+    var tag = htTag(html, at)
+    integer nextPos = tag["next"]
+    var tok = tag["tok"]
+    var name = "" + tok["n"]
+    if (tok["k"] == "o" && (name == "script" || name == "style" || name == "iframe")) {
+        if (name == "iframe") {
+            htAppendAll(tokens, htVideoTokens(tok["a"]))
+        }
+        if (tok["c"] == false) {
+            return htSkipRawElement(html, name, nextPos)
+        }
+        return nextPos
+    }
+    tokens.append(tok)
+    return nextPos
+}
+
+// Splits HTML into tokens. Comments and declarations are dropped; script and style
+// elements, and iframes, are dropped with their content (a YouTube iframe becomes a link).
+method htTokens(string html): array {
+    var tokens = []
+    var size = bytes.size(html)
+    var textStart = 0
+    var i = 0
+    while (i < size) {
+        if (bytes.u8(html, i) != 60) {
+            i = i + 1
+            continue
+        }
+        var nextByte = 0
+        if (i + 1 < size) {
+            nextByte = bytes.u8(html, i + 1)
+        }
+        var skipped = htSkipMarkup(html, i, nextByte)
+        if (skipped >= 0) {
+            htAppendAll(tokens, htTextTokens(html, textStart, i))
+            i = skipped
+            textStart = i
+            continue
+        }
+        var isClosing = nextByte == 47 && i + 2 < size && htIsLetter(bytes.u8(html, i + 2))
+        if (htIsLetter(nextByte) == false && isClosing == false) {
+            i = i + 1
+            continue
+        }
+        htAppendAll(tokens, htTextTokens(html, textStart, i))
+        i = htConsumeTag(html, i, tokens)
+        textStart = i
+    }
+    htAppendAll(tokens, htTextTokens(html, textStart, size))
+    return tokens
+}
+
+// --- Markdown ----------------------------------------------------------------------
+
+// The number of a heading tag (h1 to h6), 0 for any other name.
+method htHeadingLevel(string name): integer {
+    if (bytes.size(name) == 2 && bytes.u8(name, 0) == 104) {
+        var level = bytes.u8(name, 1) - 48
+        if (level >= 1 && level <= 6) {
+            return level
+        }
+    }
+    return 0
+}
+
+// Elements that wrap their content in Markdown marks.
+method htInlineMark(string name): bool {
+    return name == "strong" || name == "b" || name == "em" || name == "i" || name == "code" || name == "a"
+}
+
+// The target of a CurseForge redirect (/linkout?remoteUrl=...), "" for any other URL.
+// The value is percent-decoded until it is an absolute URL, which takes one decoding
+// for a single encoding and two for a double one.
+method htRedirect(string href): string {
+    var at = href.indexOf("/linkout?")
+    if (at < 0) {
+        return ""
+    }
+    var host = href.substring(0, at)
+    if (host != "" && host.endsWith("curseforge.com") == false) {
+        return ""
+    }
+    var query = href.substring(at + 9, bytes.size(href))
+    var key = query.indexOf("remoteUrl=")
+    if (key < 0) {
+        return ""
+    }
+    var value = query.substring(key + 10, bytes.size(query))
+    var amp = value.indexOf("&")
+    if (amp >= 0) {
+        value = value.substring(0, amp)
+    }
+    var round = 0
+    while (round < 4 && value.contains("%") && htIsAbsolute(value) == false) {
+        value = htPercentDecode(value)
+        round = round + 1
+    }
+    return value
+}
+
+method htIsAbsolute(string url): bool {
+    return url.startsWith("http://") || url.startsWith("https://") || url.startsWith("/")
+}
+
+// One pass of percent-decoding (%XX escapes; other bytes are kept).
+method htPercentDecode(string text): string {
+    var size = bytes.size(text)
+    var result = ""
+    var i = 0
+    while (i < size) {
+        if (bytes.u8(text, i) == 37 && i + 2 < size) {
+            var high = htDigit(bytes.u8(text, i + 1), true)
+            var low = htDigit(bytes.u8(text, i + 2), true)
+            if (high >= 0 && low >= 0) {
+                result = result + bytes.putU8(high * 16 + low)
+                i = i + 3
+                continue
+            }
+        }
+        result = result + bytes.slice(text, i, i + 1)
+        i = i + 1
+    }
+    return result
+}
+
+// A URL as Markdown needs it inside (...): spaces and parentheses percent-encoded.
+method htUrl(string url): string {
+    return url.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+}
+
+// Collapses every run of HTML white space to one space.
+method htCollapse(string raw): string {
+    var result = ""
+    var lastSpace = false
+    var size = bytes.size(raw)
+    var i = 0
+    while (i < size) {
+        var byteVal = bytes.u8(raw, i)
+        if (htIsSpace(byteVal)) {
+            if (lastSpace == false) {
+                result = result + " "
+                lastSpace = true
+            }
+            i = i + 1
+            continue
+        }
+        result = result + bytes.slice(raw, i, i + 1)
+        lastSpace = false
+        i = i + 1
+    }
+    return result
+}
+
+// Escapes text that would start a Markdown block at a line start: "# ", "> ", "- ",
+// "+ ", "* " or "1. ".
+method htEscapeStart(string text): string {
+    var size = bytes.size(text)
+    var first = bytes.u8(text, 0)
+    var marker = first == 35 || first == 62 || first == 45 || first == 43 || first == 42
+    if (marker && (size == 1 || bytes.u8(text, 1) == 32)) {
+        return "\\" + text
+    }
+    var k = 0
+    while (k < size && bytes.u8(text, k) >= 48 && bytes.u8(text, k) <= 57) {
+        k = k + 1
+    }
+    if (k > 0 && k < size && (bytes.u8(text, k) == 46 || bytes.u8(text, k) == 41) && (k + 1 == size || bytes.u8(text, k + 1) == 32)) {
+        return bytes.slice(text, 0, k) + "\\" + bytes.slice(text, k, size)
+    }
+    return text
+}
+
+// Escapes what would otherwise read as inline Markdown: "<" before a tag-like byte,
+// and "]" where it would close a link early (inside a link's text, or before "(").
+method htEscapeInline(string text, bool inLink): string {
+    var result = text
+    if (inLink) {
+        result = result.replace("]", "\\]")
+    }
+    if (inLink == false && result.contains("](")) {
+        result = result.replace("](", "\\](")
+    }
+    if (result.contains("<") == false) {
+        return result
+    }
+    var escaped = ""
+    var size = bytes.size(result)
+    var i = 0
+    while (i < size) {
+        if (bytes.u8(result, i) == 60 && i + 1 < size) {
+            var next = bytes.u8(result, i + 1)
+            if (htIsLetter(next) || next == 47 || next == 33 || next == 63) {
+                escaped = escaped + "\\"
+            }
+        }
+        escaped = escaped + bytes.slice(result, i, i + 1)
+        i = i + 1
+    }
+    return escaped
+}
+
+// Spaces, count of them.
+method htSpaces(integer count): string {
+    var result = ""
+    var k = 0
+    while (k < count) {
+        result = result + " "
+        k = k + 1
+    }
+    return result
+}
+
+// Turns the token stream into Markdown. `out` is the text so far; every block
+// boundary goes through breakLine (a new line) or blankLine (a new paragraph).
+define class HtmlWriter {
+    private string out: get, set
+    private array lists: get, set      // open lists, innermost last: {"t": "ul" | "ol", "n": next number}
+    private integer quotes: get, set   // open blockquotes
+    private array marks: get, set      // open inline elements: {"n": tag name, "p": offset in out, "h": link target}
+
+    method token(object tok) {
+        var kind = tok["k"]
+        if (kind == "t") {
+            addText("" + tok["v"])
+            return
+        }
+        if (kind == "o") {
+            openTag("" + tok["n"], tok["a"])
+            return
+        }
+        if (kind == "c") {
+            closeTag("" + tok["n"])
+        }
+    }
+
+    method atLineStart(): bool {
+        return out == "" || out.endsWith("\n")
+    }
+
+    // Whether a link is open (its text is written now).
+    method inLink(): bool {
+        for (mark in marks) {
+            if (("" + mark["n"]) == "a") {
+                return true
+            }
+        }
+        return false
+    }
+
+    // "> " for each open blockquote.
+    method quotePrefix(): string {
+        var prefix = ""
+        var depth = 0
+        while (depth < quotes) {
+            prefix = prefix + "> "
+            depth = depth + 1
+        }
+        return prefix
+    }
+
+    // The start of a line: the blockquote marks, then two spaces per open list level.
+    method linePrefix(): string {
+        return quotePrefix() + htSpaces(2 * lists.length())
+    }
+
+    // Writes a fragment at the current position, after the line prefix at a line start.
+    method emitRaw(string fragment) {
+        if (atLineStart()) {
+            out = out + linePrefix()
+        }
+        out = out + fragment
+    }
+
+    method trimEnd() {
+        while (out.endsWith(" ")) {
+            out = out.substring(0, bytes.size(out) - 1)
+        }
+    }
+
+    // Ends the current line.
+    method breakLine() {
+        trimEnd()
+        if (out != "" && out.endsWith("\n") == false) {
+            out = out + "\n"
+        }
+    }
+
+    // Ends the paragraph: one blank line, or the blockquote's ">" line inside a quote.
+    method blankLine() {
+        breakLine()
+        if (out == "") {
+            return
+        }
+        if (quotes > 0) {
+            var marker = quotePrefix().trim()
+            if (out.endsWith(marker + "\n") == false) {
+                out = out + marker + "\n"
+            }
+            return
+        }
+        if (out.endsWith("\n\n") == false) {
+            out = out + "\n"
+        }
+    }
+
+    method addText(string raw) {
+        var text = htCollapse(raw)
+        if (text == "") {
+            return
+        }
+        if (atLineStart()) {
+            if (text.startsWith(" ")) {
+                text = text.substring(1, bytes.size(text))
+            }
+            if (text == "") {
+                return
+            }
+            out = out + linePrefix()
+            out = out + htEscapeInline(htEscapeStart(text), inLink())
+            return
+        }
+        if (out.endsWith(" ") && text.startsWith(" ")) {
+            text = text.substring(1, bytes.size(text))
+        }
+        out = out + htEscapeInline(text, inLink())
+    }
+
+    method openHeading(integer level) {
+        blankLine()
+        var hashes = ""
+        var k = 0
+        while (k < level) {
+            hashes = hashes + "#"
+            k = k + 1
+        }
+        emitRaw(hashes + " ")
+    }
+
+    method openList(string name) {
+        if (lists.length() == 0) {
+            blankLine()
+            lists.append({"t": name, "n": 1})
+            return
+        }
+        breakLine()
+        lists.append({"t": name, "n": 1})
+    }
+
+    method openListItem() {
+        breakLine()
+        var depth = lists.length()
+        var indent = 0
+        var marker = "- "
+        if (depth > 0) {
+            indent = 2 * (depth - 1)
+            var top = lists[depth - 1]
+            if (top["t"] == "ol") {
+                marker = "" + top["n"] + ". "
+                top["n"] = top["n"] + 1
+            }
+        }
+        out = out + quotePrefix() + htSpaces(indent) + marker
+    }
+
+    method openMark(string name, object attrs) {
+        emitRaw("")
+        var target = ""
+        if (name == "a") {
+            target = htRedirect(htAttr(attrs, "href"))
+            if (target == "") {
+                target = htAttr(attrs, "href")
+            }
+        }
+        marks.append({"n": name, "p": bytes.size(out), "h": target})
+    }
+
+    method openTag(string name, object attrs) {
+        if (name == "p" || name == "div") {
+            blankLine()
+            return
+        }
+        var level = htHeadingLevel(name)
+        if (level > 0) {
+            openHeading(level)
+            return
+        }
+        if (name == "br") {
+            if (atLineStart() == false) {
+                trimEnd()
+                out = out + "  \n"
+            }
+            return
+        }
+        if (name == "ul" || name == "ol") {
+            openList(name)
+            return
+        }
+        if (name == "li") {
+            openListItem()
+            return
+        }
+        if (name == "blockquote") {
+            blankLine()
+            quotes = quotes + 1
+            return
+        }
+        if (name == "img") {
+            addImage(attrs)
+            return
+        }
+        if (htInlineMark(name)) {
+            openMark(name, attrs)
+        }
+    }
+
+    method closeTag(string name) {
+        if (name == "p" || name == "div" || htHeadingLevel(name) > 0 || name == "table") {
+            blankLine()
+            return
+        }
+        if (name == "blockquote") {
+            if (quotes > 0) {
+                quotes = quotes - 1
+            }
+            blankLine()
+            return
+        }
+        if (name == "ul" || name == "ol") {
+            if (lists.length() > 0) {
+                lists.pop()
+            }
+            if (lists.length() == 0) {
+                blankLine()
+                return
+            }
+            breakLine()
+            return
+        }
+        if (name == "li" || name == "tr") {
+            breakLine()
+            return
+        }
+        if (htInlineMark(name)) {
+            closeMark(name)
+        }
+    }
+
+    // An image, or a CurseForge redirect that stands in an image's place (a link).
+    method addImage(object attrs) {
+        var src = htAttr(attrs, "src")
+        if (src == "") {
+            return
+        }
+        var alt = htCollapse(htAttr(attrs, "alt")).trim().replace("]", "\\]")
+        var target = htRedirect(src)
+        if (target != "") {
+            if (alt == "") {
+                alt = target
+            }
+            emitRaw("[" + alt + "](" + htUrl(target) + ")")
+            return
+        }
+        emitRaw("![" + alt + "](" + htUrl(src) + ")")
+    }
+
+    // Closes the innermost open element of that name (and any left open inside it).
+    method closeMark(string name) {
+        var at = marks.length() - 1
+        while (at >= 0 && ("" + marks[at]["n"]) != name) {
+            at = at - 1
+        }
+        if (at < 0) {
+            return
+        }
+        var mark = marks[at]
+        while (marks.length() > at) {
+            marks.pop()
+        }
+        wrapMark(mark)
+    }
+
+    // Wraps what was written since the mark in its Markdown form.
+    method wrapMark(object mark) {
+        integer pos = mark["p"]
+        var size = bytes.size(out)
+        if (pos > size) {
+            return
+        }
+        var inner = out.substring(pos, size)
+        out = out.substring(0, pos)
+        var name = "" + mark["n"]
+        var text = inner.trim()
+        var lead = ""
+        if (inner.startsWith(" ")) {
+            lead = " "
+        }
+        var trail = ""
+        if (inner.endsWith(" ")) {
+            trail = " "
+        }
+        if (name == "a") {
+            var href = "" + mark["h"]
+            if (href == "") {
+                out = out + inner
+                return
+            }
+            if (text == "") {
+                text = href
+            }
+            out = out + lead + "[" + text + "](" + htUrl(href) + ")" + trail
+            return
+        }
+        if (text == "") {
+            out = out + inner
+            return
+        }
+        var delimiter = "*"
+        if (name == "strong" || name == "b") {
+            delimiter = "**"
+        }
+        if (name == "code") {
+            delimiter = "`"
+        }
+        out = out + lead + delimiter + text + delimiter + trail
+    }
+}
+
+// Trims the whole text and keeps at most one blank line between paragraphs.
+method htTidy(string text): string {
+    var result = text.trim()
+    while (result.contains("\n\n\n")) {
+        result = result.replace("\n\n\n", "\n\n")
+    }
+    return result
+}
+
+// CurseForge HTML as Markdown (see the top of this file). Empty in, empty out.
+method htmlToMarkdown(string html): string {
+    if (html.trim() == "") {
+        return ""
+    }
+    var writer = HtmlWriter{out = "", lists = [], quotes = 0, marks = []}
+    for (tok in htTokens(html)) {
+        writer.token(tok)
+    }
+    return htTidy(writer.out())
+}

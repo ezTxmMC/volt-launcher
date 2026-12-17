@@ -1,0 +1,261 @@
+<?nv
+import web
+import src/ui/shared
+
+// Full-screen Microsoft Sign-In gate (matches LoginPage.tsx).
+// Opens Microsoft OAuth URL in the default browser and exchanges the redirect URL / code via the backend job.
+
+ref string oauthState = ""
+ref string oauthUrl = ""
+ref string pasteInput = ""
+ref string loginJobId = ""
+ref string errorMessage = ""
+ref bool busy = false
+
+method startSignIn() {
+    errorMessage = ""
+    busy = true
+    shared.asyncPost("login:start", "/api/accounts/login", {})
+}
+
+method reopenBrowser() {
+    if (oauthUrl != "") {
+        shared.openExternalUrl(oauthUrl)
+    }
+}
+
+method submitCallback() {
+    errorMessage = ""
+    var parsedCallback = shared.parseOAuthInput(pasteInput, oauthState)
+    if (parsedCallback.has("error")) {
+        errorMessage = shared.strOf(parsedCallback, "error_description", shared.strOf(parsedCallback, "error", shared.tr("login.cancelled")))
+        return
+    }
+    var authCode = shared.strOf(parsedCallback, "code", "")
+    var stateToken = shared.strOf(parsedCallback, "state", oauthState)
+    if (authCode == "") {
+        errorMessage = shared.tr("login.pasteRequired")
+        return
+    }
+    busy = true
+    shared.asyncPost("login:callback", "/api/accounts/callback", {"state": stateToken, "code": authCode})
+}
+
+method cancelStep() {
+    oauthState = ""
+    oauthUrl = ""
+    pasteInput = ""
+    errorMessage = ""
+}
+
+method activeJob(): map<string, object> {
+    if (loginJobId == "") {
+        return {}
+    }
+    for (job in shared.liveJobs()) {
+        if (shared.strOf(job, "id", "") == loginJobId) {
+            return job
+        }
+    }
+    return {}
+}
+
+method onBridge(string event, object data) {
+    if (event == "volt:live") {
+        checkLoginJob()
+        return
+    }
+    if (event != "volt:async") {
+        return
+    }
+    var tag = shared.strOf(data, "tag", "")
+    if (tag != "login:start" && tag != "login:callback") {
+        return
+    }
+    var response = shared.asyncTakeResult(tag)
+    handleAsyncResult(tag, response)
+}
+
+method handleAsyncResult(string tag, map<string, object> response) {
+    if (tag == "login:start") {
+        handleLoginStart(response)
+        return
+    }
+    if (tag == "login:callback") {
+        handleLoginCallback(response)
+        return
+    }
+}
+
+method handleLoginStart(map<string, object> response) {
+    busy = false
+    if (shared.boolOf(response, "ok", false) == false) {
+        errorMessage = shared.strOf(response, "error", shared.tr("login.startFailed"))
+        return
+    }
+    var body = shared.mapOf(response, "body")
+    oauthState = shared.strOf(body, "state", "")
+    oauthUrl = shared.strOf(body, "url", "")
+    if (oauthUrl != "") {
+        shared.openExternalUrl(oauthUrl)
+    }
+}
+
+method handleLoginCallback(map<string, object> response) {
+    busy = false
+    if (shared.boolOf(response, "ok", false) == false) {
+        errorMessage = shared.strOf(response, "error", shared.tr("login.failed"))
+        return
+    }
+    var job = shared.mapOf(response, "body")
+    loginJobId = shared.strOf(job, "id", "")
+    pasteInput = ""
+}
+
+method tick() {
+    checkLoginJob()
+}
+
+method checkLoginJob() {
+    if (loginJobId == "") {
+        return
+    }
+    var job = activeJob()
+    if (job.has("state") == false) {
+        return
+    }
+    var jobState = shared.strOf(job, "state", "")
+    if (jobState == "done") {
+        completeLoginJob(job)
+        return
+    }
+    if (jobState == "failed" || jobState == "cancelled") {
+        errorMessage = shared.strOf(job, "error", shared.tr("login.failed"))
+        loginJobId = ""
+    }
+}
+
+method completeLoginJob(map<string, object> job) {
+    loginJobId = ""
+    oauthState = ""
+    oauthUrl = ""
+    var result = shared.mapOf(job, "result")
+    var accountName = shared.strOf(result, "name", "")
+    shared.toastAdd("success", shared.tr("login.signedInAs") + " " + accountName)
+    emit("signedin", accountName)
+}
+
+method jobProgressPct(): integer {
+    var job = activeJob()
+    return shared.percentInt(shared.floatOf(job, "progress", 0.0))
+}
+
+method jobMessage(): string {
+    var job = activeJob()
+    return shared.strOf(job, "message", "")
+}
+
+method isSubmitDisabled(): bool {
+    return busy || pasteInput.trim() == ""
+}
+
+method winMinimize() {
+    web.minimize()
+}
+
+method winToggleMax() {
+    shared.windowToggleMaximize()
+}
+
+method winClose() {
+    web.closeWindow()
+}
+?>
+<div class="relative flex h-full w-full flex-col overflow-hidden bg-bg text-fg antialiased">
+    <div aria-hidden="true" class="pointer-events-none fixed inset-0 z-0 overflow-hidden">
+        <div class="volt-aurora-blob absolute -top-44 -left-20 h-[700px] w-[700px] rounded-full bg-[image:var(--aurora-primary)] blur-[120px]"></div>
+        <div class="volt-aurora-blob absolute top-[35%] right-[-130px] h-[580px] w-[580px] rounded-full bg-[image:var(--aurora-secondary)] blur-[120px]" style="animation-delay: -2s"></div>
+        <div class="volt-aurora-blob absolute bottom-[-80px] left-[28%] h-[480px] w-[480px] rounded-full bg-[image:var(--aurora-violet)] blur-[120px]" style="animation-delay: -4s"></div>
+    </div>
+
+    <header data-volt-drag="true" class="relative z-10 flex h-[52px] shrink-0 items-center justify-between gap-3 pr-2 pl-4">
+        <div class="flex items-center gap-2.5">
+            {#if shared.voltLogoUrl() != ""}
+                <img src={shared.voltLogoUrl()} alt="Volt Launcher" class="size-[26px] shrink-0 rounded-[7px]" />
+            {/if}
+            <span class="text-[15px] font-bold tracking-[0.02em]"><span class="text-accent">Volt</span> Launcher</span>
+        </div>
+        <div data-volt-nodrag="true" class="flex shrink-0 items-center gap-1.5">
+            <button type="button" @click="winMinimize" title={shared.tr("window.minimize")} class="grid h-8 w-9 place-items-center rounded-[7px] border border-line bg-surface-3 text-muted transition-all duration-200 hover:bg-line hover:text-fg">
+                {@html shared.iconSvg("minus", "size-[15px]")}
+            </button>
+            <button type="button" @click="winToggleMax" title={shared.tr("window.maximize")} class="grid h-8 w-9 place-items-center rounded-[7px] border border-line bg-surface-3 text-muted transition-all duration-200 hover:bg-line hover:text-fg">
+                {@html shared.iconSvg("maximize", "size-[13px]")}
+            </button>
+            <button type="button" @click="winClose" title={shared.tr("common.close")} class="grid h-8 w-9 place-items-center rounded-[7px] border border-line bg-surface-3 text-muted transition-all duration-200 hover:border-danger/40 hover:bg-danger hover:text-white">
+                {@html shared.iconSvg("x", "size-[15px]")}
+            </button>
+        </div>
+    </header>
+
+    <main class="relative z-10 flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto p-6">
+        <section class="volt-modal-box grid w-full max-w-[460px] gap-6 rounded-2xl border border-line bg-surface p-7 shadow-pop">
+            <div class="flex items-center gap-4">
+                {#if shared.voltLogoUrl() != ""}
+                    <img src={shared.voltLogoUrl()} alt="Volt Launcher" class="size-14 shrink-0 rounded-xl" />
+                {/if}
+                <div class="min-w-0">
+                    <p class="text-[11px] font-bold tracking-[0.14em] text-subtle uppercase">Volt Launcher</p>
+                    <h1 class="text-xl font-bold">{shared.tr("login.heading")}</h1>
+                </div>
+            </div>
+
+            <p class="text-[14px] text-muted">{shared.tr("login.lead")}</p>
+
+            {#if errorMessage != ""}
+                <div class="rounded-lg border border-danger/30 bg-danger-soft px-3.5 py-2.5 text-[13px] text-danger-text">
+                    {errorMessage}
+                </div>
+            {/if}
+
+            {#if loginJobId != ""}
+                <div class="grid gap-3">
+                    <p class="text-[14px] font-medium text-fg">{shared.tr("login.running")}</p>
+                    <div class="h-2 w-full overflow-hidden rounded-full bg-surface-3">
+                        <div class="volt-progress-fill h-full rounded-full" style="width: {jobProgressPct()}%"></div>
+                    </div>
+                    {#if jobMessage() != ""}
+                        <p class="text-[12.5px] text-subtle">{jobMessage()}</p>
+                    {/if}
+                </div>
+            {:else if oauthUrl != ""}
+                <form @submit="submitCallback" class="grid gap-3">
+                    <p class="text-[13px] text-muted">{shared.tr("login.step2")}</p>
+                    <input class="volt-input" bind="pasteInput" placeholder={shared.tr("login.placeholder")} aria-label={shared.tr("login.placeholder")} autofocus />
+                    <div class="flex items-center gap-2">
+                        <button type="submit" class="volt-btn volt-btn-launch volt-btn-md flex-1" disabled={isSubmitDisabled()}>
+                            {@html shared.iconSvg("check", "size-4")}
+                            {shared.tr("login.complete")}
+                        </button>
+                        <button type="button" class="volt-btn volt-btn-secondary volt-btn-md" @click="reopenBrowser" title={shared.tr("login.openAgain")}>
+                            {@html shared.iconSvg("external", "size-4")}
+                        </button>
+                        <button type="button" class="volt-btn volt-btn-ghost volt-btn-md" @click="cancelStep">
+                            {shared.tr("common.cancel")}
+                        </button>
+                    </div>
+                </form>
+            {:else}
+                <button type="button" class="volt-btn volt-btn-launch volt-btn-md h-11 w-full text-[15px]" disabled={busy} @click="startSignIn">
+                    {@html shared.iconSvg("log-in", "size-4")}
+                    {shared.tr("login.start")}
+                </button>
+            {/if}
+
+            <p class="flex items-start gap-2 text-[12px] text-subtle">
+                {@html shared.iconSvg("shield", "mt-0.5 size-4 shrink-0 text-accent")}
+                <span>{shared.tr("login.privacy")}</span>
+            </p>
+        </section>
+    </main>
+</div>

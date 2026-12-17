@@ -1,0 +1,183 @@
+package main
+
+import cli
+import os
+import path
+import strings
+import thread
+import web
+import src/core
+import src/migration
+import src/server
+import src/syncpacks
+import src/system
+import src/ui
+import src/ui/shared
+import src/ui/views
+import src/ui/pages
+
+// VoltLauncher — unified single-binary Novus application (backend + .nvh/Tailwind UI).
+//
+// Direct start (native desktop window):
+//   novusc run
+//   novusc build && ./volt-launcher
+//
+// Options:
+//   --serve                 serve UI over HTTP on http://localhost:8080 (or --port <int>)
+//   --devtools              enable WebView developer tools in native window
+//   --build-css             rebuild public/app.css via nvh-tailwindcss and exit
+//   --selftest              render views headlessly and verify startup
+//   --data-dir <path>       override data directory (default ~/.voltlauncher)
+//   --legacy-dir <path>     override legacy Java launcher directory for migration
+//   --api-only              run only the headless JSON HTTP API (--port <int> --token <hex>)
+
+method usage() {
+    eprintln "usage: volt-launcher [--serve] [--port <int>] [--devtools] [--data-dir <path>] [--legacy-dir <path>]"
+    eprintln "       volt-launcher --build-css"
+    eprintln "       volt-launcher --selftest [--data-dir <path>]"
+    eprintln "       volt-launcher --api-only --port <int> --token <hex> [--data-dir <path>]"
+}
+
+method runBuildCssMode(): integer {
+    var built = shared.buildTailwindCss(true)
+    if (built == false) {
+        eprintln "volt-launcher: failed to build Tailwind CSS"
+        return 1
+    }
+    println "volt-launcher: built public/app.css via nvh-tailwindcss"
+    return 0
+}
+
+method resolveDataDir(string option): string {
+    if (option == "" || option == "true") {
+        return path.absolute(path.join(os.home(), ".voltlauncher"))
+    }
+    return path.absolute(option)
+}
+
+method resolveLegacyDir(string option, string dataDir): string {
+    if (option == "" || option == "true") {
+        return dataDir
+    }
+    return path.absolute(option)
+}
+
+method runLogsWindowMode(string dataDir, string profileId, bool devtools): integer {
+    core.setAppVersion("0.3.0")
+    core.init(dataDir, false)
+    shared.buildTailwindCss(false)
+    shared.registerUiBridge()
+    shared.setLogsWindowTarget(profileId, "launcher")
+    os.catchInterrupt()
+    web.page("/", LogsWindowView())
+    web.tick(2000)
+    web.window("VoltLauncher Logs", 980, 640, {
+        "devtools": devtools,
+        "fallback": false
+    })
+    os.exit(0)
+    return 0
+}
+
+method runApiOnlyMode(string portText, string token): integer {
+    if (portText == "" || strings.isNumeric(portText) == false || token == "" || token == "true") {
+        eprintln "volt-launcher: --api-only requires --port <int> and --token <hex>"
+        return 2
+    }
+    server.serve(parseInt(portText), token)
+    return 0
+}
+
+method runSelftestMode(): integer {
+    var appView = web.view(App())
+    var hudView = web.view(TopHud())
+    var homeView = web.view(HomeView())
+    var profilesView = web.view(ProfilesView())
+    var packsView = web.view(PacksView())
+    var skinsView = web.view(SkinsView())
+    var accountsView = web.view(AccountsView())
+    var newsView = web.view(NewsView())
+    var settingsView = web.view(SettingsView())
+    var logsView = web.view(LogsWindowView())
+    println "selftest: App=" + web.render(appView).length() + " TopHud=" + web.render(hudView).length() + " Home=" + web.render(homeView).length() + " Profiles=" + web.render(profilesView).length()
+    println "selftest: Packs=" + web.render(packsView).length() + " Skins=" + web.render(skinsView).length() + " Accounts=" + web.render(accountsView).length()
+    println "selftest: News=" + web.render(newsView).length() + " Settings=" + web.render(settingsView).length() + " LogsWin=" + web.render(logsView).length()
+    var css = shared.compiledTailwindCss()
+    println "selftest: tailwind css (" + css.length() + " bytes)"
+    println "selftest: dataDir=" + core.dataDir()
+    os.exit(0)
+    return 0
+}
+
+method runDesktopWindow(bool serveMode, string portText, bool devtools): integer {
+    os.catchInterrupt()
+    web.page("/", App())
+    web.files("/public", "public")
+    web.tick(1500)
+
+    if (serveMode) {
+        var listenPort = web.port(8080)
+        if (portText != "" && strings.isNumeric(portText)) {
+            listenPort = parseInt(portText)
+        }
+        web.serve(listenPort)
+        os.exit(0)
+        return 0
+    }
+
+    var winState = shared.loadWindowState()
+    var winWidth = shared.intOf(winState, "width", 1280)
+    var winHeight = shared.intOf(winState, "height", 820)
+    web.window("VoltLauncher", winWidth, winHeight, {
+        "devtools": devtools,
+        "fallback": true
+    })
+    shared.saveWindowStateNow()
+    os.exit(0)
+    return 0
+}
+
+method main(array<string> arguments) {
+    var parsed = cli.parse(arguments)
+    if (cli.flag(parsed, "help") || cli.flag(parsed, "h")) {
+        usage()
+        return 0
+    }
+    if (cli.flag(parsed, "build-css")) {
+        return runBuildCssMode()
+    }
+
+    var dataDir = resolveDataDir(cli.option(parsed, "data-dir", ""))
+    var legacyDir = resolveLegacyDir(cli.option(parsed, "legacy-dir", ""), dataDir)
+
+    if (cli.flag(parsed, "migration-dry-run")) {
+        core.init(dataDir, false)
+        return migration.dryRun(dataDir, legacyDir)
+    }
+
+    var logsWinProfile = cli.option(parsed, "logs-window", "")
+    if (logsWinProfile != "" && logsWinProfile != "true") {
+        return runLogsWindowMode(dataDir, logsWinProfile, cli.flag(parsed, "devtools"))
+    }
+
+    core.setAppVersion("0.3.0")
+    core.init(dataDir, cli.flag(parsed, "enable-test-routes"))
+    migration.startup(dataDir, legacyDir)
+    system.systemStartBackground()
+    syncpacks.startBackground()
+
+    // Optional headless JSON API server mode (for scripts or tests)
+    if (cli.flag(parsed, "api-only")) {
+        return runApiOnlyMode(cli.option(parsed, "port", ""), cli.option(parsed, "token", ""))
+    }
+
+    // Ensure Tailwind CSS is built (uses nvh-tailwindcss 4.3; reuses cached public/app.css when present)
+    shared.buildTailwindCss(false)
+    shared.registerUiBridge()
+
+    if (cli.flag(parsed, "selftest")) {
+        return runSelftestMode()
+    }
+
+    return runDesktopWindow(cli.flag(parsed, "serve"), cli.option(parsed, "port", ""), cli.flag(parsed, "devtools"))
+}

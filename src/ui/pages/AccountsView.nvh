@@ -1,0 +1,210 @@
+<?nv
+import src/ui/shared
+// Accounts management view: list Microsoft accounts, switch active, add another account, remove, or sign out all.
+
+ref array accounts = []
+ref bool showSignIn = false
+ref string oauthState = ""
+ref string oauthUrl = ""
+ref string pasteInput = ""
+ref string signInError = ""
+
+method mount() {
+    accounts = filterMs(shared.cachedAccountsList())
+    reload()
+}
+
+method onBridge(string event, object data) {
+    if (event == "volt:skinReady") {
+        accounts = filterMs(shared.cachedAccountsList())
+        return
+    }
+    if (event != "volt:async") {
+        return
+    }
+    var tag = shared.strOf(data, "tag", "")
+    handleAsyncResult(tag, shared.asyncTakeResult(tag))
+}
+
+method handleAsyncResult(string tag, map<string, object> response) {
+    if (tag == "acc:list") {
+        if (shared.boolOf(response, "ok", false) && typeOf(response["body"]) == "map") {
+            accounts = filterMs(shared.arrOf(response["body"], "accounts"))
+        }
+        return
+    }
+    if (tag == "acc:select") {
+        handleAccountAction(response, shared.tr("accounts.switched"))
+        return
+    }
+    if (tag == "acc:remove") {
+        handleAccountAction(response, shared.tr("accounts.removed"))
+        return
+    }
+    if (tag == "acc:logout") {
+        shared.toastAdd("info", shared.tr("accounts.signedOut"))
+        reload()
+        emit("accountschanged")
+        return
+    }
+    if (tag == "acc:login") {
+        handleLoginStart(response)
+        return
+    }
+    if (tag == "acc:callback") {
+        handleLoginCallback(response)
+    }
+}
+
+method handleAccountAction(map<string, object> response, string successMessage) {
+    if (shared.boolOf(response, "ok", false) == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.error")))
+        return
+    }
+    shared.toastAdd("success", successMessage)
+    reload()
+    emit("accountschanged")
+}
+
+method handleLoginStart(map<string, object> response) {
+    if (shared.boolOf(response, "ok", false) == false) {
+        signInError = shared.strOf(response, "error", shared.tr("common.startFailed"))
+        return
+    }
+    var body = shared.mapOf(response, "body")
+    oauthState = shared.strOf(body, "state", "")
+    oauthUrl = shared.strOf(body, "url", "")
+    if (oauthUrl != "") {
+        shared.openExternalUrl(oauthUrl)
+    }
+}
+
+method handleLoginCallback(map<string, object> response) {
+    if (shared.boolOf(response, "ok", false) == false) {
+        signInError = shared.strOf(response, "error", shared.tr("login.failed"))
+        return
+    }
+    showSignIn = false
+    shared.toastAdd("info", shared.tr("accounts.msStarted"))
+}
+
+method filterMs(array raw): array {
+    var list = []
+    for (account in raw) {
+        if (shared.strOf(account, "type", "") == "microsoft") {
+            list.append(account)
+        }
+    }
+    return list
+}
+
+method reload() {
+    shared.asyncGet("acc:list", "/api/accounts")
+}
+
+method selectAccount(string accountId) {
+    shared.asyncPost("acc:select", "/api/accounts/" + shared.urlEncodeSeg(accountId) + "/select", {})
+}
+
+method removeAccount(string accountId) {
+    shared.asyncDelete("acc:remove", "/api/accounts/" + shared.urlEncodeSeg(accountId))
+}
+
+method signOutAll() {
+    shared.asyncPost("acc:logout", "/api/accounts/logout", {})
+}
+
+method startAddAccount() {
+    signInError = ""
+    pasteInput = ""
+    showSignIn = true
+    shared.asyncPost("acc:login", "/api/accounts/login", {})
+}
+
+method finishAddAccount() {
+    signInError = ""
+    var parsed = shared.parseOAuthInput(pasteInput, oauthState)
+    var code = shared.strOf(parsed, "code", "")
+    var parsedState = shared.strOf(parsed, "state", oauthState)
+    if (code == "") {
+        signInError = shared.tr("accounts.pasteRequired")
+        return
+    }
+    shared.asyncPost("acc:callback", "/api/accounts/callback", {"state": parsedState, "code": code})
+}
+?>
+<div class="volt-page grid gap-5 p-6">
+    <div class="flex flex-wrap items-center justify-between gap-4">
+        <div>
+            <h1 class="text-[20px] font-bold">{shared.tr("accounts.title")}</h1>
+            <p class="mt-0.5 text-[13.5px] text-muted">{shared.tr("accounts.subtitle")}</p>
+        </div>
+        <div class="flex gap-2">
+            {#if accounts.length() > 0}
+                <button type="button" class="volt-btn volt-btn-ghost volt-btn-md" @click="signOutAll">
+                    {@html shared.iconSvg("log-out", "size-4")}
+                    {shared.tr("accounts.signOut")}
+                </button>
+            {/if}
+            <button type="button" class="volt-btn volt-btn-launch volt-btn-md" @click="startAddAccount">
+                {@html shared.iconSvg("log-in", "size-4")}
+                {shared.tr("accounts.signIn")}
+            </button>
+        </div>
+    </div>
+
+    <div class="volt-card grid gap-2.5">
+        {#for account in accounts}
+            <?nv var isSelected = shared.boolOf(account, "selected", false) ?>
+            <?nv var skinUrl = shared.strOf(account, "skinDataUrl", "") ?>
+            <div
+                class="flex flex-wrap items-center gap-3.5 rounded-xl border px-4 py-3"
+                class:border-[var(--accent-border-active)]={isSelected}
+                class:bg-accent-soft={isSelected}
+                class:border-line={isSelected == false}
+                class:bg-surface-2={isSelected == false}
+            >
+                {#if skinUrl != ""}
+                    <canvas width="36" height="36" data-skin-src={skinUrl} data-skin-mode="head" class="volt-pixelated size-9 shrink-0 rounded-lg bg-black/30"></canvas>
+                {:else}
+                    <div class="grid size-9 shrink-0 place-items-center rounded-lg bg-accent-soft font-bold text-accent">{shared.initialOf(shared.strOf(account, "name", "?"))}</div>
+                {/if}
+                <div class="min-w-0 flex-1">
+                    <div class="truncate text-[15px] font-bold">{shared.strOf(account, "name", "")}</div>
+                    <div class="mt-0.5 flex gap-1.5 text-[11.5px]">
+                        <span class="rounded bg-info-soft px-1.5 py-0.5 font-semibold text-info">Microsoft</span>
+                        {#if isSelected}
+                            <span class="rounded bg-accent-soft px-1.5 py-0.5 font-semibold text-accent">{shared.tr("accounts.active")}</span>
+                        {/if}
+                    </div>
+                </div>
+                <div class="flex items-center gap-2">
+                    {#if isSelected == false}
+                        <button type="button" class="volt-btn volt-btn-primary volt-btn-sm" @click='selectAccount(account["id"])'>{shared.tr("accounts.select")}</button>
+                    {/if}
+                    <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm text-danger-text" @click='removeAccount(account["id"])'>
+                        {@html shared.iconSvg("trash", "size-3.5")}
+                        {shared.tr("accounts.remove")}
+                    </button>
+                </div>
+            </div>
+        {/for}
+    </div>
+
+    {#if showSignIn}
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-md">
+            <form @submit="finishAddAccount" class="volt-modal-box grid w-full max-w-[460px] gap-4 rounded-2xl border border-line-strong bg-surface-strong p-6 shadow-pop">
+                <h3 class="text-[16px] font-bold">{shared.tr("login.heading")}</h3>
+                <p class="text-[13px] text-muted">{shared.tr("login.step2")}</p>
+                {#if signInError != ""}
+                    <div class="rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-[12.5px] text-danger-text">{signInError}</div>
+                {/if}
+                <input class="volt-input" bind="pasteInput" placeholder={shared.tr("login.placeholder")} autofocus />
+                <div class="flex justify-end gap-2">
+                    <button type="button" class="volt-btn volt-btn-ghost volt-btn-md" @click={showSignIn = false}>{shared.tr("common.cancel")}</button>
+                    <button type="submit" class="volt-btn volt-btn-launch volt-btn-md">{shared.tr("login.complete")}</button>
+                </div>
+            </form>
+        </div>
+    {/if}
+</div>

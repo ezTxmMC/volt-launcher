@@ -1,0 +1,457 @@
+package shared
+
+import bridge
+import json
+import os
+import thread
+import src/core
+
+// Fully non-blocking async / threaded / virtual-threaded UI dispatcher.
+//
+// Design:
+//   - The GTK / WebView UI thread NEVER executes blocking HTTP (curl), disk scans,
+//     ZIP reads, or Java probes synchronously.
+//   - Every async request runs on a worker thread (blocking OS/curl calls) with
+//     per-tag sequence numbers so stale responses are discarded cleanly.
+//   - A lightweight `virtual uiLiveWatcher()` parks on `thread.sleep` and only
+//     pushes `volt:live` bridge events when jobs or running games actually change,
+//     giving 0% idle UI work and preventing full-page DOM morphs while jobs run.
+
+var asyncLock = thread.mutex()
+var asyncSeqs = {}        // tag -> latest sequence integer
+var asyncResults = {}     // tag -> {"seq": int, "res": map<string, object>}
+var asyncPending = {}     // tag -> bool
+
+// Live snapshot fed by virtual uiLiveWatcher() (read lock-free/fast by TopHud & views)
+var liveLock = thread.mutex()
+var liveJobsSnap = []
+var liveGamesSnap = []
+var liveFingerprint = ""
+var liveWatcherStarted = false
+
+// Async profile logo prefetch cache (populated off UI thread; UI reads cache only)
+var logoLock = thread.mutex()
+var logoFetching = {}
+
+// Async mod / content icon caches (provider project icons + local jar/zip icons)
+var contentIconLock = thread.mutex()
+var projectIconCache = {}
+var projectIconFetching = {}
+var fileIconCache = {}
+var fileIconFetching = {}
+
+method asyncNextSeq(string tag): integer {
+    var seq = 1
+    sync (asyncLock) {
+        if (asyncSeqs.has(tag)) {
+            seq = asyncSeqs[tag] + 1
+        }
+        asyncSeqs[tag] = seq
+        asyncPending[tag] = true
+    }
+    return seq
+}
+
+method asyncIsBusy(string tag): bool {
+    var busy = false
+    sync (asyncLock) {
+        if (asyncPending.has(tag)) {
+            busy = asyncPending[tag]
+        }
+    }
+    return busy
+}
+
+method asyncTakeResult(string tag): map<string, object> {
+    var found = {}
+    sync (asyncLock) {
+        if (asyncResults.has(tag)) {
+            found = asyncResults[tag]
+        }
+    }
+    if (found.has("res")) {
+        return found["res"]
+    }
+    return {}
+}
+
+method asyncWorker(string tag, integer seq, string verb, string pathname, map<string, string> query, object body) {
+    var res = apiCall(verb, pathname, query, body)
+    var emitWake = false
+    sync (asyncLock) {
+        if (asyncSeqs.has(tag) && asyncSeqs[tag] == seq) {
+            asyncResults[tag] = {"seq": seq, "res": res}
+            asyncPending[tag] = false
+            emitWake = true
+        }
+    }
+    if (emitWake) {
+        bridge.emit("volt:async", {"tag": tag, "seq": seq})
+    }
+}
+
+method asyncGet(string tag, string pathname): integer {
+    var seq = asyncNextSeq(tag)
+    thread asyncWorker(tag, seq, "GET", pathname, {}, core.none())
+    return seq
+}
+
+method asyncGetQ(string tag, string pathname, map<string, string> query): integer {
+    var seq = asyncNextSeq(tag)
+    thread asyncWorker(tag, seq, "GET", pathname, query, core.none())
+    return seq
+}
+
+method asyncPost(string tag, string pathname, object body): integer {
+    var seq = asyncNextSeq(tag)
+    thread asyncWorker(tag, seq, "POST", pathname, {}, body)
+    return seq
+}
+
+method asyncPostQ(string tag, string pathname, map<string, string> query, object body): integer {
+    var seq = asyncNextSeq(tag)
+    thread asyncWorker(tag, seq, "POST", pathname, query, body)
+    return seq
+}
+
+method asyncPatch(string tag, string pathname, object body): integer {
+    var seq = asyncNextSeq(tag)
+    thread asyncWorker(tag, seq, "PATCH", pathname, {}, body)
+    return seq
+}
+
+method asyncDelete(string tag, string pathname): integer {
+    var seq = asyncNextSeq(tag)
+    thread asyncWorker(tag, seq, "DELETE", pathname, {}, core.none())
+    return seq
+}
+
+method asyncDeleteQ(string tag, string pathname, map<string, string> query): integer {
+    var seq = asyncNextSeq(tag)
+    thread asyncWorker(tag, seq, "DELETE", pathname, query, core.none())
+    return seq
+}
+
+// --- Non-blocking profile logo cache + background prefetch -------------------
+
+method cachedProfileLogoUrl(string profileId, string loader): string {
+    var info = {}
+    sync (logoLock) {
+        if (uiProfileLogoCache.has(profileId)) {
+            info = uiProfileLogoCache[profileId]
+        }
+    }
+    var url = strOf(info, "dataUrl", "")
+    if (url != "") {
+        return url
+    }
+    return loaderAssetUrl(loader)
+}
+
+method bgFetchProfileLogo(string profileId) {
+    var res = apiGet("/api/profiles/" + urlEncodeSeg(profileId) + "/logo")
+    var updated = false
+    sync (logoLock) {
+        logoFetching.remove(profileId)
+        if (res["ok"] && typeOf(res["body"]) == "map") {
+            uiProfileLogoCache[profileId] = res["body"]
+            updated = true
+        }
+    }
+    if (updated) {
+        bridge.emit("volt:logoReady", {"id": profileId})
+    }
+}
+
+method prefetchProfileLogo(string profileId) {
+    if (profileId == "") {
+        return
+    }
+    var shouldFetch = false
+    sync (logoLock) {
+        if (uiProfileLogoCache.has(profileId) == false && logoFetching.has(profileId) == false) {
+            logoFetching[profileId] = true
+            shouldFetch = true
+        }
+    }
+    if (shouldFetch) {
+        thread bgFetchProfileLogo(profileId)
+    }
+}
+
+method prefetchProfileLogos(array list) {
+    for (profile in list) {
+        var profileId = strOf(profile, "id", "")
+        if (profileId != "") {
+            prefetchProfileLogo(profileId)
+        }
+    }
+}
+
+// --- Non-blocking mod / content icon cache + background batch prefetch -------
+
+method cachedProjectIconUrl(string provider, string projectId): string {
+    var normalized = provider.toLower()
+    if (projectId == "" || (normalized != "modrinth" && normalized != "curseforge")) {
+        return ""
+    }
+    var key = normalized + ":" + projectId
+    var out = ""
+    sync (contentIconLock) {
+        if (projectIconCache.has(key)) {
+            out = "" + projectIconCache[key]
+        }
+    }
+    return out
+}
+
+method cachedContentIconUrl(map<string, object> item): string {
+    var source = mapOf(item, "source")
+    if (strOf(source, "kind", "") != "modpack") {
+        var fromProvider = cachedProjectIconUrl(strOf(source, "provider", ""), strOf(source, "projectId", ""))
+        if (fromProvider != "") {
+            return fromProvider
+        }
+    }
+    var sha1 = strOf(item, "sha1", "")
+    if (sha1 == "") {
+        return ""
+    }
+    var out = ""
+    sync (contentIconLock) {
+        if (fileIconCache.has(sha1)) {
+            out = "" + fileIconCache[sha1]
+        }
+    }
+    return out
+}
+
+method claimUncachedProviderIconItems(array items, bool directEntries): array {
+    var wanted = []
+    sync (contentIconLock) {
+        for (item in items) {
+            var source = item
+            if (directEntries == false) {
+                source = mapOf(item, "source")
+            }
+            if (strOf(source, "kind", "") == "modpack") {
+                continue
+            }
+            var provider = strOf(source, "provider", "").toLower()
+            var projectId = strOf(source, "projectId", "")
+            if (projectId == "" || (provider != "modrinth" && provider != "curseforge")) {
+                continue
+            }
+            var key = provider + ":" + projectId
+            if (projectIconCache.has(key) || projectIconFetching.has(key)) {
+                continue
+            }
+            projectIconFetching[key] = true
+            wanted.append({"provider": provider, "projectId": projectId})
+        }
+    }
+    return wanted
+}
+
+method fetchProviderIconBatch(array wanted): bool {
+    if (wanted.length() == 0) {
+        return false
+    }
+    var response = apiPost("/api/providers/icons", {"items": wanted})
+    var icons = {}
+    if (boolOf(response, "ok", false) && typeOf(response["body"]) == "map") {
+        icons = mapOf(response["body"], "icons")
+    }
+    var updated = false
+    sync (contentIconLock) {
+        for (entry in wanted) {
+            var key = strOf(entry, "provider", "") + ":" + strOf(entry, "projectId", "")
+            projectIconFetching.remove(key)
+            if (icons.has(key)) {
+                var iconUrl = strOf(icons, key, "")
+                projectIconCache[key] = iconUrl
+                if (iconUrl != "") {
+                    updated = true
+                }
+            }
+        }
+    }
+    return updated
+}
+
+method claimUncachedArchiveIconItems(array items): array {
+    var pending = []
+    sync (contentIconLock) {
+        for (item in items) {
+            var sha1 = strOf(item, "sha1", "")
+            var fileName = strOf(item, "fileName", "")
+            if (sha1 == "" || fileName == "" || fileIconCache.has(sha1) || fileIconFetching.has(sha1)) {
+                continue
+            }
+            fileIconFetching[sha1] = true
+            pending.append({"sha1": sha1, "fileName": fileName})
+        }
+    }
+    return pending
+}
+
+method fetchArchiveIconBatch(string profileId, string folder, string world, array items) {
+    var needLocal = []
+    for (item in items) {
+        if (cachedContentIconUrl(item) == "") {
+            needLocal.append(item)
+        }
+    }
+    var pending = claimUncachedArchiveIconItems(needLocal)
+    if (pending.length() == 0) {
+        return
+    }
+    var query = {}
+    if (folder == "datapacks" && world != "") {
+        query["world"] = world
+    }
+    var updatedSinceEmit = 0
+    for (entry in pending) {
+        var sha1 = strOf(entry, "sha1", "")
+        var fileName = strOf(entry, "fileName", "")
+        var endpoint = "/api/profiles/" + urlEncodeSeg(profileId) + "/content/" + folder + "/" + urlEncodeSeg(fileName) + "/icon"
+        var response = apiGetQ(endpoint, query)
+        var dataUrl = ""
+        if (boolOf(response, "ok", false) && typeOf(response["body"]) == "map") {
+            dataUrl = strOf(response["body"], "dataUrl", "")
+        }
+        sync (contentIconLock) {
+            fileIconFetching.remove(sha1)
+            fileIconCache[sha1] = dataUrl
+        }
+        if (dataUrl != "") {
+            updatedSinceEmit = updatedSinceEmit + 1
+            if (updatedSinceEmit >= 8) {
+                updatedSinceEmit = 0
+                bridge.emit("volt:contentIconsReady", {"profileId": profileId})
+            }
+        }
+    }
+    if (updatedSinceEmit > 0) {
+        bridge.emit("volt:contentIconsReady", {"profileId": profileId})
+    }
+}
+
+method bgPrefetchContentIcons(string profileId, string folder, string world, array items) {
+    var wanted = claimUncachedProviderIconItems(items, false)
+    if (fetchProviderIconBatch(wanted)) {
+        bridge.emit("volt:contentIconsReady", {"profileId": profileId})
+    }
+    fetchArchiveIconBatch(profileId, folder, world, items)
+}
+
+method prefetchContentIcons(string profileId, string folder, string world, array items) {
+    if (profileId == "" || folder == "" || items.length() == 0) {
+        return
+    }
+    thread bgPrefetchContentIcons(profileId, folder, world, items)
+}
+
+method bgPrefetchPackEntryIcons(array entries) {
+    var wanted = claimUncachedProviderIconItems(entries, true)
+    if (fetchProviderIconBatch(wanted)) {
+        bridge.emit("volt:contentIconsReady", {"ok": true})
+    }
+}
+
+method prefetchPackEntryIcons(array entries) {
+    if (entries.length() == 0) {
+        return
+    }
+    thread bgPrefetchPackEntryIcons(entries)
+}
+
+// --- Virtual-threaded live watcher for jobs & running games ------------------
+
+method liveJobs(): array {
+    var out = []
+    sync (liveLock) {
+        out = liveJobsSnap
+    }
+    return out
+}
+
+method liveGames(): array {
+    var out = []
+    sync (liveLock) {
+        out = liveGamesSnap
+    }
+    return out
+}
+
+method computeLiveFingerprint(array jobsList, array gamesList): string {
+    var parts = ["J:" + jobsList.length()]
+    var i = 0
+    while (i < jobsList.length() && i < 12) {
+        var job = jobsList[i]
+        var pct = percentInt(floatOf(job, "progress", 0.0))
+        parts.append(strOf(job, "id", "") + ":" + strOf(job, "state", "") + ":" + pct + ":" + strOf(job, "message", ""))
+        i = i + 1
+    }
+    parts.append("G:" + gamesList.length())
+    for (game in gamesList) {
+        parts.append(strOf(game, "profileId", "") + ":" + pickStr(boolOf(game, "stopping", false), "1", "0"))
+    }
+    return parts.join("|")
+}
+
+method hasRunningJobsIn(array jobsList): bool {
+    for (job in jobsList) {
+        if (strOf(job, "state", "") == "running") {
+            return true
+        }
+    }
+    return false
+}
+
+method uiLiveWatcherLoop() {
+    while (true) {
+        var jobsRes = apiGet("/api/jobs")
+        var gamesRes = apiGet("/api/games")
+        var jobsList = []
+        var gamesList = []
+        if (jobsRes["ok"] && typeOf(jobsRes["body"]) == "array") {
+            jobsList = jobsRes["body"]
+        }
+        if (gamesRes["ok"] && typeOf(gamesRes["body"]) == "map") {
+            gamesList = arrOf(gamesRes["body"], "games")
+        }
+        var fingerprint = computeLiveFingerprint(jobsList, gamesList)
+        var changed = false
+        sync (liveLock) {
+            if (fingerprint != liveFingerprint) {
+                liveFingerprint = fingerprint
+                liveJobsSnap = jobsList
+                liveGamesSnap = gamesList
+                changed = true
+            }
+        }
+        if (changed) {
+            bridge.emit("volt:live", {"runningJobs": hasRunningJobsIn(jobsList), "games": gamesList.length()})
+        }
+        // Fast updates while a job or game is active; low-frequency parked sleep when idle.
+        var sleepMs = 1200
+        if (hasRunningJobsIn(jobsList) || gamesList.length() > 0) {
+            sleepMs = 350
+        }
+        thread.sleep(sleepMs)
+    }
+}
+
+method startUiLiveWatcher() {
+    var start = false
+    sync (liveLock) {
+        if (liveWatcherStarted == false) {
+            liveWatcherStarted = true
+            start = true
+        }
+    }
+    if (start) {
+        virtual uiLiveWatcherLoop()
+    }
+}

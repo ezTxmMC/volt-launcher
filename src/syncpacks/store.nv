@@ -1,0 +1,573 @@
+package syncpacks
+
+import json
+import path
+import thread
+import src/core
+
+// Synced packs: named lists of content projects (mods, resource packs, shaders) that can be
+// added to any profile. The definitions live in <dataDir>/syncpacks.json:
+//
+//   {"migrated": bool, "packs": [{"id", "name", "createdAt",
+//       "entries": [{"provider", "projectId", "kind", "name", "iconUrl"}]}]}
+//
+// An entry names a project, not a file: the version that fits the profile (Minecraft version
+// and loader) is chosen when the pack is applied (profile.nv). What a profile got from a pack
+// is recorded on the profile's side, in <gameDir>/.volt/syncpacks.json.
+//
+// Nothing inside a sync block raises (see core/errors.nv).
+
+var packLock = thread.mutex()
+var packList = []
+var packsMigrated = false
+
+private final PACK_MAX_ENTRIES = 200
+private final PACK_MAX_PACKS = 64
+private final PACK_MAX_NAME = 64
+private final PACK_MODES = ["standard", "latest"]
+private final PACK_LOADERS = ["vanilla", "fabric", "quilt", "forge", "neoforge"]
+private final PACK_CHANNELS = ["release", "snapshots"]
+
+method packsFile(): string {
+    return path.join(core.dataDir(), "syncpacks.json")
+}
+
+method packKinds(): array {
+    return ["mod", "resourcepack", "shader"]
+}
+
+// The game folder of a content kind ("" for an unknown kind).
+method packKindFolder(string kind): string {
+    if (kind == "mod") {
+        return "mods"
+    }
+    if (kind == "resourcepack") {
+        return "resourcepacks"
+    }
+    if (kind == "shader") {
+        return "shaderpacks"
+    }
+    return ""
+}
+
+// The content kind of a game folder ("" for an unknown folder).
+method packFolderKind(string folder): string {
+    if (folder == "mods") {
+        return "mod"
+    }
+    if (folder == "resourcepacks") {
+        return "resourcepack"
+    }
+    if (folder == "shaderpacks") {
+        return "shader"
+    }
+    return ""
+}
+
+// --- validation -------------------------------------------------------------------------
+
+// One entry, checked and reduced to its fields. Raises 400 for a bad entry.
+method packCheckEntry(object raw): map<string, object> {
+    if (core.isMap(raw) == false) {
+        core.badRequest("every entry must be an object {provider, projectId, kind, name}")
+    }
+    var provider = "" + core.getOr(raw, "provider", "")
+    if (provider != "modrinth" && provider != "curseforge") {
+        core.badRequest("an entry's provider must be modrinth or curseforge")
+    }
+    var projectId = "" + core.getOr(raw, "projectId", "")
+    if (core.isProjectIdText(projectId) == false) {
+        core.badRequest("an entry needs a projectId (letters, digits, '-', '_' and '.')")
+    }
+    var kind = "" + core.getOr(raw, "kind", "")
+    if (packKinds().contains(kind) == false) {
+        core.badRequest("an entry's kind must be mod, resourcepack or shader")
+    }
+    var name = ""
+    var rawName = core.getOr(raw, "name", "")
+    if (core.isString(rawName)) {
+        name = ("" + rawName).trim()
+    }
+    if (name == "") {
+        name = projectId
+    }
+    if (name.length() > 120) {
+        name = name.substring(0, 120)
+    }
+    var iconUrl = core.none()
+    var rawIcon = core.getOr(raw, "iconUrl", core.none())
+    if (core.isString(rawIcon)) {
+        var text = ("" + rawIcon).trim()
+        if ((text.startsWith("https://") || text.startsWith("http://")) && text.length() <= 500) {
+            iconUrl = text
+        }
+    }
+    return {"provider": provider, "projectId": projectId, "kind": kind, "name": name, "iconUrl": iconUrl}
+}
+
+// The entry list, checked; duplicates (same provider, project and kind) are dropped.
+method packCheckEntries(object value): array {
+    if (core.isArray(value) == false) {
+        core.badRequest("'entries' must be a list")
+    }
+    if (value.length() > PACK_MAX_ENTRIES) {
+        core.badRequest("a pack holds at most " + PACK_MAX_ENTRIES + " entries")
+    }
+    var out = []
+    var keys = []
+    for (raw in value) {
+        var entry = packCheckEntry(raw)
+        var key = "" + entry["provider"] + "|" + entry["projectId"] + "|" + entry["kind"]
+        if (keys.contains(key) == false) {
+            keys.append(key)
+            out.append(entry)
+        }
+    }
+    return out
+}
+
+method packCheckName(object value): string {
+    if (core.isString(value) == false) {
+        core.badRequest("'name' must be a string")
+    }
+    var name = ("" + value).trim()
+    if (name == "") {
+        core.badRequest("'name' must not be empty")
+    }
+    if (name.length() > PACK_MAX_NAME) {
+        core.badRequest("'name' is longer than " + PACK_MAX_NAME + " characters")
+    }
+    return name
+}
+
+method packCheckMode(object value): string {
+    if (core.isString(value) == false) {
+        core.badRequest("'mode' must be 'standard' or 'latest'")
+    }
+    var mode = ("" + value).trim().toLower()
+    if (PACK_MODES.contains(mode) == false) {
+        core.badRequest("'mode' must be 'standard' or 'latest'")
+    }
+    return mode
+}
+
+method packCheckLoader(object value): string {
+    if (core.isString(value) == false) {
+        core.badRequest("'latestLoader' must be vanilla, fabric, quilt, forge or neoforge")
+    }
+    var loader = ("" + value).trim().toLower()
+    if (PACK_LOADERS.contains(loader) == false) {
+        core.badRequest("'latestLoader' must be vanilla, fabric, quilt, forge or neoforge")
+    }
+    return loader
+}
+
+method packCheckChannel(object value): string {
+    if (core.isString(value) == false) {
+        core.badRequest("'latestVersions' must be 'release' or 'snapshots'")
+    }
+    var channel = ("" + value).trim().toLower()
+    if (PACK_CHANNELS.contains(channel) == false) {
+        core.badRequest("'latestVersions' must be 'release' or 'snapshots'")
+    }
+    return channel
+}
+
+method packCheckOptionalProfileName(object value): string {
+    if (core.isNull(value)) {
+        return ""
+    }
+    if (core.isString(value) == false) {
+        core.badRequest("'latestProfileName' must be a string")
+    }
+    var trimmed = ("" + value).trim()
+    if (trimmed.length() > PACK_MAX_NAME) {
+        core.badRequest("'latestProfileName' is longer than " + PACK_MAX_NAME + " characters")
+    }
+    return trimmed
+}
+
+// --- persistence ------------------------------------------------------------------------
+
+// Writes the file. Call with packLock held; never raises.
+method packSaveLocked() {
+    var state = {"migrated": packsMigrated, "packs": packList}
+    var problem = core.writeFileAtomic(packsFile(), json.pretty(state) + "\n")
+    if (problem != "") {
+        core.logWarn("syncpacks: cannot save the packs: " + problem)
+    }
+}
+
+method packSanitizeTextOption(object stored, string key, array allowed, string fallback): string {
+    var raw = core.getOr(stored, key, fallback)
+    if (core.isString(raw) == false) {
+        return fallback
+    }
+    var value = ("" + raw).trim().toLower()
+    if (allowed.contains(value)) {
+        return value
+    }
+    return fallback
+}
+
+method packSanitizePlainText(object stored, string key): string {
+    var raw = core.getOr(stored, key, "")
+    if (core.isString(raw) == false) {
+        return ""
+    }
+    return ("" + raw).trim()
+}
+
+// A stored pack, repaired: null when it is unusable.
+method packSanitize(object stored): object {
+    if (core.isMap(stored) == false) {
+        return core.none()
+    }
+    var id = core.getOr(stored, "id", "")
+    var name = core.getOr(stored, "name", "")
+    if (core.isString(id) == false || core.isString(name) == false || ("" + id) == "") {
+        return core.none()
+    }
+    var entries = []
+    var rawEntries = core.getOr(stored, "entries", [])
+    if (core.isArray(rawEntries)) {
+        for (raw in rawEntries) {
+            var outcome = core.runTrapped(PackEntryTask{raw = raw})
+            if (outcome.failed() == false) {
+                entries.append(outcome.result())
+            }
+        }
+    }
+    var createdAt = packSanitizePlainText(stored, "createdAt")
+    var mode = packSanitizeTextOption(stored, "mode", PACK_MODES, "standard")
+    var latestLoader = packSanitizeTextOption(stored, "latestLoader", PACK_LOADERS, "fabric")
+    var latestVersions = packSanitizeTextOption(stored, "latestVersions", PACK_CHANNELS, "release")
+    var latestProfileId = packSanitizePlainText(stored, "latestProfileId")
+    var latestProfileName = packSanitizePlainText(stored, "latestProfileName")
+    return {
+        "id": "" + id,
+        "name": "" + name,
+        "createdAt": createdAt,
+        "entries": entries,
+        "mode": mode,
+        "latestLoader": latestLoader,
+        "latestVersions": latestVersions,
+        "latestProfileId": latestProfileId,
+        "latestProfileName": latestProfileName
+    }
+}
+
+define class PackEntryTask {
+    private object raw: get, set
+
+    method run(): object {
+        return packCheckEntry(raw)
+    }
+}
+
+// Loads syncpacks.json (a missing or broken file gives no packs). Called once at startup.
+method packsLoad() {
+    var stored = core.readJsonFile(packsFile(), {})
+    var packs = []
+    var migrated = false
+    if (core.isMap(stored)) {
+        migrated = core.getOr(stored, "migrated", false) == true
+        var rawPacks = core.getOr(stored, "packs", [])
+        if (core.isArray(rawPacks)) {
+            for (raw in rawPacks) {
+                var pack = packSanitize(raw)
+                if (core.isNull(pack) == false) {
+                    packs.append(pack)
+                }
+            }
+        }
+    }
+    sync (packLock) {
+        packList = packs
+        packsMigrated = migrated
+    }
+}
+
+method packsAreMigrated(): bool {
+    var done = false
+    sync (packLock) {
+        done = packsMigrated
+    }
+    return done
+}
+
+method packsMarkMigrated() {
+    sync (packLock) {
+        packsMigrated = true
+        packSaveLocked()
+    }
+}
+
+// --- reading ----------------------------------------------------------------------------
+
+// A copy of every pack.
+method packsAll(): array {
+    var text = ""
+    sync (packLock) {
+        text = json.stringify(packList)
+    }
+    return json.parse(text)
+}
+
+// A copy of one pack, or null.
+method packFind(string id): object {
+    for (pack in packsAll()) {
+        if (pack["id"] == id) {
+            return pack
+        }
+    }
+    return core.none()
+}
+
+method packRequire(string id): map<string, object> {
+    var pack = packFind(id)
+    if (core.isNull(pack)) {
+        core.notFound("synced pack '" + id + "' not found")
+    }
+    return pack
+}
+
+// Whether another pack already has this name (case-insensitive).
+method packNameTaken(string name, string exceptId): bool {
+    var wanted = name.toLower()
+    for (pack in packsAll()) {
+        if (pack["id"] != exceptId && ("" + pack["name"]).toLower() == wanted) {
+            return true
+        }
+    }
+    return false
+}
+
+method packAllLatest(): array {
+    var out = []
+    for (pack in packsAll()) {
+        if ("" + core.getOr(pack, "mode", "standard") == "latest") {
+            out.append(pack)
+        }
+    }
+    return out
+}
+
+method packLatestForProfile(string profileId): object {
+    if (profileId == "") {
+        return core.none()
+    }
+    for (pack in packAllLatest()) {
+        if ("" + core.getOr(pack, "latestProfileId", "") == profileId) {
+            return pack
+        }
+    }
+    return core.none()
+}
+
+method packDuplicateName(string baseName): string {
+    var suffix = " (Kopie)"
+    var stem = baseName
+    if (stem.length() + suffix.length() > PACK_MAX_NAME) {
+        stem = stem.substring(0, PACK_MAX_NAME - suffix.length()).trim()
+    }
+    var first = stem + suffix
+    if (packNameTaken(first, "") == false) {
+        return first
+    }
+    var counter = 2
+    while (counter < 100) {
+        var numberedSuffix = " (Kopie " + counter + ")"
+        var numberedStem = baseName
+        if (numberedStem.length() + numberedSuffix.length() > PACK_MAX_NAME) {
+            numberedStem = numberedStem.substring(0, PACK_MAX_NAME - numberedSuffix.length()).trim()
+        }
+        var candidate = numberedStem + numberedSuffix
+        if (packNameTaken(candidate, "") == false) {
+            return candidate
+        }
+        counter = counter + 1
+    }
+    return core.newId()
+}
+
+// --- writing ----------------------------------------------------------------------------
+
+method packBuildOptions(object options): map<string, object> {
+    var opts = {}
+    if (core.isMap(options)) {
+        opts = options
+    }
+    var mode = "standard"
+    if (opts.has("mode") && core.isNull(opts["mode"]) == false) {
+        mode = packCheckMode(opts["mode"])
+    }
+    var latestLoader = "fabric"
+    if (opts.has("latestLoader") && core.isNull(opts["latestLoader"]) == false) {
+        latestLoader = packCheckLoader(opts["latestLoader"])
+    }
+    var latestVersions = "release"
+    if (opts.has("latestVersions") && core.isNull(opts["latestVersions"]) == false) {
+        latestVersions = packCheckChannel(opts["latestVersions"])
+    }
+    var latestProfileName = ""
+    if (opts.has("latestProfileName")) {
+        latestProfileName = packCheckOptionalProfileName(opts["latestProfileName"])
+    }
+    return {
+        "mode": mode,
+        "latestLoader": latestLoader,
+        "latestVersions": latestVersions,
+        "latestProfileId": "",
+        "latestProfileName": latestProfileName
+    }
+}
+
+// Creates a pack. Raises 400 for a bad name/options/entries and 409 for a taken name.
+method packCreateWithOptions(object rawName, object rawEntries, object options): map<string, object> {
+    var name = packCheckName(rawName)
+    var entries = []
+    if (core.isNull(rawEntries) == false) {
+        entries = packCheckEntries(rawEntries)
+    }
+    if (packNameTaken(name, "")) {
+        core.conflict("a synced pack named '" + name + "' already exists")
+    }
+    var parsedOpts = packBuildOptions(options)
+    var pack = {
+        "id": core.newId(),
+        "name": name,
+        "createdAt": core.nowIso(),
+        "entries": entries,
+        "mode": parsedOpts["mode"],
+        "latestLoader": parsedOpts["latestLoader"],
+        "latestVersions": parsedOpts["latestVersions"],
+        "latestProfileId": "",
+        "latestProfileName": parsedOpts["latestProfileName"]
+    }
+    var full = false
+    sync (packLock) {
+        full = packList.length() >= PACK_MAX_PACKS
+        if (full == false) {
+            packList.append(pack)
+            packSaveLocked()
+        }
+    }
+    if (full) {
+        core.conflict("at most " + PACK_MAX_PACKS + " synced packs are possible")
+    }
+    return core.copyJson(pack)
+}
+
+method packCreate(object rawName, object rawEntries): map<string, object> {
+    return packCreateWithOptions(rawName, rawEntries, {})
+}
+
+// Duplicates a pack (entries and mode/loader/channel settings; independent Latest profile).
+method packDuplicate(string id, object rawName): map<string, object> {
+    var source = packRequire(id)
+    var targetName = ""
+    if (core.isString(rawName) && ("" + rawName).trim() != "") {
+        targetName = packCheckName(rawName)
+    }
+    if (targetName == "") {
+        targetName = packDuplicateName("" + source["name"])
+    }
+    var options = {
+        "mode": core.getOr(source, "mode", "standard"),
+        "latestLoader": core.getOr(source, "latestLoader", "fabric"),
+        "latestVersions": core.getOr(source, "latestVersions", "release"),
+        "latestProfileName": ""
+    }
+    return packCreateWithOptions(targetName, core.copyJson(source["entries"]), options)
+}
+
+method packApplyPatchValues(map<string, object> current, string id, map<string, object> patch): map<string, object> {
+    var next = core.copyJson(current)
+    if (patch.has("name")) {
+        var nextName = packCheckName(patch["name"])
+        if (packNameTaken(nextName, id)) {
+            core.conflict("a synced pack named '" + nextName + "' already exists")
+        }
+        next["name"] = nextName
+    }
+    if (patch.has("entries")) {
+        next["entries"] = packCheckEntries(patch["entries"])
+    }
+    if (patch.has("mode")) {
+        next["mode"] = packCheckMode(patch["mode"])
+    }
+    if (patch.has("latestLoader")) {
+        next["latestLoader"] = packCheckLoader(patch["latestLoader"])
+    }
+    if (patch.has("latestVersions")) {
+        next["latestVersions"] = packCheckChannel(patch["latestVersions"])
+    }
+    if (patch.has("latestProfileName")) {
+        next["latestProfileName"] = packCheckOptionalProfileName(patch["latestProfileName"])
+    }
+    if (patch.has("latestProfileId")) {
+        var pid = ""
+        if (core.isString(patch["latestProfileId"])) {
+            pid = ("" + patch["latestProfileId"]).trim()
+        }
+        next["latestProfileId"] = pid
+    }
+    return next
+}
+
+// Changes name, entries, and/or Latest-Mode settings of a pack.
+method packUpdate(string id, object patch): map<string, object> {
+    if (core.isMap(patch) == false) {
+        core.badRequest("expected a JSON object")
+    }
+    var next = packApplyPatchValues(packRequire(id), id, patch)
+    var text = ""
+    sync (packLock) {
+        var i = 0
+        while (i < packList.length()) {
+            if (packList[i]["id"] == id) {
+                packList[i] = next
+                text = json.stringify(next)
+            }
+            i = i + 1
+        }
+        packSaveLocked()
+    }
+    if (text == "") {
+        core.notFound("synced pack '" + id + "' not found")
+    }
+    return json.parse(text)
+}
+
+method packSetLatestProfile(string id, string profileId) {
+    sync (packLock) {
+        for (pack in packList) {
+            if (pack["id"] == id) {
+                pack["latestProfileId"] = profileId
+                packSaveLocked()
+                break
+            }
+        }
+    }
+}
+
+// Removes a pack definition. Returns false when it did not exist.
+method packDelete(string id): bool {
+    var found = false
+    sync (packLock) {
+        var kept = []
+        for (pack in packList) {
+            if (pack["id"] == id) {
+                found = true
+                continue
+            }
+            kept.append(pack)
+        }
+        if (found) {
+            packList = kept
+            packSaveLocked()
+        }
+    }
+    return found
+}

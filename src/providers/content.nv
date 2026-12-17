@@ -1,0 +1,370 @@
+package providers
+
+import src/core
+import src/mods
+import os
+import path
+import src/providers/common
+import src/providers/clients
+
+// POST /api/profiles/:id/content/install: one mod, resource pack, shader or
+// data pack into a profile, plus (for mods) the dependencies the version
+// lists as required, skipping projects the profile already has.
+
+private final PV_MAX_DEPENDENCY_DEPTH = 4
+
+method kindFolder(string kind): string {
+    if (kind == "mod") {
+        return "mods"
+    }
+    if (kind == "resourcepack") {
+        return "resourcepacks"
+    }
+    if (kind == "shader") {
+        return "shaderpacks"
+    }
+    if (kind == "datapack") {
+        return "datapacks"
+    }
+    return ""
+}
+
+define class PvProjectIdTask {
+    private string provider: get, set
+    private string projectId: get, set
+
+    method run(): object {
+        return project(provider, projectId)["id"]
+    }
+}
+
+// Whether `given` (an id or a slug, "" for unknown) names the project `actualId`.
+method sameProject(string provider, string given, string actualId): bool {
+    if (given == "" || actualId == "" || given == actualId) {
+        return true
+    }
+    var canonical = core.runTrapped(PvProjectIdTask{provider = provider, projectId = given})
+    if (canonical.failed()) {
+        return false
+    }
+    return canonical.result() == actualId
+}
+
+method contentVersions(string provider, string projectId, string gameVersion, string loader): array {
+    if (provider == "modrinth") {
+        return clients.mrVersions(projectId, gameVersion, loader)
+    }
+    return clients.cfVersions(projectId, gameVersion, loader)
+}
+
+method contentVersionById(string provider, string versionId): map<string, object> {
+    if (provider == "modrinth") {
+        return clients.mrVersionById(versionId)
+    }
+    return clients.cfVersionById(versionId)
+}
+
+// The newest downloadable version for the profile, or null.
+method newestCompatible(string provider, string projectId, string gameVersion, string loader): object {
+    for (version in contentVersions(provider, projectId, gameVersion, loader)) {
+        if (version["downloadUrl"] != "") {
+            return version
+        }
+    }
+    return core.none()
+}
+
+// The project ids of the mods already in the profile, asked from the provider
+// by file hash (Modrinth: SHA-1, CurseForge: fingerprint).
+method presentProjects(string provider, string modsDir): array {
+    var out = []
+    if (os.isDir(modsDir) == false) {
+        return out
+    }
+    var hashes = []
+    for (name in os.listDir(modsDir)) {
+        var lower = name.toLower()
+        var file = path.join(modsDir, name)
+        if (os.isFile(file) == false) {
+            continue
+        }
+        var isModFile = lower.endsWith(".jar") || lower.endsWith(".jar.disabled") || lower.endsWith(".zip")
+        if (isModFile == false) {
+            continue
+        }
+        var data = os.readFile(file)
+        if (provider == "modrinth") {
+            hashes.append(common.sha1Hex(data))
+            continue
+        }
+        hashes.append(common.cfFingerprint(data))
+    }
+    if (provider == "modrinth") {
+        var byHash = clients.mrProjectsByHash(hashes)
+        for (fileHash in byHash) {
+            if (out.contains(byHash[fileHash]) == false) {
+                out.append(byHash[fileHash])
+            }
+        }
+        return out
+    }
+    return clients.cfProjectsByFingerprint(hashes)
+}
+
+define class PvPresentTask {
+    private string provider: get, set
+    private string modsDir: get, set
+
+    method run(): object {
+        return presentProjects(provider, modsDir)
+    }
+}
+
+define class PvDependencyTask {
+    private string provider: get, set
+    private map<string, object> dependency: get, set
+    private string gameVersion: get, set
+    private string loader: get, set
+
+    method run(): object {
+        var versionId = common.jstr(dependency, "versionId")
+        if (versionId != "") {
+            return contentVersionById(provider, versionId)
+        }
+        return newestCompatible(provider, common.jstr(dependency, "projectId"), gameVersion, loader)
+    }
+}
+
+define class PvContentInstallJob based JobBody {
+    private string profileId: get, set
+    private string provider: get, set
+    private string projectId: get, set
+    private string versionId: get, set
+    private string kind: get, set
+    private bool withDependencies: get, set
+    private string world: get, set
+
+    method execute(string jobId): object {
+        core.jobSetProfile(jobId, profileId)
+        claimBusy(profileId, "content-install")
+        var outcome = core.runTrapped(PvContentTask{
+            jobId = jobId, profileId = profileId, provider = provider,
+            projectId = projectId, versionId = versionId, kind = kind,
+            withDependencies = withDependencies, world = world
+        })
+        releaseBusy(profileId)
+        if (outcome.failed()) {
+            core.raise(outcome.error())
+        }
+        return outcome.result()
+    }
+}
+
+define class PvContentTask {
+    private string jobId: get, set
+    private string profileId: get, set
+    private string provider: get, set
+    private string projectId: get, set
+    private string versionId: get, set
+    private string kind: get, set
+    private bool withDependencies: get, set
+    private string world: get, set
+
+    method run(): object {
+        return installContent(jobId, profileId, provider, projectId, versionId, kind, withDependencies, world)
+    }
+}
+
+// Remembers where an installed file came from (its sha1 -> source entry in the
+// content store), so identify is not needed for it and updates and exports know it.
+// The sha1 is taken from the file on disk, not from the provider's metadata
+// (CurseForge does not always list one).
+method recordContentSource(string profileId, string folder, string world, string fileName, map<string, object> version, string provider) {
+    var source = {
+        "provider": provider,
+        "projectId": common.jstr(version, "projectId"),
+        "versionId": common.jstr(version, "id"),
+        "versionNumber": common.jstr(version, "versionNumber"),
+        "name": common.jstr(version, "name")
+    }
+    var loc = mods.contentLoc(profileId, folder, world)
+    var file = path.join(loc.dir(), fileName)
+    mods.recordSource(loc, fileName, common.sha1Hex(os.readFile(file)), source)
+}
+
+// Downloads one version into folder; returns the stored file name.
+method installVersionFile(string gameDir, string folder, map<string, object> version, string provider): string {
+    var fileName = version["fileName"]
+    if (fileName == "") {
+        fileName = version["id"] + ".jar"
+    }
+    var target = path.join(gameDir, folder, safeFileName(fileName))
+    var headers = {}
+    if (provider == "modrinth") {
+        headers = clients.mrHeaders()
+    }
+    common.downloadFile(version["downloadUrl"], target, common.hashMap(common.jstr(version, "sha1"), common.jstr(version, "md5"), "", common.jstr(version, "sha512")), headers)
+    return path.basename(target)
+}
+
+method contentLoaderFilter(string kind, string loader): string {
+    if (kind == "mod") {
+        return loader
+    }
+    // Packs are tagged by their own kind on Modrinth (a data pack project may also ship a mod jar).
+    if (kind == "resourcepack") {
+        return "minecraft"
+    }
+    if (kind == "datapack") {
+        return "datapack"
+    }
+    return ""
+}
+
+method fetchContentRoot(string provider, string projectId, string versionId, string gameVersion, string loaderFilter, string profileLoader): object {
+    if (versionId != "") {
+        return contentVersionById(provider, versionId)
+    }
+    var latest = newestCompatible(provider, projectId, gameVersion, loaderFilter)
+    if (core.isNull(latest)) {
+        core.notFound("no version of '" + projectId + "' fits Minecraft " + gameVersion + " / " + profileLoader)
+    }
+    return latest
+}
+
+method resolveContentRoot(string provider, string projectId, string versionId, string gameVersion, string loaderFilter, string profileLoader): object {
+    var root = fetchContentRoot(provider, projectId, versionId, gameVersion, loaderFilter, profileLoader)
+    if (versionId != "" && sameProject(provider, projectId, root["projectId"]) == false) {
+        core.badRequest("version '" + root["id"] + "' does not belong to project '" + projectId + "'")
+    }
+    if (root["downloadUrl"] == "") {
+        core.upstream(root["name"] + " cannot be downloaded automatically; its author disabled third-party downloads")
+    }
+    return root
+}
+
+method hasRequiredDependencies(string kind, bool withDependencies, object root): bool {
+    if (kind != "mod" || withDependencies == false) {
+        return false
+    }
+    for (dep in root["dependencies"]) {
+        if (dep["dependencyType"] == "required") {
+            return true
+        }
+    }
+    return false
+}
+
+method loadPresentProjects(string jobId, string provider, string gameDir, array skipped): array {
+    core.jobProgress(jobId, 0.1, "Prüfe vorhandene Mods")
+    var found = core.runTrapped(PvPresentTask{provider = provider, modsDir = path.join(gameDir, "mods")})
+    if (found.failed()) {
+        skipped.append("could not check which mods are installed: " + common.failureMessage(found.error()))
+        return []
+    }
+    return found.result()
+}
+
+method installOneDependency(string jobId, string profileId, string gameDir, string provider, string gameVersion, string loader, string profileLoader, object dependency, array visited, array present, array installed, array skipped): object {
+    var projectId = common.jstr(dependency, "projectId")
+    if (dependency["dependencyType"] != "required" || projectId == "" || visited.contains(projectId)) {
+        return core.none()
+    }
+    visited.append(projectId)
+    if (present.contains(projectId)) {
+        skipped.append("dependency " + projectId + " is already installed")
+        return core.none()
+    }
+    var resolved = core.runTrapped(PvDependencyTask{provider = provider, dependency = dependency, gameVersion = gameVersion, loader = loader})
+    if (resolved.failed()) {
+        skipped.append("dependency " + projectId + " could not be resolved: " + common.failureMessage(resolved.error()))
+        return core.none()
+    }
+    var depVersion = resolved.result()
+    if (core.isNull(depVersion) || depVersion["downloadUrl"] == "") {
+        skipped.append("no downloadable build of dependency " + projectId + " for Minecraft " + gameVersion + " / " + profileLoader)
+        return core.none()
+    }
+    core.jobProgress(jobId, 0.5, "Lade Abhängigkeit " + depVersion["name"])
+    var depFile = core.runTrapped(PvInstallFileTask{gameDir = gameDir, folder = "mods", version = depVersion, provider = provider})
+    if (depFile.failed()) {
+        if (core.isCancelFailure(depFile.error())) {
+            core.raiseCancelled()
+        }
+        skipped.append("dependency " + projectId + " could not be installed: " + common.failureMessage(depFile.error()))
+        return core.none()
+    }
+    recordContentSource(profileId, "mods", "", depFile.result(), depVersion, provider)
+    installed.append({"projectId": projectId, "versionId": depVersion["id"], "fileName": depFile.result(), "folder": "mods", "dependency": true})
+    return depVersion
+}
+
+// Breadth first over required dependencies, at most 4 levels deep.
+method installDependencies(string jobId, string profileId, string gameDir, string provider, string gameVersion, string loader, string profileLoader, object root, array present, array installed, array skipped) {
+    var visited = [root["projectId"]]
+    var level = [root]
+    var depth = 1
+    while (level.length() > 0 && depth <= PV_MAX_DEPENDENCY_DEPTH) {
+        core.checkCancelled(jobId)
+        var next = []
+        for (parent in level) {
+            for (dependency in parent["dependencies"]) {
+                var depVersion = installOneDependency(jobId, profileId, gameDir, provider, gameVersion, loader, profileLoader, dependency, visited, present, installed, skipped)
+                if (core.isNull(depVersion) == false) {
+                    next.append(depVersion)
+                }
+            }
+        }
+        level = next
+        depth = depth + 1
+    }
+}
+
+// withDependencies false installs only the requested file (mods only; other kinds never have dependencies here).
+method installContent(string jobId, string profileId, string provider, string projectId, string versionId, string kind, bool withDependencies, string world): map<string, object> {
+    var profile = core.requireProfile(profileId)
+    var gameDir = core.profileDir(profileId)
+    var folder = kindFolder(kind)
+    if (kind == "datapack") {
+        // Minecraft reads data packs from the world they belong to, not from the profile.
+        folder = "saves/" + world + "/datapacks"
+    }
+    var gameVersion = common.jstr(profile, "minecraftVersion")
+    var profileLoader = common.jstr(profile, "loader")
+    var loader = profileLoader
+    if (loader == "vanilla") {
+        loader = ""
+    }
+    var loaderFilter = contentLoaderFilter(kind, loader)
+    core.jobProgress(jobId, 0.05, "Lese Version")
+    var root = resolveContentRoot(provider, projectId, versionId, gameVersion, loaderFilter, profileLoader)
+
+    var installed = []
+    var skipped = []
+    var wantDependencies = hasRequiredDependencies(kind, withDependencies, root)
+    var present = []
+    if (wantDependencies) {
+        present = loadPresentProjects(jobId, provider, gameDir, skipped)
+    }
+
+    core.jobProgress(jobId, 0.2, "Lade " + root["name"])
+    var stored = installVersionFile(gameDir, folder, root, provider)
+    recordContentSource(profileId, kindFolder(kind), world, stored, root, provider)
+    installed.append({"projectId": root["projectId"], "versionId": root["id"], "fileName": stored, "folder": folder, "dependency": false})
+
+    if (wantDependencies) {
+        installDependencies(jobId, profileId, gameDir, provider, gameVersion, loader, profileLoader, root, present, installed, skipped)
+    }
+    return {"profileId": profileId, "installed": installed, "skipped": skipped}
+}
+
+define class PvInstallFileTask {
+    private string gameDir: get, set
+    private string folder: get, set
+    private map<string, object> version: get, set
+    private string provider: get, set
+
+    method run(): object {
+        return installVersionFile(gameDir, folder, version, provider)
+    }
+}

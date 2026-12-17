@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Generates every app-icon format the build scripts and electron-builder expect
+# Generates every app-icon format the packaging scripts expect
 # from a single source image.
 #
 # Source (first one found wins):
@@ -48,16 +48,16 @@ png() { magick "$MASTER" -resize "${1}x${1}" -depth 8 -strip "$2"; echo "  $2 ($
 
 echo "Generating..."
 
-mkdir -p packaging/linux packaging/macos packaging/windows ui/icons ui/electron ui/public
+mkdir -p packaging/linux packaging/macos packaging/windows public
 
-# --- Linux: .desktop / AppImage / .deb icon (build-linux.sh) ---
+# --- Linux: .desktop / AppImage / .deb / .rpm icon ---
 png 256 packaging/linux/voltlauncher.png
 
-# --- Windows: icon for the GraalVM native volt-launcher.exe (build-windows.bat) ---
+# --- Windows: icon for volt-launcher.exe ---
 magick "$MASTER" -define icon:auto-resize=256,128,64,48,32,16 packaging/windows/voltlauncher.ico
 echo "  packaging/windows/voltlauncher.ico"
 
-# --- macOS: .app bundle icon (build-macos.sh, referenced by Info.plist) ---
+# --- macOS: .app bundle icon (referenced by Info.plist) ---
 # ImageMagick has no ICNS write delegate on most Linux builds - it silently
 # writes a PNG under an .icns name - so the container is packed separately.
 ICNS_ARGS=()
@@ -68,18 +68,8 @@ done
 python3 scripts/make-icns.py packaging/macos/AppIcon.icns "${ICNS_ARGS[@]}"
 echo "  packaging/macos/AppIcon.icns"
 
-# --- electron-builder: embeds these into the packaged electron binary ---
-png 512 ui/icons/icon.png
-cp packaging/windows/voltlauncher.ico ui/icons/icon.ico
-echo "  ui/icons/icon.ico"
-cp packaging/macos/AppIcon.icns ui/icons/icon.icns
-echo "  ui/icons/icon.icns"
-
-# --- Runtime: BrowserWindow icon (Linux window + taskbar) ---
-png 256 ui/electron/icon.png
-
-# --- Browser tab / dev server ---
-magick "$MASTER" -define icon:auto-resize=64,48,32,16 ui/public/favicon.ico
-echo "  ui/public/favicon.ico"
+# --- WebView / dev server favicon ---
+magick "$MASTER" -define icon:auto-resize=64,48,32,16 public/favicon.ico
+echo "  public/favicon.ico"
 
 echo "Done."

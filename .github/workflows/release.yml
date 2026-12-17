@@ -1,13 +1,10 @@
-# Release workflow: runs on every tag push like v0.2.0 and publishes the installers as a GitHub release.
+# Release workflow: runs on every tag push like v0.3.0 and publishes the native installers
+# as a GitHub release together with latest.json and SHA256SUMS.txt.
 #
 # Jobs:
-#   check-version  the tag must match the version in app/package.json
-#   build          build.yml: backend for all targets and the installers of every platform
-#   release        collects the installers, writes SHA256SUMS.txt and creates or updates the GitHub release
-#
-# The release carries latest.json (app/scripts/make-manifest.mjs): that is what the launcher's updater reads
-# (https://github.com/ezTxmMC/volt-launcher/releases/latest/download/latest.json).
-# Launchers older than 0.1.2 still read the CDN: publish 0.1.2 there once with app/scripts/publish-cdn.mjs.
+#   check-version  verifies the tag matches project.nv
+#   build          build.yml: builds and packages all platforms
+#   release        generates latest.json + SHA256SUMS.txt and creates/updates the GitHub release
 
 name: Release
 
@@ -33,19 +30,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Compare tag with app/package.json
+      - name: Compare tag with project.nv
         run: |
           TAG="${GITHUB_REF_NAME#v}"
-          PKG=$(node -p "require('./app/package.json').version")
-          if [ "$TAG" != "$PKG" ]; then
-            echo "Tag $GITHUB_REF_NAME does not match app/package.json version $PKG. Bump the version first." >&2
+          PROJECT_VER="$(python3 scripts/set-version.py --get)"
+          if [ "$TAG" != "$PROJECT_VER" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match project.nv version $PROJECT_VER. Bump the version first." >&2
             exit 1
           fi
-          echo "Releasing $PKG"
+          echo "Releasing $PROJECT_VER"
 
   build:
     needs: check-version
     uses: ./.github/workflows/build.yml
+    with:
+      version: ${{ github.ref_name }}
 
   release:
     needs: build
@@ -61,10 +60,10 @@ jobs:
           path: assets
           merge-multiple: true
 
-      - name: Write the manifest and the checksums
+      - name: Write latest.json manifest and SHA256SUMS.txt
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          node app/scripts/make-manifest.mjs --dir assets --version "$VERSION" --out assets/latest.json
+          python3 scripts/make-manifest.py --dir assets --version "$VERSION" --out assets/latest.json
           (cd assets && sha256sum $(ls | grep -v '^latest.json$') > SHA256SUMS.txt)
           cat assets/SHA256SUMS.txt
 
@@ -80,5 +79,5 @@ jobs:
             gh release upload "$GITHUB_REF_NAME" assets/* --clobber
           else
             gh release create "$GITHUB_REF_NAME" assets/* \
-              --verify-tag --title "Volt Launcher $GITHUB_REF_NAME" --generate-notes "${PRERELEASE[@]}"
+              --verify-tag --title "VoltLauncher $GITHUB_REF_NAME" --generate-notes "${PRERELEASE[@]}"
           fi

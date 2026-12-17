@@ -1,0 +1,286 @@
+package providers
+
+import src/core
+import json
+import src/mods
+import os
+import path
+import time
+import src/providers/common
+import src/providers/clients
+
+// POST /api/profiles/:id/export {format: "mrpack" | "curseforge", name?, version?}
+//
+// Writes a shareable pack into <dataDir>/exports/. A Modrinth .mrpack lists the
+// enabled content files whose store entry names a Modrinth version and whose
+// hash matches that version's file; a CurseForge zip lists the files with a
+// CurseForge project and file id. Every other content file, the configuration
+// folders (config, defaultconfigs, kubejs, scripts, ...) and options.txt go into
+// overrides/. Data packs belong to a world and are not exported. Returns
+// 201 {path, fileName, referenced, bundled, notes}.
+
+private final EXPORT_FOLDERS = ["mods", "resourcepacks", "shaderpacks"]
+private final EXPORT_CONFIG_DIRS = ["config", "defaultconfigs", "kubejs", "scripts", "openloader", "global_packs", "patchouli_books"]
+private final EXPORT_CONFIG_FILES = ["options.txt"]
+
+// The enabled content files of the profile: {folder, fileName, sha1, size, source}.
+method exportContent(string profileId): array {
+    var out = []
+    for (folder in EXPORT_FOLDERS) {
+        var loc = mods.contentLoc(profileId, folder, "")
+        for (entry in mods.scanContent(loc)) {
+            if (entry["enabled"] == true) {
+                out.append({"folder": folder, "fileName": entry["fileName"], "sha1": entry["sha1"], "size": entry["size"], "source": entry["source"]})
+            }
+        }
+    }
+    return out
+}
+
+// The digits of a numeric id, as an integer (only called for isDigits text).
+method digitsValue(string text): integer {
+    integer total = 0
+    for (ch in text) {
+        total = total * 10 + (ord(ch) - 48)
+    }
+    return total
+}
+
+define class ExportVersionTask {
+    private string versionId: get, set
+
+    method run(): object {
+        return clients.mrVersionById(versionId)
+    }
+}
+
+// Modrinth loader key for mrpack dependencies, "" for loaders without one.
+method mrpackLoaderKey(string loader): string {
+    if (loader == "fabric") {
+        return "fabric-loader"
+    }
+    if (loader == "quilt") {
+        return "quilt-loader"
+    }
+    if (loader == "forge" || loader == "neoforge") {
+        return loader
+    }
+    return ""
+}
+
+// The CurseForge modLoaders entry id ("fabric-0.16.5"), "" for vanilla.
+method cfLoaderId(string loader, string loaderVersion): string {
+    if (loaderVersion == "" || loader == "vanilla") {
+        return ""
+    }
+    return loader + "-" + loaderVersion
+}
+
+method fetchExportVersion(string versionId): object {
+    var fetched = core.runTrapped(ExportVersionTask{versionId = versionId})
+    if (fetched.failed() == false && core.isMap(fetched.result())) {
+        return fetched.result()
+    }
+    return {}
+}
+
+method mrpackIndex(map<string, object> profile, array items, string name, string version): map<string, object> {
+    var refs = {}
+    var files = []
+    var infos = {}
+    for (item in items) {
+        var source = item["source"]
+        if (core.isMap(source) == false || common.jstr(source, "provider") != "modrinth" || common.jstr(source, "versionId") == "") {
+            continue
+        }
+        var versionId = common.jstr(source, "versionId")
+        if (infos.has(versionId) == false) {
+            infos[versionId] = fetchExportVersion(versionId)
+        }
+        var info = infos[versionId]
+        var rel = item["folder"] + "/" + item["fileName"]
+        if (common.jstr(info, "sha1") == item["sha1"] && common.jstr(info, "downloadUrl") != "") {
+            files.append({
+                "path": rel,
+                "hashes": {"sha1": common.jstr(info, "sha1"), "sha512": common.jstr(info, "sha512")},
+                "env": {"client": "required", "server": "required"},
+                "downloads": [common.jstr(info, "downloadUrl")],
+                "fileSize": info["size"]
+            })
+            refs[rel] = true
+        }
+    }
+    var deps = {"minecraft": common.jstr(profile, "minecraftVersion")}
+    var key = mrpackLoaderKey(common.jstr(profile, "loader"))
+    var loaderVersion = common.jstr(profile, "loaderVersion")
+    if (key != "" && loaderVersion != "") {
+        deps[key] = loaderVersion
+    }
+    var index = {
+        "formatVersion": 1,
+        "game": "minecraft",
+        "versionId": version,
+        "name": name,
+        "summary": "Exported from VoltLauncher",
+        "files": files,
+        "dependencies": deps
+    }
+    return {"name": "modrinth.index.json", "data": json.pretty(index) + "\n", "referenced": refs, "files": files.length()}
+}
+
+method cfPackIndex(map<string, object> profile, array items, string name, string version): map<string, object> {
+    var refs = {}
+    var cfFiles = []
+    for (item in items) {
+        var source = item["source"]
+        if (core.isMap(source) == false || common.jstr(source, "provider") != "curseforge") {
+            continue
+        }
+        var projectId = common.jstr(source, "projectId")
+        var fileId = common.jstr(source, "versionId")
+        if (common.isDigits(projectId) && common.isDigits(fileId)) {
+            cfFiles.append({"projectID": digitsValue(projectId), "fileID": digitsValue(fileId), "required": true})
+            refs[item["folder"] + "/" + item["fileName"]] = true
+        }
+    }
+    var modLoaders = []
+    var loaderId = cfLoaderId(common.jstr(profile, "loader"), common.jstr(profile, "loaderVersion"))
+    if (loaderId != "") {
+        modLoaders.append({"id": loaderId, "primary": true})
+    }
+    var manifest = {
+        "minecraft": {"version": common.jstr(profile, "minecraftVersion"), "modLoaders": modLoaders},
+        "manifestType": "minecraftModpack",
+        "manifestVersion": 1,
+        "name": name,
+        "version": version,
+        "author": "VoltLauncher",
+        "files": cfFiles,
+        "overrides": "overrides"
+    }
+    return {"name": "manifest.json", "data": json.pretty(manifest) + "\n", "referenced": refs, "files": cfFiles.length()}
+}
+
+// The index (mrpack) or manifest (CurseForge) of the profile's content, as
+// {"name": "modrinth.index.json" | "manifest.json", "data": json, "referenced": {rel: true}, "files": n}.
+method packIndex(string format, string profileId, map<string, object> profile, array items, string name, string version): map<string, object> {
+    if (format == "mrpack") {
+        return mrpackIndex(profile, items, name, version)
+    }
+    return cfPackIndex(profile, items, name, version)
+}
+
+// Builds the archive entries: the index, the bundled content files and the
+// configuration folders below overrides/.
+method exportEntries(string format, string profileId, map<string, object> profile, string name, string version): map<string, object> {
+    var gameDir = core.profileDir(profileId)
+    var items = exportContent(profileId)
+    var index = packIndex(format, profileId, profile, items, name, version)
+    var refs = index["referenced"]
+    var entries = [{"name": index["name"], "data": index["data"]}]
+    var bundled = 0
+    for (item in items) {
+        var rel = item["folder"] + "/" + item["fileName"]
+        if (refs.has(rel)) {
+            continue
+        }
+        entries.append({"name": "overrides/" + rel, "file": path.join(gameDir, rel)})
+        bundled = bundled + 1
+    }
+    for (dir in EXPORT_CONFIG_DIRS) {
+        var source = path.join(gameDir, dir)
+        if (os.isDir(source) == false) {
+            continue
+        }
+        var found = []
+        common.walkFiles(source, "", found)
+        for (rel in found) {
+            entries.append({"name": "overrides/" + dir + "/" + rel, "file": path.join(source, rel)})
+        }
+    }
+    for (fileName in EXPORT_CONFIG_FILES) {
+        var source = path.join(gameDir, fileName)
+        if (os.isFile(source)) {
+            entries.append({"name": "overrides/" + fileName, "file": source})
+        }
+    }
+    return {"entries": entries, "referenced": refs.length(), "bundled": bundled}
+}
+
+define class ExportTask {
+    private string target: get, set
+    private string profileId: get, set
+    private map<string, object> profile: get, set
+    private string format: get, set
+    private string name: get, set
+    private string version: get, set
+
+    method run(): object {
+        var built = exportEntries(format, profileId, profile, name, version)
+        var entries = common.zipWriteEntries(target, built["entries"])
+        var hostName = "Modrinth"
+        if (format == "curseforge") {
+            hostName = "CurseForge"
+        }
+        var notes = []
+        if (built["bundled"] > 0) {
+            notes.append(built["bundled"] + " file(s) are not on " + hostName + " and were bundled into overrides/ instead.")
+        }
+        return {
+            "path": target,
+            "fileName": path.basename(target),
+            "referenced": built["referenced"],
+            "bundled": built["bundled"],
+            "entries": entries,
+            "notes": notes
+        }
+    }
+}
+
+// POST /api/profiles/:id/export
+method exportProfile(string profileId, object body): map<string, object> {
+    var profile = core.requireProfile(profileId)
+    if (core.isMap(body) == false) {
+        core.badRequest("expected a JSON object {format: \"mrpack\" | \"curseforge\", name?, version?}")
+    }
+    var format = common.bodyText(body, "format").toLower()
+    if (format != "mrpack" && format != "curseforge") {
+        core.badRequest("'format' must be \"mrpack\" (Modrinth) or \"curseforge\"")
+    }
+    if (busyWith(profileId) != "") {
+        core.conflict("profile '" + profileId + "' is busy (" + busyWith(profileId) + ")")
+    }
+    var name = common.bodyText(body, "name")
+    if (name == "") {
+        name = common.jstr(profile, "name")
+    }
+    var version = common.bodyText(body, "version")
+    if (version == "") {
+        version = "1.0.0"
+    }
+    var ext = ".mrpack"
+    if (format == "curseforge") {
+        ext = ".zip"
+    }
+    var stem = safeStem(name)
+    var stamp = time.format(time.now(), "%Y%m%d-%H%M%S")
+    var exportsDir = core.ensureDir(path.join(core.dataDir(), "exports"))
+    var target = path.join(exportsDir, stem + "-" + stamp + ext)
+    var suffix = 1
+    while (os.exists(target)) {
+        target = path.join(exportsDir, stem + "-" + stamp + "-" + suffix + ext)
+        suffix = suffix + 1
+    }
+    var outcome = core.runTrapped(ExportTask{
+        target = target, profileId = profileId, profile = profile,
+        format = format, name = name, version = version
+    })
+    if (outcome.failed()) {
+        os.remove(target + ".tmp")
+        core.raise(outcome.error())
+    }
+    var result = outcome.result()
+    result.remove("entries")
+    core.logInfo("export: " + profileId + " -> " + target + " (" + result["referenced"] + " referenced, " + result["bundled"] + " bundled)")
+    return core.respond(201, result)
+}

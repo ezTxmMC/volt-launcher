@@ -1,0 +1,191 @@
+package syncpacks
+
+import src/core
+import src/providers
+
+// Latest-Mode Sync-Packs: instead of creating a separate profile for every new Minecraft
+// release, a "latest" pack manages a single profile that stays on the newest Minecraft
+// version with loader support and upgrades its resources automatically.
+
+private final LATEST_CANDIDATE_SCAN_LIMIT = 12
+
+define class LatestLoaderBuildTask {
+    private string loader: get, set
+    private string minecraftVersion: get, set
+
+    method run(): object {
+        return autoLoaderBuild(loader, minecraftVersion)
+    }
+}
+
+method latestVersionTypeMatches(string versionType, string channel): bool {
+    if (versionType == "release") {
+        return true
+    }
+    return versionType == "snapshot" && channel == "snapshots"
+}
+
+// Checks whether `loader` has a build for `minecraftVersion`.
+// Returns false on 422 ("no build yet"); re-raises transient upstream failures so
+// offline launches never accidentally downgrade to an older version.
+method latestLoaderAvailable(string loader, string minecraftVersion): bool {
+    if (loader == "vanilla") {
+        return true
+    }
+    var outcome = core.runTrapped(LatestLoaderBuildTask{loader = loader, minecraftVersion = minecraftVersion})
+    if (outcome.failed() == false) {
+        return true
+    }
+    var failure = core.decodeFailure(outcome.error())
+    if (failure["status"] == 422) {
+        return false
+    }
+    core.raise(outcome.error())
+    return false
+}
+
+// Picks the newest Minecraft version in `channel` ("release" | "snapshots") that has a
+// working `loader` build. Returns "" if none of the newest candidates match.
+method resolveLatestMinecraftVersion(string channel, string loader): string {
+    var manifest = autoManifest()
+    var entries = autoVersionEntries(manifest)
+    var checked = 0
+    for (entry in entries) {
+        var versionId = "" + core.getOr(entry, "id", "")
+        var versionType = "" + core.getOr(entry, "type", "")
+        if (versionId == "" || latestVersionTypeMatches(versionType, channel) == false) {
+            continue
+        }
+        checked = checked + 1
+        if (latestLoaderAvailable(loader, versionId)) {
+            return versionId
+        }
+        if (checked >= LATEST_CANDIDATE_SCAN_LIMIT) {
+            return ""
+        }
+    }
+    return ""
+}
+
+method latestUniqueProfileName(map<string, object> pack): string {
+    var base = "" + core.getOr(pack, "latestProfileName", "")
+    if (base.trim() == "") {
+        base = "" + core.getOr(pack, "name", "Latest")
+    }
+    base = base.trim()
+    if (base.length() > 64) {
+        base = base.substring(0, 64).trim()
+    }
+    if (autoNameTaken(base) == false) {
+        return base
+    }
+    var suffix = " (Latest)"
+    var stem = base
+    if (stem.length() + suffix.length() > 64) {
+        stem = stem.substring(0, 64 - suffix.length()).trim()
+    }
+    if (autoNameTaken(stem + suffix) == false) {
+        return stem + suffix
+    }
+    var counter = 2
+    while (counter < 100) {
+        var numbered = stem + " " + counter
+        if (numbered.length() > 64) {
+            numbered = numbered.substring(0, 64).trim()
+        }
+        if (autoNameTaken(numbered) == false) {
+            return numbered
+        }
+        counter = counter + 1
+    }
+    return core.newId()
+}
+
+// Creates the managed Latest profile if missing, or upgrades it in-place when a newer
+// Minecraft version (or updated loader setting) is available.
+method spEnsureLatestProfile(string jobId, map<string, object> pack): map<string, object> {
+    var packId = "" + pack["id"]
+    var loader = "" + core.getOr(pack, "latestLoader", "fabric")
+    var channel = "" + core.getOr(pack, "latestVersions", "release")
+    core.jobProgress(jobId, 0.02, "Prüfe neueste Minecraft-Version (" + loader + ")...")
+    var targetMc = resolveLatestMinecraftVersion(channel, loader)
+    if (targetMc == "") {
+        core.upstream("keine passende Minecraft-Version für " + loader + " gefunden")
+    }
+    var existingId = "" + core.getOr(pack, "latestProfileId", "")
+    if (existingId != "") {
+        var existing = core.findProfile(existingId)
+        if (core.isNull(existing) == false) {
+            return spUpgradeExistingLatestProfile(packId, existing, targetMc, loader)
+        }
+    }
+    return spCreateFreshLatestProfile(pack, targetMc, loader)
+}
+
+method spUpgradeExistingLatestProfile(string packId, map<string, object> existing, string targetMc, string loader): map<string, object> {
+    var profileId = "" + existing["id"]
+    var oldMc = "" + core.getOr(existing, "minecraftVersion", "")
+    var oldLoader = "" + core.getOr(existing, "loader", "vanilla")
+    var changed = (oldMc != targetMc || oldLoader != loader)
+    if (changed) {
+        core.patchProfile(profileId, {
+            "minecraftVersion": targetMc,
+            "loader": loader,
+            "loaderVersion": core.none()
+        })
+        core.logInfo("syncpacks: latest profile '" + existing["name"] + "' upgraded " + oldMc + "/" + oldLoader + " -> " + targetMc + "/" + loader)
+    }
+    var record = spRecordRead(profileId)
+    if (record["packs"].has(packId) == false) {
+        spLinkEmpty(profileId, packId)
+    }
+    return {"profileId": profileId, "created": false, "versionChanged": changed, "fromVersion": oldMc, "toVersion": targetMc}
+}
+
+method spCreateFreshLatestProfile(map<string, object> pack, string targetMc, string loader): map<string, object> {
+    var packId = "" + pack["id"]
+    var profileName = latestUniqueProfileName(pack)
+    var created = core.createProfile({
+        "name": profileName,
+        "minecraftVersion": targetMc,
+        "loader": loader,
+        "synced": ["options", "servers"]
+    })
+    var profileId = "" + created["id"]
+    packSetLatestProfile(packId, profileId)
+    spLinkEmpty(profileId, packId)
+    core.logInfo("syncpacks: created latest profile '" + profileName + "' (" + targetMc + " " + loader + ")")
+    return {"profileId": profileId, "created": true, "versionChanged": true, "fromVersion": "", "toVersion": targetMc}
+}
+
+define class SpSyncOneLatestTask {
+    private string jobId: get, set
+    private map<string, object> pack: get, set
+
+    method run(): object {
+        var ensured = spEnsureLatestProfile(jobId, pack)
+        var profileId = "" + ensured["profileId"]
+        if (providers.busyWith(profileId) != "" || core.isGameRunning(profileId)) {
+            return ensured
+        }
+        return spRefreshProfilePacksBusy(jobId, profileId, ensured["versionChanged"] == true, "" + pack["id"])
+    }
+}
+
+// Updates every Latest-Mode Sync-Pack (used by background & manual auto-checks).
+method spSyncAllLatestPacks(string jobId): integer {
+    var updatedCount = 0
+    for (pack in packAllLatest()) {
+        core.checkCancelled(jobId)
+        var outcome = core.runTrapped(SpSyncOneLatestTask{jobId = jobId, pack = pack})
+        if (outcome.failed()) {
+            if (core.isCancelFailure(outcome.error())) {
+                core.raiseCancelled()
+            }
+            core.logWarn("syncpacks: latest pack '" + pack["name"] + "' update failed: " + outcome.error())
+            continue
+        }
+        updatedCount = updatedCount + 1
+    }
+    return updatedCount
+}

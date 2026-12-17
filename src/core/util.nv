@@ -1,0 +1,204 @@
+package core
+
+import crypto
+import json
+import os
+import path
+import time
+import zlib
+
+// Small helpers shared by the core and the feature modules.
+
+// --- ids and time -------------------------------------------------------------
+
+// A 12 character lower case hex id (6 random bytes), as the contract wants
+// for profiles and jobs.
+method newId(): string {
+    return crypto.hex(crypto.random(6))
+}
+
+method isId(string text): bool {
+    if (text.length() != 12) {
+        return false
+    }
+    for (ch in text) {
+        if ("0123456789abcdef".contains(ch) == false) {
+            return false
+        }
+    }
+    return true
+}
+
+// ISO-8601 in UTC: 2026-10-10T12:00:00Z.
+method nowIso(): string {
+    return time.iso(time.now())
+}
+
+// --- JSON values -----------------------------------------------------------------
+
+// typeOf() answers "unknown" for null; these keep the checks readable.
+method isString(object value): bool {
+    return typeOf(value) == "string"
+}
+
+method isBool(object value): bool {
+    return typeOf(value) == "bool"
+}
+
+method isMap(object value): bool {
+    return typeOf(value) == "map"
+}
+
+method isArray(object value): bool {
+    return typeOf(value) == "array"
+}
+
+// An integer, or a float without a fractional part (JSON has one number type).
+method isWholeNumber(object value): bool {
+    if (typeOf(value) == "integer") {
+        return true
+    }
+    if (typeOf(value) == "float") {
+        integer truncated = value
+        return truncated == value
+    }
+    return false
+}
+
+method toInteger(object value): integer {
+    integer number = value
+    return number
+}
+
+// A deep copy of plain JSON data (maps, arrays, scalars). Values handed out of
+// a lock-guarded store are copies, so another thread never sees them change.
+method copyJson(object value): object {
+    return json.parse(json.stringify(value))
+}
+
+// The value of `key`, or `fallback` when the map lacks it. Plain entries[key]
+// aborts on a missing key.
+method getOr(map<string, object> entries, string key, object fallback): object {
+    if (entries.has(key)) {
+        return entries[key]
+    }
+    return fallback
+}
+
+// --- files --------------------------------------------------------------------------
+
+define class WriteTask {
+    private string target: get, set
+    private string content: get, set
+
+    method run(): object {
+        os.writeFile(target, content)
+        return true
+    }
+}
+
+// Writes `content` to `file` atomically (temporary file, then rename) and
+// returns "" on success or the error text. Never raises, so it may be called
+// while a lock is held.
+method writeFileAtomic(string file, string content): string {
+    var dir = path.dirname(file)
+    if (dir != "" && os.isDir(dir) == false) {
+        os.mkdir(dir)
+    }
+    var tempPath = file + ".tmp"
+    var outcome = runTrapped(WriteTask{target = tempPath, content = content})
+    if (outcome.failed()) {
+        return outcome.error()
+    }
+    if (os.rename(tempPath, file) == false) {
+        os.remove(tempPath)
+        return "cannot rename '" + tempPath + "' to '" + file + "'"
+    }
+    return ""
+}
+
+define class ReadJsonTask {
+    private string source: get, set
+
+    method run(): object {
+        var text = os.readFile(source)
+        if (json.isValid(text) == false) {
+            return raise("not valid JSON")
+        }
+        return json.parse(text)
+    }
+}
+
+// The parsed JSON content of `file`, or `fallback` when it is missing or
+// broken (a broken file is reported on stderr).
+method readJsonFile(string file, object fallback): object {
+    if (os.isFile(file) == false) {
+        return fallback
+    }
+    var outcome = runTrapped(ReadJsonTask{source = file})
+    if (outcome.failed()) {
+        logWarn("cannot read ${file}: ${outcome.error()} - using defaults")
+        return fallback
+    }
+    return outcome.result()
+}
+
+// --- raw deflate (RFC 1951, for ZIP entries and gzip bodies) ----------------
+
+// Inflates a raw deflate stream without a zlib header or Adler-32 trailer.
+// On failure returns "" and sets zlib.failed() (also readable via inflateRawFailed()).
+method inflateRaw(string data, integer limit): string {
+    // Platform: all C targets with the Novus zlib runtime (nv_inflate_raw, nv_zlib_err).
+    // Type/lifetime: borrows `$data` bytes via nv_bin, frees malloc'd `outBuf`, and transfers
+    // ownership of the NUL-terminated GC-allocated `result` buffer to Novus via nv_str_own.
+    c {
+        int len = 0;
+        const char *inBytes = nv_bin($data, &len);
+        long long lim = nv_as_int($limit);
+        size_t cap = lim > 0 ? (size_t)lim : 0;
+        unsigned char *outBuf = 0;
+        size_t outLen = 0;
+        nv_zlib_err = 0;
+        if (nv_inflate_raw((const unsigned char *)inBytes, (size_t)len, cap, &outBuf, &outLen, 0) != 0) {
+            free(outBuf);
+            nv_zlib_err = 1;
+            return nv_str("");
+        }
+        nv_check_text_length(outLen);
+        char *result = (char *)nv_alloc_atomic(outLen + 1);
+        if (outLen > 0) {
+            memcpy(result, outBuf, outLen);
+        }
+        result[outLen] = 0;
+        free(outBuf);
+        return nv_str_own(result, (int)outLen);
+    }
+}
+
+method inflateRawFailed(): bool {
+    return zlib.failed()
+}
+
+// --- detached child launcher for auxiliary windows (e.g. --logs-window) ------
+
+method spawnLogsWindow(string profileId): bool {
+    if (profileId == "" || os.env("VOLT_NO_LOGS_WINDOW") == "1") {
+        return false
+    }
+    var plat = os.platform()
+    if (plat == "linux" && os.env("DISPLAY") == "" && os.env("WAYLAND_DISPLAY") == "") {
+        return false
+    }
+    var exe = os.exePath()
+    if (exe == "" || os.isFile(exe) == false) {
+        return false
+    }
+    if (plat == "windows") {
+        var cmd = "start \"\" /B " + os.shellQuoteFor("windows", exe) + " --logs-window " + os.shellQuoteFor("windows", profileId) + " --data-dir " + os.shellQuoteFor("windows", dataDir())
+        os.exec(cmd)
+        return true
+    }
+    var cmd = "nohup " + os.shellQuote(exe) + " --logs-window " + os.shellQuote(profileId) + " --data-dir " + os.shellQuote(dataDir()) + " >/dev/null 2>&1 &"
+    os.exec(cmd)
+    return true
+}

@@ -1,0 +1,330 @@
+<?nv
+import web
+import src/ui/shared
+import src/ui/views
+import src/ui/pages
+
+// Root VoltLauncher Application shell:
+// - Auth Gate -> LoginView when no Microsoft account is signed in
+// - Isolated <TopHud> handles all live job progress & running game badges so background jobs
+//   NEVER cause full-page DOM morphs or freeze the main views!
+// - Zero blocking network or disk-scan calls on the GTK UI thread.
+
+ref string page = "home"
+ref string activeProfileId = ""
+ref string activeProjectKey = ""
+
+ref map<string, object> settings = {}
+ref map<string, object> session = {}
+ref array accounts = []
+ref bool isMaximized = false
+var prevRunningGames = 0
+
+method mount() {
+    shared.windowInitChrome()
+    isMaximized = shared.windowIsMaximized()
+    refreshCoreFast()
+    var initialPage = shared.strOf(settings, "startPage", "home")
+    if (initialPage == "home" || initialPage == "profiles" || initialPage == "discover" || initialPage == "packs" || initialPage == "news") {
+        page = initialPage
+    }
+    prevRunningGames = shared.liveGames().length()
+    shared.startUiLiveWatcher()
+    shared.triggerAsyncSkinRefresh()
+}
+
+method onBridge(string event, object data) {
+    if (event == "volt:live") {
+        var nextGames = shared.intOf(data, "games", shared.liveGames().length())
+        if (nextGames > prevRunningGames && shared.boolOf(settings, "closeOnLaunch", false)) {
+            shared.windowMinimize()
+        }
+        prevRunningGames = nextGames
+        return
+    }
+    if (event == "volt:skinReady") {
+        accounts = shared.cachedAccountsList()
+        return
+    }
+    if (event != "volt:async") {
+        return
+    }
+    var tag = shared.strOf(data, "tag", "")
+    if (tag == "app:switchAcc" || tag == "app:signOut") {
+        refreshAccounts()
+    }
+}
+
+method tick() {
+    shared.toastPrune()
+    shared.flushWindowStateIfDirty()
+    var currentMaximized = shared.windowIsMaximized()
+    if (currentMaximized != isMaximized) {
+        isMaximized = currentMaximized
+    }
+}
+
+method refreshCoreFast() {
+    var settingsResponse = shared.apiGet("/api/settings")
+    if (settingsResponse["ok"] && typeOf(settingsResponse["body"]) == "map") {
+        settings = settingsResponse["body"]
+        shared.setUiLanguage(shared.strOf(settings, "language", "de"))
+        shared.applyWindowAppearance(settings)
+    }
+    var sessionResponse = shared.apiGet("/api/accounts/session")
+    if (sessionResponse["ok"] && typeOf(sessionResponse["body"]) == "map") {
+        session = sessionResponse["body"]
+    }
+    accounts = shared.cachedAccountsList()
+}
+
+method refreshAccounts() {
+    var sessionResponse = shared.apiGet("/api/accounts/session")
+    if (sessionResponse["ok"] && typeOf(sessionResponse["body"]) == "map") {
+        session = sessionResponse["body"]
+    }
+    shared.triggerAsyncSkinRefresh()
+    accounts = shared.cachedAccountsList()
+}
+
+method isSignedIn(): bool {
+    return shared.boolOf(session, "authenticated", false)
+}
+
+method activeAccountName(): string {
+    return shared.strOf(session, "name", "")
+}
+
+method activeAccountSkin(): string {
+    var sessionAccountId = shared.strOf(session, "id", "")
+    for (account in accounts) {
+        if (shared.strOf(account, "id", "") == sessionAccountId) {
+            return shared.strOf(account, "skinDataUrl", "")
+        }
+    }
+    return ""
+}
+
+method activeQuickJoinLabel(): string {
+    return shared.strOf(settings, "quickJoinLabel", "address")
+}
+
+method isShowFps(): bool {
+    return shared.boolOf(settings, "showFps", false)
+}
+
+method isAuroraEnabled(): bool {
+    return shared.boolOf(settings, "auroraEnabled", true)
+}
+
+method isProfilesSection(): bool {
+    return page == "profiles" || page == "profile" || page == "saves"
+}
+
+method isDiscoverSection(): bool {
+    return page == "discover" || page == "project"
+}
+
+method isNeutralToast(string toastKind): bool {
+    return toastKind != "error" && toastKind != "warning" && toastKind != "success"
+}
+
+method navigatePage(string nextPage) {
+    page = nextPage
+}
+
+method openProfilePage(string profileId) {
+    activeProfileId = profileId
+    page = "profile"
+}
+
+method openSavesPage(string profileId) {
+    activeProfileId = profileId
+    page = "saves"
+}
+
+method openProjectPage(string projectKey) {
+    activeProjectKey = projectKey
+    page = "project"
+}
+
+method onSignedIn(string accountName) {
+    refreshAccounts()
+    page = "home"
+}
+
+method onAccountsChanged() {
+    refreshAccounts()
+}
+
+method onSettingsChanged() {
+    refreshCoreFast()
+}
+
+method switchAccount(string accountId) {
+    shared.asyncPost("app:switchAcc", "/api/accounts/" + shared.urlEncodeSeg(accountId) + "/select", {})
+}
+
+method signOutAll() {
+    shared.clearSkinCache()
+    shared.asyncPost("app:signOut", "/api/accounts/logout", {})
+}
+
+method winToggleMax() {
+    isMaximized = shared.windowToggleMaximize()
+    shared.saveWindowStateNow()
+}
+
+method dismissToast(integer toastId) {
+    shared.toastDismiss(toastId)
+}
+
+method tailwindTag(): string {
+    return "<style id=\"volt-tailwind\">" + shared.compiledTailwindCss() + "</style>"
+}
+?>
+<head>
+    <title>VoltLauncher</title>
+    {@html tailwindTag()}
+    {@html shared.clientHelperScript()}
+</head>
+<div class="h-full w-full overflow-hidden bg-bg text-fg antialiased">
+    {@html shared.appearanceStyleTag(settings)}
+
+    {#if isMaximized == false}
+        <div class="volt-resize-n" data-volt-resize="1"></div>
+        <div class="volt-resize-s" data-volt-resize="6"></div>
+        <div class="volt-resize-w" data-volt-resize="3"></div>
+        <div class="volt-resize-e" data-volt-resize="4"></div>
+        <div class="volt-resize-nw" data-volt-resize="0"></div>
+        <div class="volt-resize-ne" data-volt-resize="2"></div>
+        <div class="volt-resize-sw" data-volt-resize="5"></div>
+        <div class="volt-resize-se" data-volt-resize="7"></div>
+    {/if}
+
+    {#if isSignedIn() == false}
+        <LoginView @signedin="onSignedIn($value)" />
+    {:else}
+        <div class="relative flex h-full flex-col overflow-hidden bg-bg text-fg">
+            {#if isAuroraEnabled()}
+                <div aria-hidden="true" class="pointer-events-none fixed inset-0 z-0 overflow-hidden">
+                    <div class="volt-aurora-blob absolute -top-44 -left-20 h-[700px] w-[700px] rounded-full bg-[image:var(--aurora-primary)] blur-[120px]"></div>
+                    <div class="volt-aurora-blob absolute top-[35%] right-[-130px] h-[580px] w-[580px] rounded-full bg-[image:var(--aurora-secondary)] blur-[120px]" style="animation-delay: -2s"></div>
+                    <div class="volt-aurora-blob absolute bottom-[-80px] left-[28%] h-[480px] w-[480px] rounded-full bg-[image:var(--aurora-violet)] blur-[120px]" style="animation-delay: -4s"></div>
+                    <div class="volt-aurora-blob absolute top-[40%] left-[45%] h-[320px] w-[320px] rounded-full bg-[image:var(--aurora-accent)] blur-[120px]" style="animation-delay: -6s"></div>
+                </div>
+            {/if}
+
+            <TopHud
+                accountName={activeAccountName()}
+                accountSkin={activeAccountSkin()}
+                accounts={accounts}
+                maximized={isMaximized}
+                showFps={isShowFps()}
+                @nav="navigatePage($value)"
+                @openprofile="openProfilePage($value)"
+                @switchaccount="switchAccount($value)"
+                @signout="signOutAll"
+                @togglemax="winToggleMax"
+            />
+
+            <div class="relative z-10 flex min-h-0 flex-1 gap-2 px-2 pb-2">
+                <nav class="flex w-[92px] shrink-0 flex-col gap-1.5 py-2">
+                    <button type="button" @click='navigatePage("home")' class="flex flex-col items-center gap-1.5 rounded-xl border px-1 py-3 text-[11.5px] font-semibold transition-all" class:border-[var(--accent-border)]={page == "home"} class:bg-accent-soft={page == "home"} class:text-fg={page == "home"} class:border-transparent={page != "home"} class:text-muted={page != "home"}>
+                        <span class:text-accent={page == "home"}>{@html shared.iconSvg("gamepad", "size-5")}</span>
+                        <span>{shared.tr("rail.play")}</span>
+                    </button>
+                    <button type="button" @click='navigatePage("profiles")' class="flex flex-col items-center gap-1.5 rounded-xl border px-1 py-3 text-[11.5px] font-semibold transition-all" class:border-[var(--accent-border)]={isProfilesSection()} class:bg-accent-soft={isProfilesSection()} class:text-fg={isProfilesSection()} class:border-transparent={isProfilesSection() == false} class:text-muted={isProfilesSection() == false}>
+                        <span class:text-accent={isProfilesSection()}>{@html shared.iconSvg("layers", "size-5")}</span>
+                        <span>{shared.tr("rail.profiles")}</span>
+                    </button>
+                    <button type="button" @click='navigatePage("discover")' class="flex flex-col items-center gap-1.5 rounded-xl border px-1 py-3 text-[11.5px] font-semibold transition-all" class:border-[var(--accent-border)]={isDiscoverSection()} class:bg-accent-soft={isDiscoverSection()} class:text-fg={isDiscoverSection()} class:border-transparent={isDiscoverSection() == false} class:text-muted={isDiscoverSection() == false}>
+                        <span class:text-accent={isDiscoverSection()}>{@html shared.iconSvg("search", "size-5")}</span>
+                        <span>{shared.tr("rail.discover")}</span>
+                    </button>
+                    <button type="button" @click='navigatePage("packs")' class="flex flex-col items-center gap-1.5 rounded-xl border px-1 py-3 text-[11.5px] font-semibold transition-all" class:border-[var(--accent-border)]={page == "packs"} class:bg-accent-soft={page == "packs"} class:text-fg={page == "packs"} class:border-transparent={page != "packs"} class:text-muted={page != "packs"}>
+                        <span class:text-accent={page == "packs"}>{@html shared.iconSvg("package-plus", "size-5")}</span>
+                        <span>{shared.tr("rail.packs")}</span>
+                    </button>
+                    <button type="button" @click='navigatePage("skins")' class="flex flex-col items-center gap-1.5 rounded-xl border px-1 py-3 text-[11.5px] font-semibold transition-all" class:border-[var(--accent-border)]={page == "skins"} class:bg-accent-soft={page == "skins"} class:text-fg={page == "skins"} class:border-transparent={page != "skins"} class:text-muted={page != "skins"}>
+                        <span class:text-accent={page == "skins"}>{@html shared.iconSvg("user", "size-5")}</span>
+                        <span>{shared.tr("rail.character")}</span>
+                    </button>
+
+                    <div class="mt-auto flex flex-col gap-1.5">
+                        <button type="button" @click='navigatePage("news")' class="flex flex-col items-center gap-1.5 rounded-xl border px-1 py-3 text-[11.5px] font-semibold transition-all" class:border-[var(--accent-border)]={page == "news"} class:bg-accent-soft={page == "news"} class:text-fg={page == "news"} class:border-transparent={page != "news"} class:text-muted={page != "news"}>
+                            <span class:text-accent={page == "news"}>{@html shared.iconSvg("newspaper", "size-5")}</span>
+                            <span>{shared.tr("rail.news")}</span>
+                        </button>
+                        <button type="button" @click='navigatePage("settings")' class="flex flex-col items-center gap-1.5 rounded-xl border px-1 py-3 text-[11.5px] font-semibold transition-all" class:border-[var(--accent-border)]={page == "settings"} class:bg-accent-soft={page == "settings"} class:text-fg={page == "settings"} class:border-transparent={page != "settings"} class:text-muted={page != "settings"}>
+                            <span class:text-accent={page == "settings"}>{@html shared.iconSvg("settings", "size-5")}</span>
+                            <span>{shared.tr("rail.settings")}</span>
+                        </button>
+                    </div>
+                </nav>
+
+                <main id="volt-main-scroll" class="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto rounded-2xl border border-line bg-surface shadow-pop">
+                    {#if page == "home"}
+                        <HomeView accountName={activeAccountName()} accountSkinUrl={activeAccountSkin()} quickJoinLabel={activeQuickJoinLabel()} @nav="navigatePage($value)" @openprofile="openProfilePage($value)" @opensaves="openSavesPage($value)" />
+                    {:else if page == "profiles"}
+                        <ProfilesView @openprofile="openProfilePage($value)" @opensaves="openSavesPage($value)" />
+                    {:else if page == "profile"}
+                        <ProfileDetailView profileId={activeProfileId} @nav="navigatePage($value)" @opensaves="openSavesPage($value)" @openproject="openProjectPage($value)" />
+                    {:else if page == "saves"}
+                        <SavesView profileId={activeProfileId} @openprofile="openProfilePage($value)" />
+                    {:else if page == "discover"}
+                        <DiscoverView @openproject="openProjectPage($value)" />
+                    {:else if page == "project"}
+                        <ProjectDetailView projectKey={activeProjectKey} @nav="navigatePage($value)" />
+                    {:else if page == "packs"}
+                        <PacksView @openprofile="openProfilePage($value)" />
+                    {:else if page == "skins"}
+                        <SkinsView />
+                    {:else if page == "accounts"}
+                        <AccountsView @accountschanged="onAccountsChanged" />
+                    {:else if page == "news"}
+                        <NewsView />
+                    {:else if page == "settings"}
+                        <SettingsView @settingschanged="onSettingsChanged" />
+                    {/if}
+                </main>
+            </div>
+            <button
+                id="volt-scroll-top-btn"
+                type="button"
+                class="volt-scroll-top"
+                data-visible="false"
+                aria-label={shared.tr("news.scrollTop")}
+                title={shared.tr("news.scrollTop")}
+            >
+                {@html shared.iconSvg("arrow-up", "size-5")}
+            </button>
+        </div>
+    {/if}
+
+    {#if shared.allToasts().length() > 0}
+        <div class="fixed right-4 bottom-4 z-[100] grid w-[340px] max-w-[calc(100vw-2rem)] gap-2">
+            {#for toast in shared.allToasts()}
+                <?nv var toastKind = shared.strOf(toast, "kind", "info") ?>
+                <div
+                    class="volt-menu flex items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-[13px] font-medium shadow-pop backdrop-blur-md"
+                    class:border-danger/40={toastKind == "error"}
+                    class:bg-danger-soft={toastKind == "error"}
+                    class:text-danger-text={toastKind == "error"}
+                    class:border-warning/45={toastKind == "warning"}
+                    class:bg-warning-soft={toastKind == "warning"}
+                    class:text-warning={toastKind == "warning"}
+                    class:border-success/40={toastKind == "success"}
+                    class:bg-success-soft={toastKind == "success"}
+                    class:text-success={toastKind == "success"}
+                    class:border-[var(--accent-border)]={isNeutralToast(toastKind)}
+                    class:bg-surface-strong={isNeutralToast(toastKind)}
+                    class:text-fg={isNeutralToast(toastKind)}
+                >
+                    <span class="min-w-0 flex-1">{shared.strOf(toast, "message", "")}</span>
+                    <button type="button" @click='dismissToast(toast["id"])' aria-label={shared.tr("common.close")} class="opacity-70 hover:opacity-100">{@html shared.iconSvg("x", "size-3.5")}</button>
+                </div>
+            {/for}
+        </div>
+    {/if}
+</div>

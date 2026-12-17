@@ -1,0 +1,345 @@
+package shared
+
+import bridge
+import json
+import os
+import path
+import thread
+import web
+import src/core
+
+// Shared reactive UI state, disk-backed skin cache for instant startup,
+// background account/skin hydration, and native bridge service ("volt.*").
+
+var uiToastsList = []
+var uiNextToastId = 1
+var uiSelectedProfile = ""
+var uiDiscoverTarget = ""
+var uiProfileLogoCache = {}
+var uiStagedSkinName = ""
+var uiStagedSkinBase64 = ""
+var uiSwitchJobIds = {}
+var uiSwitchReports = {}
+
+// Instant startup cache (updated asynchronously by background thread so UI never blocks on Mojang HTTPS).
+var uiCacheLock = thread.mutex()
+var uiSkinCacheLoaded = false
+var uiCurrentSkinCache = {}
+var uiAccountsSkinCache = []
+var uiBgRefreshRunning = false
+
+method skinCacheFile(): string {
+    return path.join(core.dataDir(), "ui-skin-cache.json")
+}
+
+method ensureSkinCacheLoaded() {
+    if (uiSkinCacheLoaded) {
+        return
+    }
+    uiSkinCacheLoaded = true
+    var filePath = skinCacheFile()
+    if (os.isFile(filePath) == false) {
+        return
+    }
+    var raw = os.readFile(filePath)
+    var parsed = json.parseOr(raw, {})
+    if (typeOf(parsed) != "map") {
+        return
+    }
+    sync (uiCacheLock) {
+        if (parsed.has("skin") && typeOf(parsed["skin"]) == "map") {
+            uiCurrentSkinCache = parsed["skin"]
+        }
+        if (parsed.has("accounts") && typeOf(parsed["accounts"]) == "array") {
+            uiAccountsSkinCache = parsed["accounts"]
+        }
+    }
+}
+
+method cachedCurrentSkin(): map<string, object> {
+    ensureSkinCacheLoaded()
+    var out = {}
+    sync (uiCacheLock) {
+        out = uiCurrentSkinCache
+    }
+    return out
+}
+
+method cachedAccountsList(): array {
+    ensureSkinCacheLoaded()
+    var out = []
+    sync (uiCacheLock) {
+        out = uiAccountsSkinCache
+    }
+    return out
+}
+
+method saveSkinCacheDisk(map<string, object> skinData, array accounts) {
+    var payload = json.stringify({"skin": skinData, "accounts": accounts})
+    os.writeFile(skinCacheFile(), payload)
+}
+
+method bgRefreshAccountsAndSkin() {
+    var sres = apiGet("/api/accounts/skin")
+    var ares = apiGet("/api/accounts")
+    var newSkin = {}
+    var newAccs = []
+    if (sres["ok"] && typeOf(sres["body"]) == "map") {
+        newSkin = sres["body"]
+    }
+    if (ares["ok"] && typeOf(ares["body"]) == "map") {
+        newAccs = arrOf(ares["body"], "accounts")
+    }
+    sync (uiCacheLock) {
+        if (newSkin.has("name")) {
+            uiCurrentSkinCache = newSkin
+        }
+        if (newAccs.length() > 0) {
+            uiAccountsSkinCache = newAccs
+        }
+        uiBgRefreshRunning = false
+    }
+    if (newSkin.has("name") || newAccs.length() > 0) {
+        saveSkinCacheDisk(cachedCurrentSkin(), cachedAccountsList())
+        bridge.emit("volt:skinReady", {"ok": true})
+    }
+}
+
+method triggerAsyncSkinRefresh() {
+    var shouldStart = false
+    sync (uiCacheLock) {
+        if (uiBgRefreshRunning == false) {
+            uiBgRefreshRunning = true
+            shouldStart = true
+        }
+    }
+    if (shouldStart) {
+        thread bgRefreshAccountsAndSkin()
+    }
+}
+
+method clearSkinCache() {
+    sync (uiCacheLock) {
+        uiCurrentSkinCache = {}
+        uiAccountsSkinCache = []
+    }
+    var filePath = skinCacheFile()
+    if (os.isFile(filePath)) {
+        os.remove(filePath)
+    }
+}
+
+// --- Toasts & selection state ------------------------------------------------
+
+method toastAdd(string kind, string message) {
+    if (message == "") {
+        return
+    }
+    var id = uiNextToastId
+    uiNextToastId = uiNextToastId + 1
+    uiToastsList.append({
+        "id": id,
+        "kind": kind,
+        "message": message,
+        "at": os.time()
+    })
+    if (uiToastsList.length() > 5) {
+        var trimmed = []
+        var i = uiToastsList.length() - 5
+        while (i < uiToastsList.length()) {
+            trimmed.append(uiToastsList[i])
+            i = i + 1
+        }
+        uiToastsList = trimmed
+    }
+}
+
+method toastDismiss(integer id) {
+    var kept = []
+    for (toast in uiToastsList) {
+        if (toast["id"] != id) {
+            kept.append(toast)
+        }
+    }
+    uiToastsList = kept
+}
+
+method toastPrune() {
+    var now = os.time()
+    var kept = []
+    for (toast in uiToastsList) {
+        var kind = strOf(toast, "kind", "")
+        var ttl = 6
+        if (kind == "warning" || kind == "error") {
+            ttl = 10
+        }
+        if (now - toast["at"] < ttl) {
+            kept.append(toast)
+        }
+    }
+    uiToastsList = kept
+}
+
+method allToasts(): array {
+    return uiToastsList
+}
+
+method selectedProfileId(): string {
+    return uiSelectedProfile
+}
+
+method setSelectedProfileId(string id) {
+    uiSelectedProfile = id
+}
+
+method discoverTargetId(): string {
+    return uiDiscoverTarget
+}
+
+method setDiscoverTargetId(string id) {
+    uiDiscoverTarget = id
+}
+
+method stagedSkinName(): string {
+    return uiStagedSkinName
+}
+
+method stagedSkinBase64(): string {
+    return uiStagedSkinBase64
+}
+
+method clearStagedSkin() {
+    uiStagedSkinName = ""
+    uiStagedSkinBase64 = ""
+}
+
+method getSwitchJobId(string profileId): string {
+    if (uiSwitchJobIds.has(profileId)) {
+        return "" + uiSwitchJobIds[profileId]
+    }
+    return ""
+}
+
+method setSwitchJobId(string profileId, string jobId) {
+    if (jobId == "") {
+        if (uiSwitchJobIds.has(profileId)) {
+            uiSwitchJobIds.remove(profileId)
+        }
+        return
+    }
+    uiSwitchJobIds[profileId] = jobId
+}
+
+method getSwitchReport(string profileId): map<string, object> {
+    if (uiSwitchReports.has(profileId) && typeOf(uiSwitchReports[profileId]) == "map") {
+        return uiSwitchReports[profileId]
+    }
+    return {}
+}
+
+method setSwitchReport(string profileId, map<string, object> report) {
+    uiSwitchReports[profileId] = report
+}
+
+method clearSwitchReport(string profileId) {
+    if (uiSwitchReports.has(profileId)) {
+        uiSwitchReports.remove(profileId)
+    }
+}
+
+// Cached profile logo data URL (thread-safe read; triggers async prefetch if missing).
+method profileLogoInfo(string profileId): map<string, object> {
+    var out = {}
+    sync (logoLock) {
+        if (uiProfileLogoCache.has(profileId)) {
+            out = uiProfileLogoCache[profileId]
+        }
+    }
+    if (out.has("dataUrl") == false) {
+        prefetchProfileLogo(profileId)
+    }
+    return out
+}
+
+method invalidateProfileLogo(string profileId) {
+    sync (logoLock) {
+        if (uiProfileLogoCache.has(profileId)) {
+            uiProfileLogoCache.remove(profileId)
+        }
+    }
+}
+
+method bgLoadScreenshot(string profileId, string fileName, string reqId) {
+    var endpoint = "/api/profiles/" + urlEncodeSeg(profileId) + "/screenshots/" + urlEncodeSeg(fileName) + "/image"
+    var response = apiGet(endpoint)
+    if (boolOf(response, "ok", false) && typeOf(response["body"]) == "map") {
+        bridge.emit("volt:shotData", {
+            "reqId": reqId,
+            "ok": true,
+            "dataUrl": strOf(response["body"], "dataUrl", "")
+        })
+        return
+    }
+    bridge.emit("volt:shotData", {
+        "reqId": reqId,
+        "ok": false,
+        "error": strOf(response, "error", "Failed to load screenshot")
+    })
+}
+
+define class VoltBridgeService {
+    method openUrl(string url): bool {
+        return openExternalUrl(url)
+    }
+
+    method openPath(string dirPath): bool {
+        return openFolderPath(dirPath)
+    }
+
+    method stageSkinUpload(string name, string base64Data): map<string, object> {
+        uiStagedSkinName = name
+        uiStagedSkinBase64 = base64Data
+        return {"ok": true, "name": name}
+    }
+
+    method requestScreenshot(string profileId, string fileName, string reqId): map<string, object> {
+        thread bgLoadScreenshot(profileId, fileName, reqId)
+        return {"queued": true}
+    }
+
+    method dragWindow(): bool {
+        return windowBeginDrag()
+    }
+
+    method resizeWindow(integer edge): bool {
+        return windowBeginResize(edge)
+    }
+
+    method toggleMaximize(): bool {
+        var res = windowToggleMaximize()
+        saveWindowStateNow()
+        return res
+    }
+
+    method isMaximized(): bool {
+        return windowIsMaximized()
+    }
+
+    method minimize(): bool {
+        return web.minimize()
+    }
+
+    method maximize(): bool {
+        var res = windowToggleMaximize()
+        saveWindowStateNow()
+        return res
+    }
+
+    method close(): bool {
+        return web.closeWindow()
+    }
+}
+
+method registerUiBridge() {
+    bridge.expose("volt", VoltBridgeService())
+}

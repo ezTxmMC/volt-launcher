@@ -1,0 +1,529 @@
+package syncpacks
+
+import os
+import path
+import src/core
+import src/launch
+import src/mods
+import src/providers
+import src/providers/common
+import src/providers/clients
+
+// Parallel Sync-Pack resource update & availability checker:
+// - Runs automatically before every profile launch (via launch.LaunchPrepareHook) for
+//   profiles with linked Sync-Packs or managed by a Latest-Mode Sync-Pack.
+// - Also powers `POST /api/syncpacks/:id/sync` so existing mods, resourcepacks, and
+//   shaders are updated in-place AND previously unavailable resources are installed as
+//   soon as compatible builds appear.
+
+define class SpFixtureVersionTask {
+    private string dir: get, set
+    private string projectId: get, set
+
+    method run(): object {
+        return spFixtureLatestVersion(dir, projectId)
+    }
+}
+
+// Test fixture lookup: installs.json entry -> normalized ProjectVersion shape (or null).
+method spFixtureLatestVersion(string dir, string projectId): object {
+    var table = core.readJsonFile(path.join(dir, "installs.json"), {})
+    if (core.isMap(table) == false || table.has(projectId) == false || core.isMap(table[projectId]) == false) {
+        return core.none()
+    }
+    var spec = table[projectId]
+    var versionId = "" + core.getOr(spec, "versionId", "fixture")
+    var fileName = "" + core.getOr(spec, "fileName", projectId + ".jar")
+    var content = "" + core.getOr(spec, "content", "x")
+    return {
+        "id": versionId,
+        "projectId": projectId,
+        "versionNumber": "" + core.getOr(spec, "versionNumber", versionId),
+        "name": "" + core.getOr(spec, "name", projectId),
+        "fileName": fileName,
+        "downloadUrl": "fixture://" + projectId,
+        "sha1": mods.sha1Hex(content),
+        "md5": "",
+        "sha512": "",
+        "fixtureContent": content,
+        "fixtureSpec": spec
+    }
+}
+
+define class SpResolveEntryTask {
+    private string provider: get, set
+    private string projectId: get, set
+    private string kind: get, set
+    private string gameVersion: get, set
+    private string profileLoader: get, set
+
+    method run(): object {
+        var dir = spFixtureDir()
+        if (dir != "") {
+            return spFixtureLatestVersion(dir, projectId)
+        }
+        var loader = profileLoader
+        if (loader == "vanilla") {
+            loader = ""
+        }
+        var loaderFilter = providers.contentLoaderFilter(kind, loader)
+        var versions = providers.contentVersions(provider, projectId, gameVersion, loaderFilter)
+        var best = providers.pickBestBuild(versions)
+        if (core.isNull(best) && kind == "mod" && loader == "quilt") {
+            best = providers.pickBestBuild(providers.contentVersions(provider, projectId, gameVersion, "fabric"))
+        }
+        return best
+    }
+}
+
+// Resolves the newest compatible build for each check item in parallel.
+// Returns {"results": {key -> version|null}, "errors": {key -> errorMsg}}.
+method spResolveEntriesParallel(string jobId, string gameVersion, string profileLoader, array checks): map<string, object> {
+    var results = {}
+    var errors = {}
+    if (checks.length() == 0) {
+        return {"results": results, "errors": errors}
+    }
+    var tasks = []
+    for (item in checks) {
+        tasks.append(SpResolveEntryTask{
+            provider = "" + item["provider"],
+            projectId = "" + item["projectId"],
+            kind = "" + item["kind"],
+            gameVersion = gameVersion,
+            profileLoader = profileLoader
+        })
+    }
+    var outcomes = common.runParallel(tasks, common.PV_MAX_PARALLEL, jobId)
+    var i = 0
+    while (i < checks.length()) {
+        var key = "" + checks[i]["key"]
+        var outcome = outcomes[i]
+        i = i + 1
+        if (outcome.failed()) {
+            if (core.isCancelFailure(outcome.error())) {
+                core.raiseCancelled()
+            }
+            errors[key] = common.failureMessage(outcome.error())
+            continue
+        }
+        results[key] = outcome.result()
+    }
+    return {"results": results, "errors": errors}
+}
+
+method spFindTrackedFile(array files, string projectId, string kind): object {
+    for (file in files) {
+        if (core.isMap(file) && "" + core.getOr(file, "projectId", "") == projectId && "" + core.getOr(file, "kind", "") == kind) {
+            return file
+        }
+    }
+    return core.none()
+}
+
+method spTrackedVersionId(string profileId, string folder, string sha1): string {
+    if (sha1 == "") {
+        return ""
+    }
+    var store = mods.loadStore(mods.contentLoc(profileId, folder, ""))
+    if (store.has(sha1) && core.isMap(store[sha1])) {
+        var source = core.getOr(store[sha1], "source", core.none())
+        if (core.isMap(source)) {
+            return "" + core.getOr(source, "versionId", "")
+        }
+    }
+    return ""
+}
+
+method spDownloadReplacementTemp(string dir, string provider, map<string, object> version): string {
+    var tempPath = path.join(dir, ".volt-sp-" + core.newId() + ".tmp")
+    if (version.has("fixtureContent")) {
+        os.writeFile(tempPath, "" + version["fixtureContent"])
+        return tempPath
+    }
+    var downloadUrl = common.jstr(version, "downloadUrl")
+    if (downloadUrl == "") {
+        core.upstream("third-party download disabled for " + common.jstr(version, "name"))
+    }
+    var headers = {}
+    if (provider == "modrinth") {
+        headers = clients.mrHeaders()
+    }
+    var hashes = common.hashMap(common.jstr(version, "sha1"), common.jstr(version, "md5"), "", common.jstr(version, "sha512"))
+    var outcome = core.runTrapped(SpDownloadFileTask{url = downloadUrl, target = tempPath, hashes = hashes, headers = headers})
+    if (outcome.failed()) {
+        if (os.exists(tempPath)) {
+            os.remove(tempPath)
+        }
+        core.raise(outcome.error())
+    }
+    return tempPath
+}
+
+define class SpDownloadFileTask {
+    private string url: get, set
+    private string target: get, set
+    private map<string, string> hashes: get, set
+    private map<string, string> headers: get, set
+
+    method run(): object {
+        common.downloadFile(url, target, hashes, headers)
+        return true
+    }
+}
+
+method spReplaceTrackedFile(string profileId, map<string, object> tracked, map<string, object> version, string provider): string {
+    var folder = "" + tracked["folder"]
+    var dir = core.ensureDir(path.join(core.profileDir(profileId), folder))
+    var oldBase = spBaseName("" + tracked["fileName"])
+    var oldEnabledPath = path.join(dir, oldBase)
+    var oldDisabledPath = path.join(dir, oldBase + ".disabled")
+    var wasDisabled = os.isFile(oldEnabledPath) == false && os.isFile(oldDisabledPath)
+    var rawName = common.jstr(version, "fileName")
+    if (rawName == "") {
+        rawName = common.jstr(version, "id") + mods.contentExtension(folder)
+    }
+    var newBase = providers.safeFileName(rawName)
+    var targetName = newBase
+    if (wasDisabled) {
+        targetName = newBase + ".disabled"
+    }
+    var tempPath = spDownloadReplacementTemp(dir, provider, version)
+    var oldPath = oldEnabledPath
+    if (wasDisabled) {
+        oldPath = oldDisabledPath
+    }
+    var backup = ""
+    if (os.isFile(oldPath)) {
+        backup = mods.backupPath(dir, path.basename(oldPath))
+        if (os.rename(oldPath, backup) == false) {
+            os.remove(tempPath)
+            core.internal("cannot back up '" + path.basename(oldPath) + "'")
+        }
+    }
+    var targetPath = path.join(dir, targetName)
+    if (os.exists(targetPath)) {
+        os.rename(targetPath, mods.backupPath(dir, targetName))
+    }
+    if (os.rename(tempPath, targetPath) == false) {
+        if (backup != "" && os.exists(backup)) {
+            os.rename(backup, oldPath)
+        }
+        os.remove(tempPath)
+        core.internal("cannot install '" + targetName + "'")
+    }
+    spRecordReplacedMetadata(profileId, folder, tracked, targetName, newBase, targetPath, version, provider)
+    return newBase
+}
+
+method spRecordReplacedMetadata(string profileId, string folder, map<string, object> tracked, string targetName, string newBase, string targetPath, map<string, object> version, string provider) {
+    var oldSha = ("" + core.getOr(tracked, "sha1", "")).toLower()
+    var gotSha = mods.sha1Hex(os.readFile(targetPath)).toLower()
+    var loc = mods.contentLoc(profileId, folder, "")
+    var source = {
+        "provider": provider,
+        "projectId": common.jstr(version, "projectId"),
+        "versionId": common.jstr(version, "id"),
+        "versionNumber": common.jstr(version, "versionNumber"),
+        "name": common.jstr(version, "name")
+    }
+    var removes = []
+    if (oldSha != "" && oldSha != gotSha && mods.otherFileHasSha(loc, targetName, oldSha) == false) {
+        removes.append(oldSha)
+    }
+    mods.changeStore(loc, [{"sha1": gotSha, "fileName": targetName, "source": source, "update": core.none()}], removes)
+    tracked["fileName"] = newBase
+    tracked["sha1"] = gotSha
+}
+
+// Moves an incompatible tracked mod out of mods/ into .volt-backup during a Latest-Mode
+// MC version upgrade so Minecraft starts cleanly; it stays eligible to auto-install once updated.
+method spRetireIncompatibleMod(string profileId, map<string, object> state, map<string, object> tracked, string reason) {
+    var folder = "" + tracked["folder"]
+    var dir = path.join(core.profileDir(profileId), folder)
+    var base = spBaseName("" + tracked["fileName"])
+    for (candidateName in [base, base + ".disabled"]) {
+        var full = path.join(dir, candidateName)
+        if (os.isFile(full)) {
+            os.rename(full, mods.backupPath(dir, candidateName))
+        }
+    }
+    var kept = []
+    for (item in state["files"]) {
+        if ("" + item["projectId"] == "" + tracked["projectId"] && "" + item["kind"] == "" + tracked["kind"]) {
+            continue
+        }
+        kept.append(item)
+    }
+    state["files"] = kept
+    state["failed"].append({
+        "projectId": "" + tracked["projectId"],
+        "name": "" + core.getOr(tracked, "name", tracked["projectId"]),
+        "kind": "" + tracked["kind"],
+        "reason": reason
+    })
+}
+
+define class SpInstallSpecificTask {
+    private string jobId: get, set
+    private string profileId: get, set
+    private string provider: get, set
+    private string projectId: get, set
+    private string versionId: get, set
+    private string kind: get, set
+
+    method run(): object {
+        var dir = spFixtureDir()
+        if (dir != "") {
+            return spFixtureInstall(dir, profileId, provider, projectId, kind)
+        }
+        return providers.installContent(jobId, profileId, provider, projectId, versionId, kind, true, "")
+    }
+}
+
+define class SpReplaceTrackedTask {
+    private string profileId: get, set
+    private map<string, object> tracked: get, set
+    private map<string, object> version: get, set
+    private string provider: get, set
+
+    method run(): object {
+        return spReplaceTrackedFile(profileId, tracked, version, provider)
+    }
+}
+
+method spCollectChecksForPack(map<string, object> pack, map<string, object> state, bool vanilla): array {
+    var checks = []
+    for (entry in pack["entries"]) {
+        var projectId = "" + entry["projectId"]
+        var kind = "" + entry["kind"]
+        if (spRefsHave(state["declined"], projectId, kind)) {
+            continue
+        }
+        if (kind == "mod" && vanilla) {
+            continue
+        }
+        checks.append({
+            "key": projectId + "|" + kind,
+            "provider": "" + entry["provider"],
+            "projectId": projectId,
+            "kind": kind,
+            "name": "" + entry["name"]
+        })
+    }
+    return checks
+}
+
+method spRefreshTrackedEntry(string profileId, map<string, object> state, map<string, object> entry, map<string, object> tracked, object candidate, string lookupErr, bool versionChanged, string gameVersion, map<string, object> context) {
+    var name = "" + entry["name"]
+    var kind = "" + entry["kind"]
+    var provider = "" + entry["provider"]
+    if (lookupErr != "") {
+        return
+    }
+    if (core.isNull(candidate) || core.isMap(candidate) == false) {
+        if (versionChanged && kind == "mod") {
+            var reason = "Noch kein Build für Minecraft " + gameVersion + " verfügbar"
+            spRetireIncompatibleMod(profileId, state, tracked, reason)
+            context["retired"].append(name)
+        }
+        return
+    }
+    var curSha = ("" + core.getOr(tracked, "sha1", "")).toLower()
+    var curVerId = spTrackedVersionId(profileId, "" + tracked["folder"], curSha)
+    var newVerId = common.jstr(candidate, "id")
+    var newSha = common.jstr(candidate, "sha1").toLower()
+    if ((newVerId != "" && newVerId == curVerId) || (newSha != "" && newSha == curSha)) {
+        return
+    }
+    var replaced = core.runTrapped(SpReplaceTrackedTask{
+        profileId = profileId, tracked = tracked, version = candidate, provider = provider
+    })
+    if (replaced.failed()) {
+        core.logWarn("syncpacks: update of " + name + " in " + profileId + " failed: " + replaced.error())
+        return
+    }
+    context["updated"].append(name)
+    core.logInfo("syncpacks: updated " + name + " -> " + common.jstr(candidate, "versionNumber") + " in " + profileId)
+}
+
+method spRefreshMissingEntry(string jobId, string profileId, map<string, object> state, map<string, object> entry, object candidate, string lookupErr, bool vanilla, string gameVersion, map<string, object> context) {
+    var projectId = "" + entry["projectId"]
+    var kind = "" + entry["kind"]
+    var name = "" + entry["name"]
+    var provider = "" + entry["provider"]
+    var folder = packKindFolder(kind)
+    if (kind == "mod" && vanilla) {
+        state["failed"].append({"projectId": projectId, "name": name, "kind": kind, "reason": "this profile has no mod loader"})
+        return
+    }
+    var presence = spCheckProfileHasProject(profileId, folder, provider, projectId, context["ownedCache"], context["identified"], context["lookupFailed"], context["skipped"])
+    if (presence == "present") {
+        spRefsAdd(state["overridden"], projectId, name, kind)
+        return
+    }
+    if (presence == "failed") {
+        state["failed"].append({"projectId": projectId, "name": name, "kind": kind, "reason": "the files of this profile could not be checked"})
+        return
+    }
+    if (lookupErr != "") {
+        state["failed"].append({"projectId": projectId, "name": name, "kind": kind, "reason": lookupErr})
+        return
+    }
+    if (core.isNull(candidate) || core.isMap(candidate) == false) {
+        state["failed"].append({"projectId": projectId, "name": name, "kind": kind, "reason": "Kein Build für Minecraft " + gameVersion + " verfügbar"})
+        return
+    }
+    var outcome = core.runTrapped(SpInstallSpecificTask{
+        jobId = jobId, profileId = profileId, provider = provider,
+        projectId = projectId, versionId = common.jstr(candidate, "id"), kind = kind
+    })
+    if (outcome.failed()) {
+        if (core.isCancelFailure(outcome.error())) {
+            core.raiseCancelled()
+        }
+        var why = "" + core.decodeFailure(outcome.error())["message"]
+        state["failed"].append({"projectId": projectId, "name": name, "kind": kind, "reason": why})
+        return
+    }
+    spRecordInstalledRows(profileId, state, entry, outcome.result(), context["ownedCache"], context["skipped"])
+    context["installed"].append(name)
+    core.logInfo("syncpacks: installed newly available " + name + " in " + profileId)
+}
+
+method spRefreshOnePackOnProfile(string jobId, string profileId, map<string, object> profile, map<string, object> record, map<string, object> pack, bool versionChanged, map<string, object> summary) {
+    var packId = "" + pack["id"]
+    var state = spStateOf(record, packId)
+    var entries = pack["entries"]
+    var gameVersion = "" + core.getOr(profile, "minecraftVersion", "")
+    var loader = "" + core.getOr(profile, "loader", "vanilla")
+    var vanilla = loader == "vanilla"
+    state["failed"] = []
+    var removed = spPruneRemovedEntries(profileId, state, entries)
+    for (item in removed) {
+        summary["removed"].append(item)
+    }
+    var checks = spCollectChecksForPack(pack, state, vanilla)
+    core.jobProgress(jobId, 0.04, "Prüfe Sync-Pack " + pack["name"] + " (" + checks.length() + " Ressourcen)...")
+    var resolved = spResolveEntriesParallel(jobId, gameVersion, loader, checks)
+    var results = resolved["results"]
+    var errors = resolved["errors"]
+    var context = {
+        "ownedCache": {}, "identified": {}, "lookupFailed": {},
+        "installed": summary["installed"], "updated": summary["updated"],
+        "retired": summary["retired"], "skipped": []
+    }
+    for (entry in entries) {
+        core.checkCancelled(jobId)
+        var projectId = "" + entry["projectId"]
+        var kind = "" + entry["kind"]
+        if (spRefsHave(state["declined"], projectId, kind)) {
+            continue
+        }
+        var key = projectId + "|" + kind
+        var candidate = core.none()
+        if (results.has(key)) {
+            candidate = results[key]
+        }
+        var lookupErr = ""
+        if (errors.has(key)) {
+            lookupErr = "" + errors[key]
+        }
+        var tracked = spFindTrackedFile(state["files"], projectId, kind)
+        if (core.isNull(tracked) == false) {
+            spRefreshTrackedEntry(profileId, state, entry, tracked, candidate, lookupErr, versionChanged, gameVersion, context)
+            continue
+        }
+        spRefreshMissingEntry(jobId, profileId, state, entry, candidate, lookupErr, vanilla, gameVersion, context)
+    }
+    spPruneOverridden(profileId, state, context["ownedCache"], context["identified"])
+}
+
+// Updates all linked Sync-Packs (or only `filterPackId`) on `profileId`: checks for newer
+// builds of installed resources AND installs resources that are newly available.
+method spRefreshProfilePacks(string jobId, string profileId, bool versionChanged, string filterPackId): map<string, object> {
+    var profile = core.requireProfile(profileId)
+    spReconcile(profileId)
+    var record = spRecordRead(profileId)
+    var summary = {"profileId": profileId, "updated": [], "installed": [], "retired": [], "removed": []}
+    for (packId in record["packs"]) {
+        if (filterPackId != "" && packId != filterPackId) {
+            continue
+        }
+        var pack = packFind(packId)
+        if (core.isNull(pack)) {
+            continue
+        }
+        spRefreshOnePackOnProfile(jobId, profileId, profile, record, pack, versionChanged, summary)
+    }
+    spRecordWrite(profileId, record)
+    core.logInfo("syncpacks: refresh for '" + profile["name"] + "': "
+        + summary["updated"].length() + " updated, " + summary["installed"].length() + " installed, "
+        + summary["retired"].length() + " waiting for build, " + summary["removed"].length() + " removed")
+    return summary
+}
+
+define class SpRefreshPacksTask {
+    private string jobId: get, set
+    private string profileId: get, set
+    private bool versionChanged: get, set
+    private string filterPackId: get, set
+
+    method run(): object {
+        return spRefreshProfilePacks(jobId, profileId, versionChanged, filterPackId)
+    }
+}
+
+method spRefreshProfilePacksBusy(string jobId, string profileId, bool versionChanged, string filterPackId): map<string, object> {
+    providers.claimBusy(profileId, "syncpack")
+    var outcome = core.runTrapped(SpRefreshPacksTask{
+        jobId = jobId, profileId = profileId, versionChanged = versionChanged, filterPackId = filterPackId
+    })
+    providers.releaseBusy(profileId)
+    if (outcome.failed()) {
+        core.raise(outcome.error())
+    }
+    return outcome.result()
+}
+
+define class SpPrepareLaunchTask {
+    private string jobId: get, set
+    private string profileId: get, set
+
+    method run(): object {
+        var versionChanged = false
+        var latestPack = packLatestForProfile(profileId)
+        if (core.isNull(latestPack) == false) {
+            var ensured = spEnsureLatestProfile(jobId, latestPack)
+            versionChanged = ensured["versionChanged"] == true
+        }
+        return spRefreshProfilePacks(jobId, profileId, versionChanged, "")
+    }
+}
+
+// Pre-launch hook executed inside LaunchJob before resolving game files & starting Java.
+define class SyncPackLaunchHook based LaunchPrepareHook {
+    method prepare(string jobId, string profileId) {
+        var latestPack = packLatestForProfile(profileId)
+        var hasRecord = os.isFile(spRecordPath(profileId))
+        if (core.isNull(latestPack) && hasRecord == false) {
+            return
+        }
+        if (providers.busyWith(profileId) != "") {
+            return
+        }
+        providers.claimBusy(profileId, "launch-sync")
+        var outcome = core.runTrapped(SpPrepareLaunchTask{jobId = jobId, profileId = profileId})
+        providers.releaseBusy(profileId)
+        if (outcome.failed()) {
+            if (core.isCancelFailure(outcome.error())) {
+                core.raiseCancelled()
+            }
+            core.logWarn("syncpacks: pre-launch update check for " + profileId + " failed (continuing launch): " + outcome.error())
+        }
+    }
+}
+
+method registerLaunchPrepareHook() {
+    launch.setPrepareHook(SyncPackLaunchHook{})
+}

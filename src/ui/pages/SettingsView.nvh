@@ -1,0 +1,1791 @@
+<?nv
+import json
+import src/core
+import src/ui/shared
+// Comprehensive Settings View: categorized desktop sidebar, live search, instant-save
+// controls, RAM/thread sliders, JVM/resolution presets, Linux performance toggles,
+// Temurin Java installer (incl. Java 25), update downloads, diagnostics & cache cleanup.
+
+ref string section = "general"
+ref string searchQuery = ""
+ref map<string, object> cfg = {}
+
+// General & Library refs
+ref string lang = "de"
+ref string startPage = "home"
+ref string defaultLoader = "fabric"
+ref string profileSort = "lastPlayed"
+ref string quickJoinLabel = "address"
+ref bool favouritesFirst = true
+ref bool closeOnLaunch = false
+ref bool openLogsOnLaunch = false
+ref bool multiProfile = true
+
+// Appearance refs
+ref string theme = "dark"
+ref string accentColor = "#00b2ff"
+ref string accentHexInput = "#00b2ff"
+ref string uiScale = "default"
+ref string uiFontSize = "default"
+ref bool animationsEnabled = true
+ref bool auroraEnabled = true
+ref bool reducedTransparency = false
+ref bool showFps = false
+
+// Game & Performance refs
+ref bool customResolution = false
+ref integer gameWidth = 1280
+ref integer gameHeight = 720
+ref bool startFullscreen = false
+ref bool enableGamemode = false
+ref bool enableMangohud = false
+ref bool useDedicatedGpu = false
+ref string defaultWrapperCommand = ""
+ref string defaultEnvVars = ""
+ref string defaultPreLaunchCommand = ""
+ref string defaultPostExitCommand = ""
+
+// Java & Memory refs
+ref integer minMemoryMb = 1024
+ref integer memoryMb = 4096
+ref string javaPath = ""
+ref string defaultJvmArgs = ""
+ref array configuredJavaRuntimes = []
+
+// Downloads, Integrations, Updates refs
+ref integer downloadThreads = 8
+ref integer backupsToKeep = 5
+ref bool backupBeforePackUpdate = true
+ref bool discordPresence = true
+ref bool autoUpdate = true
+ref bool betaUpdates = false
+
+// Async system sub-data
+ref map<string, object> sysInfo = {}
+ref map<string, object> storageInfo = {}
+ref bool storageLoading = false
+ref bool cacheClearing = false
+ref map<string, object> javaRuntimes = {}
+ref map<string, object> javaInstallJobs = {}
+ref integer javaLiveTick = 0
+ref bool javaLoading = false
+ref map<string, object> discordStatus = {}
+ref map<string, object> updateInfo = {}
+ref bool updateChecking = false
+ref bool updateDownloading = false
+ref array directories = []
+ref bool confirmReset = false
+
+method mount() {
+    loadSettings()
+    shared.asyncGet("cfg:sysinfo", "/api/settings/system-info")
+}
+
+method onBridge(string event, object data) {
+    if (event == "volt:live") {
+        reconcileJavaInstalls()
+        return
+    }
+    if (event != "volt:async") {
+        return
+    }
+    var tag = shared.strOf(data, "tag", "")
+    handleAsyncResult(tag, shared.asyncTakeResult(tag))
+}
+
+method handleAsyncResult(string tag, map<string, object> response) {
+    if (tag.startsWith("cfg:javaInstall:")) {
+        handleJavaInstallStart(tag.substring(16, tag.length()), response)
+        return
+    }
+    if (tag == "cfg:cacheClear") {
+        handleCacheClearResult(response)
+        return
+    }
+    if (tag == "cfg:updateDl") {
+        handleUpdateDownloadResult(response)
+        return
+    }
+    clearLoadingFlag(tag)
+    if (shared.boolOf(response, "ok", false) == false) {
+        return
+    }
+    applyAsyncBody(tag, response["body"])
+}
+
+method clearLoadingFlag(string tag) {
+    if (tag == "cfg:java") {
+        javaLoading = false
+    }
+    if (tag == "cfg:storage") {
+        storageLoading = false
+    }
+    if (tag == "cfg:updates" || tag == "cfg:updatesForce") {
+        updateChecking = false
+    }
+}
+
+method applyAsyncBody(string tag, object body) {
+    var bodyType = typeOf(body)
+    if (tag == "cfg:sysinfo" && bodyType == "map") {
+        sysInfo = body
+        return
+    }
+    if (tag == "cfg:storage" && bodyType == "map") {
+        storageInfo = body
+        return
+    }
+    if (tag == "cfg:java" && bodyType == "map") {
+        javaRuntimes = body
+        syncRunningJavaJobs()
+        return
+    }
+    if (tag == "cfg:discord" && bodyType == "map") {
+        discordStatus = body
+        return
+    }
+    if (tag == "cfg:updates" && bodyType == "map") {
+        updateInfo = body
+        return
+    }
+    if (tag == "cfg:updatesForce" && bodyType == "map") {
+        updateInfo = body
+        shared.toastAdd("info", shared.tr("settings.upd.checked"))
+        return
+    }
+    if (tag == "cfg:dirs" && bodyType == "array") {
+        directories = body
+    }
+}
+
+method loadSettings() {
+    var response = shared.apiGet("/api/settings")
+    if (response["ok"] && typeOf(response["body"]) == "map") {
+        cfg = response["body"]
+        syncFromCfg()
+    }
+}
+
+method syncFromCfg() {
+    syncGeneralAndAppearance()
+    syncGameAndJava()
+}
+
+method syncGeneralAndAppearance() {
+    lang = shared.strOf(cfg, "language", "de")
+    startPage = shared.strOf(cfg, "startPage", "home")
+    defaultLoader = shared.strOf(cfg, "defaultLoader", "fabric")
+    profileSort = shared.strOf(cfg, "profileSort", "lastPlayed")
+    quickJoinLabel = shared.strOf(cfg, "quickJoinLabel", "address")
+    favouritesFirst = shared.boolOf(cfg, "favouritesFirst", true)
+    closeOnLaunch = shared.boolOf(cfg, "closeOnLaunch", false)
+    openLogsOnLaunch = shared.boolOf(cfg, "openLogsOnLaunch", false)
+    multiProfile = shared.boolOf(cfg, "multiProfile", true)
+    theme = shared.strOf(cfg, "theme", "dark")
+    accentColor = shared.strOf(cfg, "accentColor", shared.DEFAULT_ACCENT)
+    accentHexInput = accentColor
+    uiScale = shared.strOf(cfg, "uiScale", "default")
+    uiFontSize = shared.strOf(cfg, "uiFontSize", "default")
+    animationsEnabled = shared.boolOf(cfg, "animationsEnabled", true)
+    auroraEnabled = shared.boolOf(cfg, "auroraEnabled", true)
+    reducedTransparency = shared.boolOf(cfg, "reducedTransparency", false)
+    showFps = shared.boolOf(cfg, "showFps", false)
+    shared.setUiLanguage(lang)
+}
+
+method syncGameAndJava() {
+    customResolution = shared.boolOf(cfg, "customResolution", false)
+    gameWidth = shared.intOf(cfg, "gameWidth", 1280)
+    gameHeight = shared.intOf(cfg, "gameHeight", 720)
+    startFullscreen = shared.boolOf(cfg, "startFullscreen", false)
+    enableGamemode = shared.boolOf(cfg, "enableGamemode", false)
+    enableMangohud = shared.boolOf(cfg, "enableMangohud", false)
+    useDedicatedGpu = shared.boolOf(cfg, "useDedicatedGpu", false)
+    defaultWrapperCommand = shared.strOf(cfg, "defaultWrapperCommand", "")
+    defaultEnvVars = shared.strOf(cfg, "defaultEnvVars", "")
+    defaultPreLaunchCommand = shared.strOf(cfg, "defaultPreLaunchCommand", "")
+    defaultPostExitCommand = shared.strOf(cfg, "defaultPostExitCommand", "")
+    minMemoryMb = shared.intOf(cfg, "minMemoryMb", 1024)
+    memoryMb = shared.intOf(cfg, "memoryMb", 4096)
+    javaPath = shared.strOf(cfg, "javaPath", "")
+    defaultJvmArgs = shared.strOf(cfg, "defaultJvmArgs", "")
+    configuredJavaRuntimes = shared.arrOf(cfg, "javaRuntimes")
+    downloadThreads = shared.intOf(cfg, "downloadThreads", 6)
+    backupsToKeep = shared.intOf(cfg, "backupsToKeep", 5)
+    backupBeforePackUpdate = shared.boolOf(cfg, "backupBeforePackUpdate", true)
+    discordPresence = shared.boolOf(cfg, "discordPresence", true)
+    autoUpdate = shared.boolOf(cfg, "autoUpdate", true)
+    betaUpdates = shared.boolOf(cfg, "betaUpdates", false)
+}
+
+method setSection(string nextSection) {
+    section = nextSection
+    confirmReset = false
+    if (nextSection == "java") {
+        refreshJavaRuntimes()
+        return
+    }
+    if (nextSection == "providers") {
+        shared.asyncGet("cfg:discord", "/api/integrations/discord")
+        return
+    }
+    if (nextSection == "updates") {
+        updateChecking = true
+        shared.asyncGet("cfg:updates", "/api/updates")
+        return
+    }
+    if (nextSection == "advanced") {
+        refreshStorage()
+        shared.asyncGet("cfg:dirs", "/api/settings/directories")
+        shared.asyncGet("cfg:sysinfo", "/api/settings/system-info")
+    }
+}
+
+method refreshJavaRuntimes() {
+    javaLoading = true
+    shared.asyncGet("cfg:java", "/api/java/runtimes")
+}
+
+method refreshStorage() {
+    storageLoading = true
+    shared.asyncGet("cfg:storage", "/api/settings/storage")
+}
+
+method patchSettingsSilent(map<string, object> patch, bool notify) {
+    var response = shared.apiPatch("/api/settings", patch)
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("settings.saveFailed")))
+        return
+    }
+    if (typeOf(response["body"]) == "map") {
+        cfg = response["body"]
+        syncFromCfg()
+    }
+    if (notify) {
+        shared.toastAdd("success", shared.tr("settings.saved"))
+    }
+    emit("settingschanged")
+}
+
+method patchSettings(map<string, object> patch) {
+    patchSettingsSilent(patch, true)
+}
+
+// --- Category navigation & search -------------------------------------------
+
+method allCategories(): array {
+    return [
+        {"id": "general", "icon": "sliders", "titleKey": "settings.general", "descKey": "settings.general.desc", "keys": "general allgemein language sprache start startseite loader sort favoriten quickplay logs multi minimize"},
+        {"id": "appearance", "icon": "palette", "titleKey": "settings.appearance", "descKey": "settings.appearance.desc", "keys": "appearance darstellung theme dark light system accent farbe hex scale zoom font schrift animation aurora blur glass fps"},
+        {"id": "game", "icon": "monitor", "titleKey": "settings.game", "descKey": "settings.game.desc", "keys": "game spiel resolution aufloesung width height 1080 1440 fullscreen vollbild gamemode mangohud gpu nvidia amd prime wrapper env hooks prelaunch postexit"},
+        {"id": "java", "icon": "cpu", "titleKey": "settings.java", "descKey": "settings.java.desc", "keys": "java ram memory speicher xmx xms jvm gc g1gc zgc shenandoah aikar temurin jdk 8 11 16 17 21 25 runtime path"},
+        {"id": "downloads", "icon": "download", "titleKey": "settings.downloads", "descKey": "settings.downloads.desc", "keys": "download threads parallel network backup sicherung modpack"},
+        {"id": "providers", "icon": "plug", "titleKey": "settings.providers", "descKey": "settings.providers.desc", "keys": "discord rpc presence rich modrinth curseforge bridge provider integration"},
+        {"id": "updates", "icon": "refresh", "titleKey": "settings.updates", "descKey": "settings.updates.desc", "keys": "update version release beta dev channel download"},
+        {"id": "advanced", "icon": "hard-drive", "titleKey": "settings.advanced", "descKey": "settings.advanced.desc", "keys": "advanced erweitert storage speicher cache clear leeren folder ordner directory system cpu ram diagnose json export reset"}
+    ]
+}
+
+method filteredCategories(): array {
+    var needle = searchQuery.trim().toLower()
+    var cats = allCategories()
+    if (needle == "") {
+        return cats
+    }
+    var matched = []
+    for (cat in cats) {
+        var title = shared.tr(shared.strOf(cat, "titleKey", "")).toLower()
+        var desc = shared.tr(shared.strOf(cat, "descKey", "")).toLower()
+        var keys = shared.strOf(cat, "keys", "")
+        if (title.contains(needle) || desc.contains(needle) || keys.contains(needle)) {
+            matched.append(cat)
+        }
+    }
+    return matched
+}
+
+method activeCategoryMeta(): map<string, object> {
+    for (cat in allCategories()) {
+        if (shared.strOf(cat, "id", "") == section) {
+            return cat
+        }
+    }
+    return allCategories()[0]
+}
+
+method onSearchChange() {
+    var cats = filteredCategories()
+    if (cats.length() == 0) {
+        return
+    }
+    for (cat in cats) {
+        if (shared.strOf(cat, "id", "") == section) {
+            return
+        }
+    }
+    setSection(shared.strOf(cats[0], "id", "general"))
+}
+
+method clearSearch() {
+    searchQuery = ""
+}
+
+// --- General & Library handlers ---------------------------------------------
+
+method saveGeneralInstant() {
+    patchSettingsSilent({
+        "language": lang,
+        "startPage": startPage,
+        "defaultLoader": defaultLoader,
+        "profileSort": profileSort,
+        "quickJoinLabel": quickJoinLabel,
+        "favouritesFirst": favouritesFirst,
+        "multiProfile": multiProfile,
+        "closeOnLaunch": closeOnLaunch,
+        "openLogsOnLaunch": openLogsOnLaunch
+    }, false)
+}
+
+method toggleFavouritesFirst() {
+    favouritesFirst = favouritesFirst == false
+    saveGeneralInstant()
+}
+
+method toggleMultiProfile() {
+    multiProfile = multiProfile == false
+    saveGeneralInstant()
+}
+
+method toggleCloseOnLaunch() {
+    closeOnLaunch = closeOnLaunch == false
+    saveGeneralInstant()
+}
+
+method toggleOpenLogs() {
+    openLogsOnLaunch = openLogsOnLaunch == false
+    saveGeneralInstant()
+}
+
+// --- Appearance handlers ----------------------------------------------------
+
+method saveAppearanceInstant() {
+    patchSettingsSilent({
+        "theme": theme,
+        "accentColor": accentColor,
+        "uiScale": uiScale,
+        "uiFontSize": uiFontSize,
+        "animationsEnabled": animationsEnabled,
+        "auroraEnabled": auroraEnabled,
+        "reducedTransparency": reducedTransparency,
+        "showFps": showFps
+    }, false)
+}
+
+method pickAccent(string hex) {
+    accentColor = hex.toLower()
+    accentHexInput = accentColor
+    saveAppearanceInstant()
+}
+
+method applyCustomAccent() {
+    var clean = accentHexInput.trim().toLower()
+    if (clean.startsWith("#") == false) {
+        clean = "#" + clean
+    }
+    if (shared.isValidHexColor(clean) == false) {
+        shared.toastAdd("error", shared.tr("settings.app.invalidHex"))
+        return
+    }
+    pickAccent(clean)
+}
+
+method pickTheme(string nextTheme) {
+    theme = nextTheme
+    saveAppearanceInstant()
+}
+
+method pickScale(string nextScale) {
+    uiScale = nextScale
+    saveAppearanceInstant()
+}
+
+method pickFontSize(string nextSize) {
+    uiFontSize = nextSize
+    saveAppearanceInstant()
+}
+
+method toggleAnimations() {
+    animationsEnabled = animationsEnabled == false
+    saveAppearanceInstant()
+}
+
+method toggleAurora() {
+    auroraEnabled = auroraEnabled == false
+    saveAppearanceInstant()
+}
+
+method toggleReducedTransparency() {
+    reducedTransparency = reducedTransparency == false
+    saveAppearanceInstant()
+}
+
+method toggleShowFps() {
+    showFps = showFps == false
+    saveAppearanceInstant()
+}
+
+method isAccentSelected(string hex): bool {
+    return accentColor.toLower() == hex.toLower()
+}
+
+// --- Game & Performance handlers --------------------------------------------
+
+method toggleCustomResolution() {
+    customResolution = customResolution == false
+    patchSettingsSilent({"customResolution": customResolution}, false)
+}
+
+method toggleStartFullscreen() {
+    startFullscreen = startFullscreen == false
+    patchSettingsSilent({"startFullscreen": startFullscreen}, false)
+}
+
+method toggleGamemode() {
+    enableGamemode = enableGamemode == false
+    patchSettingsSilent({"enableGamemode": enableGamemode}, false)
+}
+
+method toggleMangohud() {
+    enableMangohud = enableMangohud == false
+    patchSettingsSilent({"enableMangohud": enableMangohud}, false)
+}
+
+method toggleDedicatedGpu() {
+    useDedicatedGpu = useDedicatedGpu == false
+    patchSettingsSilent({"useDedicatedGpu": useDedicatedGpu}, false)
+}
+
+method applyResolutionPreset(integer widthVal, integer heightVal) {
+    customResolution = true
+    gameWidth = widthVal
+    gameHeight = heightVal
+    patchSettings({
+        "customResolution": true,
+        "gameWidth": widthVal,
+        "gameHeight": heightVal
+    })
+}
+
+method saveGameSettings() {
+    var clampedW = gameWidth
+    if (clampedW < 320) {
+        clampedW = 320
+    }
+    var clampedH = gameHeight
+    if (clampedH < 240) {
+        clampedH = 240
+    }
+    patchSettings({
+        "customResolution": customResolution,
+        "gameWidth": clampedW,
+        "gameHeight": clampedH,
+        "startFullscreen": startFullscreen,
+        "enableGamemode": enableGamemode,
+        "enableMangohud": enableMangohud,
+        "useDedicatedGpu": useDedicatedGpu,
+        "defaultWrapperCommand": defaultWrapperCommand.trim(),
+        "defaultEnvVars": defaultEnvVars.trim(),
+        "defaultPreLaunchCommand": defaultPreLaunchCommand.trim(),
+        "defaultPostExitCommand": defaultPostExitCommand.trim()
+    })
+}
+
+method isLinuxHost(): bool {
+    var hostOs = shared.strOf(sysInfo, "os", "linux")
+    return hostOs == "linux"
+}
+
+// --- Java & Memory handlers -------------------------------------------------
+
+method hostTotalRamMb(): integer {
+    var total = shared.intOf(sysInfo, "totalMemoryMb", 16384)
+    if (total < 2048) {
+        return 8192
+    }
+    return total
+}
+
+method maxRamSliderLimit(): integer {
+    var total = hostTotalRamMb()
+    var limit = total - 2048
+    if (limit < 4096) {
+        limit = total
+    }
+    if (limit > 32768) {
+        limit = 32768
+    }
+    return (limit / 512) * 512
+}
+
+method ramPresetsMb(): array<integer> {
+    var limit = maxRamSliderLimit()
+    var all = [2048, 4096, 6144, 8192, 12288, 16384]
+    var out: array<integer> = []
+    for (preset in all) {
+        if (preset <= limit || preset <= 4096) {
+            out.append(preset)
+        }
+    }
+    return out
+}
+
+method formatRamGb(integer mbVal): string {
+    var tenths = (mbVal * 10 + 512) / 1024
+    var whole = tenths / 10
+    var frac = tenths - whole * 10
+    if (frac == 0) {
+        return "" + whole + " GB"
+    }
+    return "" + whole + "." + frac + " GB"
+}
+
+method ramPercentStyle(integer mbVal): string {
+    var total = hostTotalRamMb()
+    var pct = (mbVal * 100) / total
+    if (pct < 2) {
+        pct = 2
+    }
+    if (pct > 100) {
+        pct = 100
+    }
+    return "width: " + pct + "%"
+}
+
+method applyRamPreset(integer maxVal) {
+    memoryMb = maxVal
+    var nextMin = 1024
+    if (maxVal >= 8192) {
+        nextMin = 2048
+    }
+    if (nextMin > maxVal) {
+        nextMin = maxVal
+    }
+    minMemoryMb = nextMin
+    patchSettingsSilent({"minMemoryMb": minMemoryMb, "memoryMb": memoryMb}, false)
+}
+
+method applyJvmPreset(string presetId) {
+    if (presetId == "g1gc") {
+        defaultJvmArgs = "-XX:+UseG1GC -XX:+ParallelRefProcEnabled"
+    }
+    if (presetId == "zgc") {
+        defaultJvmArgs = "-XX:+UseZGC -XX:+ZGenerational"
+    }
+    if (presetId == "shenandoah") {
+        defaultJvmArgs = "-XX:+UseShenandoahGC -XX:+UnlockExperimentalVMOptions -XX:ShenandoahGCHeuristics=compact"
+    }
+    if (presetId == "aikar") {
+        defaultJvmArgs = "-XX:+UseG1GC -XX:+ParallelRefProcEnabled -XX:MaxGCPauseMillis=200 -XX:+UnlockExperimentalVMOptions -XX:+DisableExplicitGC -XX:G1NewSizePercent=30 -XX:G1MaxNewSizePercent=40 -XX:G1HeapRegionSize=8M -XX:G1ReservePercent=20 -XX:InitiatingHeapOccupancyPercent=15"
+    }
+    if (presetId == "minimal") {
+        defaultJvmArgs = ""
+    }
+    patchSettings({"defaultJvmArgs": defaultJvmArgs})
+}
+
+method clearGlobalJavaPath() {
+    javaPath = ""
+    patchSettings({"javaPath": core.none()})
+}
+
+method saveJava() {
+    var nextMin = minMemoryMb
+    var nextMax = memoryMb
+    if (nextMax < 512) {
+        nextMax = 512
+    }
+    if (nextMin < 256) {
+        nextMin = 256
+    }
+    if (nextMin > nextMax) {
+        nextMin = nextMax
+    }
+    var patch: map<string, object> = {
+        "minMemoryMb": nextMin,
+        "memoryMb": nextMax,
+        "defaultJvmArgs": defaultJvmArgs.trim(),
+        "javaPath": core.none()
+    }
+    if (javaPath.trim() != "") {
+        patch["javaPath"] = javaPath.trim()
+    }
+    patchSettings(patch)
+}
+
+method isRuntimePinned(integer major, string runtimePath): bool {
+    for (entry in configuredJavaRuntimes) {
+        if (shared.intOf(entry, "majorVersion", 0) == major && shared.strOf(entry, "path", "") == runtimePath) {
+            return true
+        }
+    }
+    return false
+}
+
+method togglePinRuntime(integer major, string runtimePath) {
+    var wasPinned = isRuntimePinned(major, runtimePath)
+    var updated = []
+    for (entry in configuredJavaRuntimes) {
+        if (shared.intOf(entry, "majorVersion", 0) != major) {
+            updated.append(entry)
+        }
+    }
+    if (wasPinned == false) {
+        updated.append({"majorVersion": major, "path": runtimePath})
+    }
+    patchSettings({"javaRuntimes": updated})
+}
+
+// --- Temurin Java install lifecycle -----------------------------------------
+
+method copyJavaJobsMap(map<string, object> source): map<string, object> {
+    var copied = {}
+    for (majorKey in source) {
+        copied[majorKey] = source[majorKey]
+    }
+    return copied
+}
+
+method syncRunningJavaJobs() {
+    var nextJobs = {}
+    for (majorKey in javaInstallJobs) {
+        if ("" + javaInstallJobs[majorKey] == "starting") {
+            nextJobs[majorKey] = "starting"
+        }
+    }
+    for (entry in shared.arrOf(javaRuntimes, "installing")) {
+        var majorText = "" + shared.intOf(entry, "majorVersion", 0)
+        var jobId = shared.strOf(entry, "jobId", "")
+        if (majorText != "0" && jobId != "") {
+            nextJobs[majorText] = jobId
+        }
+    }
+    javaInstallJobs = nextJobs
+}
+
+method installJavaVersion(integer major) {
+    var majorText = "" + major
+    if (javaInstallJobs.has(majorText)) {
+        return
+    }
+    var nextJobs = copyJavaJobsMap(javaInstallJobs)
+    nextJobs[majorText] = "starting"
+    javaInstallJobs = nextJobs
+    shared.asyncPost("cfg:javaInstall:" + majorText, "/api/java/runtimes/" + majorText + "/install", {})
+}
+
+method handleJavaInstallStart(string majorText, map<string, object> response) {
+    var nextJobs = copyJavaJobsMap(javaInstallJobs)
+    if (shared.boolOf(response, "ok", false) == false) {
+        nextJobs.remove(majorText)
+        javaInstallJobs = nextJobs
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("settings.java.failedToast")))
+        return
+    }
+    var jobId = ""
+    if (typeOf(response["body"]) == "map") {
+        jobId = shared.strOf(response["body"], "id", "")
+    }
+    if (jobId == "") {
+        nextJobs.remove(majorText)
+        javaInstallJobs = nextJobs
+        refreshJavaRuntimes()
+        return
+    }
+    nextJobs[majorText] = jobId
+    javaInstallJobs = nextJobs
+    shared.toastAdd("info", "Temurin Java " + majorText + " " + shared.tr("settings.java.installingToast"))
+    reconcileJavaInstalls()
+}
+
+method reconcileJavaInstalls() {
+    if (javaInstallJobs.length() == 0) {
+        return
+    }
+    var nextJobs = copyJavaJobsMap(javaInstallJobs)
+    var changed = false
+    var shouldRefresh = false
+    for (majorText in javaInstallJobs) {
+        var jobId = "" + javaInstallJobs[majorText]
+        if (jobId == "starting") {
+            continue
+        }
+        var job = shared.liveJobById(jobId)
+        var state = shared.strOf(job, "state", "")
+        if (state == "done") {
+            nextJobs.remove(majorText)
+            changed = true
+            shouldRefresh = true
+            shared.toastAdd("success", "Temurin Java " + majorText + " " + shared.tr("settings.java.installedToast"))
+            continue
+        }
+        if (state == "failed") {
+            nextJobs.remove(majorText)
+            changed = true
+            shared.toastAdd("error", "Java " + majorText + ": " + shared.strOf(job, "error", shared.tr("settings.java.failedToast")))
+            continue
+        }
+        if (state == "cancelled") {
+            nextJobs.remove(majorText)
+            changed = true
+            shared.toastAdd("info", "Java " + majorText + " " + shared.tr("settings.java.cancelledToast"))
+        }
+    }
+    if (changed) {
+        javaInstallJobs = nextJobs
+    }
+    if (shouldRefresh) {
+        refreshJavaRuntimes()
+    }
+    if (changed == false && section == "java") {
+        javaLiveTick = javaLiveTick + 1
+    }
+}
+
+method installableJavaMajors(): array<integer> {
+    var offered = shared.arrOf(javaRuntimes, "installable")
+    var source = [8, 11, 16, 17, 21, 25]
+    if (offered.length() > 0) {
+        source = offered
+    }
+    var ordered: array<integer> = []
+    var idx = source.length() - 1
+    while (idx >= 0) {
+        var major = shared.intOf({"value": source[idx]}, "value", 0)
+        if (major > 0) {
+            ordered.append(major)
+        }
+        idx = idx - 1
+    }
+    return ordered
+}
+
+method javaVersionHint(integer major): string {
+    if (major >= 25) {
+        return "Minecraft 26.x+"
+    }
+    if (major == 21) {
+        return "Minecraft 1.20.5 – 1.21.x"
+    }
+    if (major == 17) {
+        return "Minecraft 1.18 – 1.20.4"
+    }
+    if (major == 16) {
+        return "Minecraft 1.17"
+    }
+    if (major == 11) {
+        return "Legacy / Modded"
+    }
+    if (major == 8) {
+        return "Minecraft ≤ 1.16.5"
+    }
+    return "Temurin JDK"
+}
+
+method isJavaManaged(integer major): bool {
+    for (runtime in shared.arrOf(javaRuntimes, "managed")) {
+        if (shared.intOf(runtime, "majorVersion", 0) == major) {
+            return true
+        }
+    }
+    return false
+}
+
+method isJavaDetected(integer major): bool {
+    for (runtime in shared.arrOf(javaRuntimes, "detected")) {
+        if (shared.intOf(runtime, "majorVersion", 0) == major) {
+            return true
+        }
+    }
+    return false
+}
+
+method isJavaInstalling(integer major): bool {
+    return javaInstallJobs.has("" + major)
+}
+
+method javaInstallLabel(integer major): string {
+    var tick = javaLiveTick
+    var majorText = "" + major
+    if (javaInstallJobs.has(majorText) == false) {
+        return shared.tr("common.install")
+    }
+    var jobId = "" + javaInstallJobs[majorText]
+    var job = shared.liveJobById(jobId)
+    var pct = shared.percentInt(shared.floatOf(job, "progress", 0.0))
+    if (pct > 0 && pct < 100 && tick >= 0) {
+        return shared.tr("common.installing") + " " + pct + "%"
+    }
+    return shared.tr("common.installing")
+}
+
+// --- Downloads, Integrations, Updates & Advanced handlers -------------------
+
+method applyThreadPreset(integer count) {
+    downloadThreads = count
+    patchSettingsSilent({"downloadThreads": count}, false)
+}
+
+method toggleBackupBeforeUpdate() {
+    backupBeforePackUpdate = backupBeforePackUpdate == false
+    patchSettingsSilent({"backupBeforePackUpdate": backupBeforePackUpdate}, false)
+}
+
+method saveDownloadsBackups() {
+    patchSettings({
+        "downloadThreads": downloadThreads,
+        "backupsToKeep": backupsToKeep,
+        "backupBeforePackUpdate": backupBeforePackUpdate
+    })
+}
+
+method toggleDiscord() {
+    discordPresence = discordPresence == false
+    patchSettingsSilent({"discordPresence": discordPresence}, false)
+    shared.asyncGet("cfg:discord", "/api/integrations/discord")
+}
+
+method refreshDiscordStatus() {
+    shared.asyncGet("cfg:discord", "/api/integrations/discord")
+}
+
+method toggleAutoUpdate() {
+    autoUpdate = autoUpdate == false
+    patchSettingsSilent({"autoUpdate": autoUpdate}, false)
+}
+
+method toggleBetaUpdates() {
+    betaUpdates = betaUpdates == false
+    patchSettingsSilent({"betaUpdates": betaUpdates}, false)
+    checkUpdatesForce()
+}
+
+method checkUpdatesForce() {
+    updateChecking = true
+    shared.asyncGetQ("cfg:updatesForce", "/api/updates", {"force": "1"})
+}
+
+method startUpdateDownload() {
+    if (updateDownloading) {
+        return
+    }
+    updateDownloading = true
+    shared.asyncPost("cfg:updateDl", "/api/updates/download", {})
+}
+
+method handleUpdateDownloadResult(map<string, object> response) {
+    updateDownloading = false
+    if (shared.boolOf(response, "ok", false) == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("settings.upd.downloadFailed")))
+        return
+    }
+    shared.toastAdd("info", shared.tr("settings.upd.downloading"))
+}
+
+method openReleasePage() {
+    var response = shared.apiPost("/api/updates/open-release", {})
+    if (response["ok"] && typeOf(response["body"]) == "map") {
+        shared.openExternalUrl(shared.strOf(response["body"], "url", ""))
+    }
+}
+
+method clearLauncherCache() {
+    if (cacheClearing) {
+        return
+    }
+    cacheClearing = true
+    shared.asyncPost("cfg:cacheClear", "/api/settings/cache/clear", {})
+}
+
+method handleCacheClearResult(map<string, object> response) {
+    cacheClearing = false
+    if (shared.boolOf(response, "ok", false) == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("settings.adv.cacheClearFailed")))
+        return
+    }
+    var freed = 0
+    if (typeOf(response["body"]) == "map") {
+        freed = shared.intOf(response["body"], "freedBytes", 0)
+    }
+    shared.toastAdd("success", shared.tr("settings.adv.cacheCleared") + " (" + shared.formatBytes(freed) + ")")
+    refreshStorage()
+}
+
+method storageItemBarStyle(integer itemBytes): string {
+    var total = shared.intOf(storageInfo, "totalBytes", 0)
+    if (total <= 0 || itemBytes <= 0) {
+        return "width: 0%"
+    }
+    var pct = (itemBytes * 100) / total
+    if (pct < 2) {
+        pct = 2
+    }
+    if (pct > 100) {
+        pct = 100
+    }
+    return "width: " + pct + "%"
+}
+
+method storageItemLabel(string itemId): string {
+    if (itemId == "profiles") { return shared.tr("settings.storage.profiles") }
+    if (itemId == "assets") { return shared.tr("settings.storage.assets") }
+    if (itemId == "libraries") { return shared.tr("settings.storage.libraries") }
+    if (itemId == "runtimes") { return shared.tr("settings.storage.runtimes") }
+    if (itemId == "backups") { return shared.tr("settings.storage.backups") }
+    if (itemId == "logs") { return shared.tr("settings.storage.logs") }
+    if (itemId == "updates") { return shared.tr("settings.storage.updates") }
+    if (itemId == "cache") { return shared.tr("settings.storage.cache") }
+    return itemId
+}
+
+method copyDiagnostics() {
+    var lines = [
+        "VoltLauncher v" + shared.strOf(sysInfo, "launcherVersion", core.version()),
+        "OS: " + shared.strOf(sysInfo, "os", "?") + " (" + shared.strOf(sysInfo, "arch", "?") + ")",
+        "CPU: " + shared.intOf(sysInfo, "cpuCores", 0) + " cores",
+        "RAM: " + formatRamGb(shared.intOf(sysInfo, "availableMemoryMb", 0)) + " free / " + formatRamGb(hostTotalRamMb()) + " total",
+        "DataDir: " + shared.strOf(sysInfo, "dataDir", ""),
+        "Memory Setting: " + minMemoryMb + " MB - " + memoryMb + " MB",
+        "Download Threads: " + downloadThreads
+    ]
+    shared.copyTextToClipboard(lines.join("\n"))
+    shared.toastAdd("success", shared.tr("settings.adv.copiedInfo"))
+}
+
+method copySettingsJson() {
+    shared.copyTextToClipboard(json.pretty(cfg))
+    shared.toastAdd("success", shared.tr("settings.adv.copiedJson"))
+}
+
+method openDirectory(string dirId) {
+    var response = shared.apiPost("/api/settings/directories/" + shared.urlEncodeSeg(dirId) + "/open", {})
+    if (response["ok"] && typeOf(response["body"]) == "map") {
+        shared.openFolderPath(shared.strOf(response["body"], "path", ""))
+    }
+}
+
+method askResetSettings() {
+    confirmReset = true
+}
+
+method cancelResetSettings() {
+    confirmReset = false
+}
+
+method resetAllSettings() {
+    confirmReset = false
+    var response = shared.apiPost("/api/settings/reset", {})
+    if (response["ok"] && typeOf(response["body"]) == "map") {
+        cfg = response["body"]
+        syncFromCfg()
+        shared.toastAdd("success", shared.tr("settings.resetDone"))
+        emit("settingschanged")
+    }
+}
+?>
+<div class="volt-page flex min-h-0 flex-1 flex-col md:flex-row md:overflow-hidden">
+    <aside class="flex min-w-0 shrink-0 flex-col gap-3 overflow-x-hidden border-b border-line bg-surface-2/60 p-4 md:w-[272px] md:overflow-y-auto md:border-r md:border-b-0">
+        <div class="min-w-0">
+            <h1 class="text-[19px] font-bold">{shared.tr("settings.title")}</h1>
+            <p class="mt-0.5 text-[12px] text-muted">{shared.tr("settings.subtitle")}</p>
+        </div>
+
+        <div class="relative min-w-0">
+            <span class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-subtle">{@html shared.iconSvg("search", "size-3.5")}</span>
+            <input class="volt-input pr-8 pl-8 text-[12.5px]" bind="searchQuery" @input="onSearchChange" placeholder={shared.tr("settings.search")} />
+            {#if searchQuery != ""}
+                <button type="button" @click="clearSearch" aria-label={shared.tr("common.close")} class="absolute top-1/2 right-2.5 -translate-y-1/2 rounded p-0.5 text-subtle transition-colors hover:text-fg">
+                    {@html shared.iconSvg("x", "size-3.5")}
+                </button>
+            {/if}
+        </div>
+
+        <nav class="flex min-w-0 flex-col gap-1">
+            {#if filteredCategories().length() == 0}
+                <div class="rounded-xl border border-line bg-surface-2 px-3 py-4 text-center text-[12px] text-subtle">{shared.tr("settings.noSearch")}</div>
+            {:else}
+                {#for cat in filteredCategories()}
+                    <?nv
+                    var catId = shared.strOf(cat, "id", "")
+                    var isActive = section == catId
+                    ?>
+                    <button
+                        type="button"
+                        @click="setSection(catId)"
+                        class="flex w-full min-w-0 items-start gap-2.5 overflow-hidden rounded-xl border px-3 py-2.5 text-left transition-all hover:bg-surface-3/60 hover:text-fg"
+                        class:border-[var(--accent-border)]={isActive}
+                        class:bg-accent-soft={isActive}
+                        class:text-fg={isActive}
+                        class:border-transparent={isActive == false}
+                        class:text-muted={isActive == false}
+                    >
+                        <span class="mt-0.5 shrink-0" class:text-accent={isActive}>{@html shared.iconSvg(shared.strOf(cat, "icon", "settings"), "size-4")}</span>
+                        <span class="min-w-0 flex-1 overflow-hidden">
+                            <span class="block truncate text-[13px] font-semibold leading-tight">{shared.tr(shared.strOf(cat, "titleKey", ""))}</span>
+                            <span class="mt-0.5 block truncate text-[11px] text-subtle">{shared.tr(shared.strOf(cat, "descKey", ""))}</span>
+                        </span>
+                    </button>
+                {/for}
+            {/if}
+        </nav>
+
+        <div class="mt-auto hidden min-w-0 overflow-hidden rounded-xl border border-line bg-surface-2 px-3 py-2.5 text-[11.5px] text-subtle md:block">
+            <div class="truncate font-semibold text-fg">VoltLauncher v{shared.strOf(sysInfo, "launcherVersion", core.version())}</div>
+            <div class="mt-0.5 truncate">{shared.strOf(sysInfo, "os", "linux")} &middot; {shared.strOf(sysInfo, "arch", "x64")} &middot; {formatRamGb(hostTotalRamMb())}</div>
+        </div>
+    </aside>
+
+    <div id="volt-settings-scroll" data-settings-section={section} class="min-h-0 min-w-0 flex-1 overflow-y-auto px-6 py-6 pb-10">
+        <div class="mx-auto flex w-full max-w-[860px] flex-col gap-5">
+            <?nv var activeCat = activeCategoryMeta() ?>
+            <div class="flex flex-wrap items-center justify-between gap-3 border-b border-line pb-3.5">
+                <div class="flex min-w-0 items-center gap-3">
+                    <div class="flex size-10 shrink-0 items-center justify-center rounded-xl border border-[var(--accent-border)] bg-accent-soft text-accent">
+                        {@html shared.iconSvg(shared.strOf(activeCat, "icon", "settings"), "size-5")}
+                    </div>
+                    <div class="min-w-0">
+                        <h2 class="truncate text-[18px] font-bold">{shared.tr(shared.strOf(activeCat, "titleKey", ""))}</h2>
+                        <p class="truncate text-[12.5px] text-muted">{shared.tr(shared.strOf(activeCat, "descKey", ""))}</p>
+                    </div>
+                </div>
+                <span class="shrink-0 rounded-full border border-line bg-surface-2 px-2.5 py-1 text-[11px] text-subtle">{shared.tr("settings.instantHint")}</span>
+            </div>
+
+            {#if section == "general"}
+                <div class="volt-card flex min-w-0 flex-col gap-4">
+                    <h3 class="text-[12px] font-bold tracking-[0.12em] text-muted uppercase">{shared.tr("settings.gen.launcher")}</h3>
+                    <div class="grid items-end gap-3 sm:grid-cols-2">
+                        <div class="flex min-w-0 flex-col gap-1">
+                            <label class="text-[12px] font-semibold text-muted">{shared.tr("settings.gen.language")}</label>
+                            <select class="volt-input" bind="lang" @change="saveGeneralInstant">
+                                <option value="de">Deutsch</option>
+                                <option value="en">English</option>
+                            </select>
+                        </div>
+                        <div class="flex min-w-0 flex-col gap-1">
+                            <label class="text-[12px] font-semibold text-muted">{shared.tr("settings.gen.startPage")}</label>
+                            <select class="volt-input" bind="startPage" @change="saveGeneralInstant">
+                                <option value="home">{shared.tr("rail.play")}</option>
+                                <option value="profiles">{shared.tr("rail.profiles")}</option>
+                                <option value="discover">{shared.tr("rail.discover")}</option>
+                                <option value="packs">{shared.tr("rail.packs")}</option>
+                                <option value="news">{shared.tr("rail.news")}</option>
+                            </select>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="volt-card flex min-w-0 flex-col gap-4">
+                    <h3 class="text-[12px] font-bold tracking-[0.12em] text-muted uppercase">{shared.tr("settings.gen.library")}</h3>
+                    <div class="grid items-end gap-3 sm:grid-cols-3">
+                        <div class="flex min-w-0 flex-col gap-1">
+                            <label class="text-[12px] font-semibold text-muted">{shared.tr("settings.gen.defaultLoader")}</label>
+                            <select class="volt-input" bind="defaultLoader" @change="saveGeneralInstant">
+                                <option value="fabric">Fabric</option>
+                                <option value="neoforge">NeoForge</option>
+                                <option value="forge">Forge</option>
+                                <option value="quilt">Quilt</option>
+                                <option value="vanilla">Vanilla</option>
+                            </select>
+                        </div>
+                        <div class="flex min-w-0 flex-col gap-1">
+                            <label class="text-[12px] font-semibold text-muted">{shared.tr("settings.gen.profileSort")}</label>
+                            <select class="volt-input" bind="profileSort" @change="saveGeneralInstant">
+                                <option value="lastPlayed">{shared.tr("profiles.sort.lastPlayed")}</option>
+                                <option value="name">{shared.tr("profiles.sort.name")}</option>
+                                <option value="createdAt">{shared.tr("profiles.sort.created")}</option>
+                                <option value="playtime">{shared.tr("profiles.sort.playtime")}</option>
+                            </select>
+                        </div>
+                        <div class="flex min-w-0 flex-col gap-1">
+                            <label class="text-[12px] font-semibold text-muted">{shared.tr("settings.gen.quickJoin")}</label>
+                            <select class="volt-input" bind="quickJoinLabel" @change="saveGeneralInstant">
+                                <option value="address">{shared.tr("settings.gen.quickJoinAddr")}</option>
+                                <option value="name">{shared.tr("settings.gen.quickJoinName")}</option>
+                            </select>
+                        </div>
+                    </div>
+                    <label class="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-line bg-surface-2 px-3.5 py-2.5">
+                        <div class="min-w-0 flex-1">
+                            <div class="text-[13.5px] font-medium">{shared.tr("settings.gen.favFirst")}</div>
+                            <div class="text-[11.5px] text-subtle">{shared.tr("settings.gen.favFirstDesc")}</div>
+                        </div>
+                        <input type="checkbox" class="volt-switch shrink-0" checked={favouritesFirst} @change="toggleFavouritesFirst" />
+                    </label>
+                </div>
+
+                <div class="volt-card flex min-w-0 flex-col gap-2.5">
+                    <h3 class="text-[12px] font-bold tracking-[0.12em] text-muted uppercase">{shared.tr("settings.gen.behavior")}</h3>
+                    <label class="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-line bg-surface-2 px-3.5 py-2.5">
+                        <div class="min-w-0 flex-1">
+                            <div class="text-[13.5px] font-medium">{shared.tr("settings.gen.multiProfile")}</div>
+                            <div class="text-[11.5px] text-subtle">{shared.tr("settings.gen.multiProfileDesc")}</div>
+                        </div>
+                        <input type="checkbox" class="volt-switch shrink-0" checked={multiProfile} @change="toggleMultiProfile" />
+                    </label>
+                    <label class="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-line bg-surface-2 px-3.5 py-2.5">
+                        <div class="min-w-0 flex-1">
+                            <div class="text-[13.5px] font-medium">{shared.tr("settings.gen.closeOnLaunch")}</div>
+                            <div class="text-[11.5px] text-subtle">{shared.tr("settings.gen.closeOnLaunchDesc")}</div>
+                        </div>
+                        <input type="checkbox" class="volt-switch shrink-0" checked={closeOnLaunch} @change="toggleCloseOnLaunch" />
+                    </label>
+                    <label class="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-line bg-surface-2 px-3.5 py-2.5">
+                        <div class="min-w-0 flex-1">
+                            <div class="text-[13.5px] font-medium">{shared.tr("settings.gen.openLogs")}</div>
+                            <div class="text-[11.5px] text-subtle">{shared.tr("settings.gen.openLogsDesc")}</div>
+                        </div>
+                        <input type="checkbox" class="volt-switch shrink-0" checked={openLogsOnLaunch} @change="toggleOpenLogs" />
+                    </label>
+                </div>
+
+            {:else if section == "appearance"}
+                <div class="volt-card flex min-w-0 flex-col gap-3.5">
+                    <h3 class="text-[12px] font-bold tracking-[0.12em] text-muted uppercase">{shared.tr("settings.app.theme")}</h3>
+                    <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                        <button type="button" @click='pickTheme("dark")' class="flex min-w-0 flex-col gap-2 rounded-xl border p-3 text-left transition-all" class:border-[var(--accent-border-active)]={theme == "dark"} class:bg-accent-soft={theme == "dark"} class:border-line={theme != "dark"} class:bg-surface-2={theme != "dark"}>
+                            <div class="flex h-12 w-full items-end gap-1.5 rounded-lg border border-white/10 bg-[#050d1a] p-2">
+                                <span class="h-full w-4 rounded bg-white/10"></span>
+                                <span class="h-4 flex-1 rounded bg-[#00b2ff]/50"></span>
+                            </div>
+                            <span class="text-[13px] font-semibold">{shared.tr("settings.app.themeDark")}</span>
+                        </button>
+                        <button type="button" @click='pickTheme("light")' class="flex min-w-0 flex-col gap-2 rounded-xl border p-3 text-left transition-all" class:border-[var(--accent-border-active)]={theme == "light"} class:bg-accent-soft={theme == "light"} class:border-line={theme != "light"} class:bg-surface-2={theme != "light"}>
+                            <div class="flex h-12 w-full items-end gap-1.5 rounded-lg border border-slate-300 bg-[#eef3f9] p-2">
+                                <span class="h-full w-4 rounded bg-slate-300"></span>
+                                <span class="h-4 flex-1 rounded bg-[#0077b8]/60"></span>
+                            </div>
+                            <span class="text-[13px] font-semibold">{shared.tr("settings.app.themeLight")}</span>
+                        </button>
+                        <button type="button" @click='pickTheme("system")' class="flex min-w-0 flex-col gap-2 rounded-xl border p-3 text-left transition-all" class:border-[var(--accent-border-active)]={theme == "system"} class:bg-accent-soft={theme == "system"} class:border-line={theme != "system"} class:bg-surface-2={theme != "system"}>
+                            <div class="flex h-12 w-full overflow-hidden rounded-lg border border-line">
+                                <span class="flex-1 bg-[#050d1a]"></span>
+                                <span class="flex-1 bg-[#eef3f9]"></span>
+                            </div>
+                            <span class="text-[13px] font-semibold">{shared.tr("settings.app.themeSystem")}</span>
+                        </button>
+                    </div>
+                </div>
+
+                <div class="volt-card flex min-w-0 flex-col gap-3.5">
+                    <h3 class="text-[12px] font-bold tracking-[0.12em] text-muted uppercase">{shared.tr("settings.app.accent")}</h3>
+                    <div class="flex flex-wrap items-center gap-2.5">
+                        {#for hex in shared.ACCENT_SWATCHES}
+                            <?nv var swatchStyle = "background: " + hex ?>
+                            <button
+                                type="button"
+                                @click="pickAccent(hex)"
+                                title={hex}
+                                style={swatchStyle}
+                                class="size-8 rounded-full border-2 transition-transform hover:scale-110"
+                                class:border-white={isAccentSelected(hex)}
+                                class:border-transparent={isAccentSelected(hex) == false}
+                            ></button>
+                        {/for}
+                        <input type="color" class="volt-color-input" bind="accentHexInput" @change="applyCustomAccent" title={shared.tr("settings.app.accentCustom")} />
+                    </div>
+                    <div class="flex flex-wrap items-center gap-2">
+                        <input class="volt-input w-36 font-mono text-[12.5px]" bind="accentHexInput" placeholder="#00b2ff" />
+                        <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="applyCustomAccent">{shared.tr("common.save")}</button>
+                        <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm" @click='pickAccent("#00b2ff")'>{shared.tr("settings.app.accentReset")}</button>
+                    </div>
+                </div>
+
+                <div class="volt-card grid min-w-0 gap-4 sm:grid-cols-2">
+                    <div class="flex min-w-0 flex-col gap-2">
+                        <label class="text-[12px] font-bold tracking-[0.1em] text-muted uppercase">{shared.tr("settings.app.scale")}</label>
+                        <div class="flex flex-wrap gap-1.5">
+                            <button type="button" @click='pickScale("compact")' class="volt-btn volt-btn-sm" class:volt-btn-primary={uiScale == "compact"} class:volt-btn-secondary={uiScale != "compact"}>{shared.tr("settings.app.scaleCompact")}</button>
+                            <button type="button" @click='pickScale("default")' class="volt-btn volt-btn-sm" class:volt-btn-primary={uiScale == "default"} class:volt-btn-secondary={uiScale != "default"}>{shared.tr("settings.app.scaleDefault")}</button>
+                            <button type="button" @click='pickScale("comfortable")' class="volt-btn volt-btn-sm" class:volt-btn-primary={uiScale == "comfortable"} class:volt-btn-secondary={uiScale != "comfortable"}>{shared.tr("settings.app.scaleComfort")}</button>
+                        </div>
+                    </div>
+                    <div class="flex min-w-0 flex-col gap-2">
+                        <label class="text-[12px] font-bold tracking-[0.1em] text-muted uppercase">{shared.tr("settings.app.fontSize")}</label>
+                        <div class="flex flex-wrap gap-1.5">
+                            <button type="button" @click='pickFontSize("small")' class="volt-btn volt-btn-sm" class:volt-btn-primary={uiFontSize == "small"} class:volt-btn-secondary={uiFontSize != "small"}>{shared.tr("settings.app.fontSmall")}</button>
+                            <button type="button" @click='pickFontSize("default")' class="volt-btn volt-btn-sm" class:volt-btn-primary={uiFontSize == "default"} class:volt-btn-secondary={uiFontSize != "default"}>{shared.tr("settings.app.fontDefault")}</button>
+                            <button type="button" @click='pickFontSize("large")' class="volt-btn volt-btn-sm" class:volt-btn-primary={uiFontSize == "large"} class:volt-btn-secondary={uiFontSize != "large"}>{shared.tr("settings.app.fontLarge")}</button>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="volt-card flex min-w-0 flex-col gap-2.5">
+                    <h3 class="text-[12px] font-bold tracking-[0.12em] text-muted uppercase">{shared.tr("settings.app.effects")}</h3>
+                    <label class="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-line bg-surface-2 px-3.5 py-2.5">
+                        <div class="min-w-0 flex-1">
+                            <div class="text-[13.5px] font-medium">{shared.tr("settings.app.animations")}</div>
+                            <div class="text-[11.5px] text-subtle">{shared.tr("settings.app.animationsDesc")}</div>
+                        </div>
+                        <input type="checkbox" class="volt-switch shrink-0" checked={animationsEnabled} @change="toggleAnimations" />
+                    </label>
+                    <label class="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-line bg-surface-2 px-3.5 py-2.5">
+                        <div class="min-w-0 flex-1">
+                            <div class="text-[13.5px] font-medium">{shared.tr("settings.app.aurora")}</div>
+                            <div class="text-[11.5px] text-subtle">{shared.tr("settings.app.auroraDesc")}</div>
+                        </div>
+                        <input type="checkbox" class="volt-switch shrink-0" checked={auroraEnabled} @change="toggleAurora" />
+                    </label>
+                    <label class="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-line bg-surface-2 px-3.5 py-2.5">
+                        <div class="min-w-0 flex-1">
+                            <div class="text-[13.5px] font-medium">{shared.tr("settings.app.reducedGlass")}</div>
+                            <div class="text-[11.5px] text-subtle">{shared.tr("settings.app.reducedGlassDesc")}</div>
+                        </div>
+                        <input type="checkbox" class="volt-switch shrink-0" checked={reducedTransparency} @change="toggleReducedTransparency" />
+                    </label>
+                    <label class="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-line bg-surface-2 px-3.5 py-2.5">
+                        <div class="min-w-0 flex-1">
+                            <div class="text-[13.5px] font-medium">{shared.tr("settings.app.showFps")}</div>
+                            <div class="text-[11.5px] text-subtle">{shared.tr("settings.app.showFpsDesc")}</div>
+                        </div>
+                        <input type="checkbox" class="volt-switch shrink-0" checked={showFps} @change="toggleShowFps" />
+                    </label>
+                </div>
+
+            {:else if section == "game"}
+                <form @submit="saveGameSettings" class="flex min-w-0 flex-col gap-4">
+                    <div class="volt-card flex min-w-0 flex-col gap-3.5">
+                        <h3 class="text-[12px] font-bold tracking-[0.12em] text-muted uppercase">{shared.tr("settings.game.window")}</h3>
+                        <label class="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-line bg-surface-2 px-3.5 py-2.5">
+                            <div class="min-w-0 flex-1">
+                                <div class="text-[13.5px] font-medium">{shared.tr("settings.game.customRes")}</div>
+                                <div class="text-[11.5px] text-subtle">{shared.tr("settings.game.customResDesc")}</div>
+                            </div>
+                            <input type="checkbox" class="volt-switch shrink-0" checked={customResolution} @change="toggleCustomResolution" />
+                        </label>
+                        <div class="grid items-end gap-3 sm:grid-cols-2" class:opacity-55={customResolution == false}>
+                            <div class="flex min-w-0 flex-col gap-1">
+                                <label class="text-[12px] font-semibold text-muted">{shared.tr("settings.game.width")}</label>
+                                <input class="volt-input" type="number" bind="gameWidth" min="320" max="7680" />
+                            </div>
+                            <div class="flex min-w-0 flex-col gap-1">
+                                <label class="text-[12px] font-semibold text-muted">{shared.tr("settings.game.height")}</label>
+                                <input class="volt-input" type="number" bind="gameHeight" min="240" max="4320" />
+                            </div>
+                        </div>
+                        <div class="flex flex-wrap gap-1.5">
+                            <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="applyResolutionPreset(1280, 720)">1280 &times; 720 (HD)</button>
+                            <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="applyResolutionPreset(1600, 900)">1600 &times; 900</button>
+                            <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="applyResolutionPreset(1920, 1080)">1920 &times; 1080 (FHD)</button>
+                            <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="applyResolutionPreset(2560, 1440)">2560 &times; 1440 (QHD)</button>
+                        </div>
+                        <label class="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-line bg-surface-2 px-3.5 py-2.5">
+                            <div class="min-w-0 flex-1">
+                                <div class="text-[13.5px] font-medium">{shared.tr("settings.game.fullscreen")}</div>
+                                <div class="text-[11.5px] text-subtle">{shared.tr("settings.game.fullscreenDesc")}</div>
+                            </div>
+                            <input type="checkbox" class="volt-switch shrink-0" checked={startFullscreen} @change="toggleStartFullscreen" />
+                        </label>
+                    </div>
+
+                    {#if isLinuxHost()}
+                        <div class="volt-card flex min-w-0 flex-col gap-2.5">
+                            <h3 class="text-[12px] font-bold tracking-[0.12em] text-muted uppercase">{shared.tr("settings.game.perf")}</h3>
+                            <?nv
+                            var hasGamemode = shared.boolOf(sysInfo, "hasGamemode", false)
+                            var hasMangohud = shared.boolOf(sysInfo, "hasMangohud", false)
+                            ?>
+                            <label class="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-line bg-surface-2 px-3.5 py-2.5">
+                                <div class="min-w-0 flex-1">
+                                    <div class="flex flex-wrap items-center gap-2 text-[13.5px] font-medium">
+                                        <span>{shared.tr("settings.game.gamemode")}</span>
+                                        {#if hasGamemode}
+                                            <span class="rounded-md border border-success/35 bg-success-soft px-1.5 py-0.5 text-[10px] font-semibold text-success">{shared.tr("settings.game.available")}</span>
+                                        {:else}
+                                            <span class="rounded-md border border-line bg-surface-3 px-1.5 py-0.5 text-[10px] font-semibold text-subtle">{shared.tr("settings.game.notFound")}</span>
+                                        {/if}
+                                    </div>
+                                    <div class="text-[11.5px] text-subtle">{shared.tr("settings.game.gamemodeDesc")}</div>
+                                </div>
+                                <input type="checkbox" class="volt-switch shrink-0" checked={enableGamemode} @change="toggleGamemode" />
+                            </label>
+                            <label class="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-line bg-surface-2 px-3.5 py-2.5">
+                                <div class="min-w-0 flex-1">
+                                    <div class="flex flex-wrap items-center gap-2 text-[13.5px] font-medium">
+                                        <span>{shared.tr("settings.game.mangohud")}</span>
+                                        {#if hasMangohud}
+                                            <span class="rounded-md border border-success/35 bg-success-soft px-1.5 py-0.5 text-[10px] font-semibold text-success">{shared.tr("settings.game.available")}</span>
+                                        {:else}
+                                            <span class="rounded-md border border-line bg-surface-3 px-1.5 py-0.5 text-[10px] font-semibold text-subtle">{shared.tr("settings.game.notFound")}</span>
+                                        {/if}
+                                    </div>
+                                    <div class="text-[11.5px] text-subtle">{shared.tr("settings.game.mangohudDesc")}</div>
+                                </div>
+                                <input type="checkbox" class="volt-switch shrink-0" checked={enableMangohud} @change="toggleMangohud" />
+                            </label>
+                            <label class="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-line bg-surface-2 px-3.5 py-2.5">
+                                <div class="min-w-0 flex-1">
+                                    <div class="text-[13.5px] font-medium">{shared.tr("settings.game.dgpu")}</div>
+                                    <div class="text-[11.5px] text-subtle">{shared.tr("settings.game.dgpuDesc")}</div>
+                                </div>
+                                <input type="checkbox" class="volt-switch shrink-0" checked={useDedicatedGpu} @change="toggleDedicatedGpu" />
+                            </label>
+                        </div>
+                    {/if}
+
+                    <div class="volt-card flex min-w-0 flex-col gap-3.5">
+                        <h3 class="text-[12px] font-bold tracking-[0.12em] text-muted uppercase">{shared.tr("settings.game.hooks")}</h3>
+                        <div class="flex min-w-0 flex-col gap-1">
+                            <label class="text-[12px] font-semibold text-muted">{shared.tr("settings.game.wrapper")}</label>
+                            <input class="volt-input font-mono text-[12.5px]" bind="defaultWrapperCommand" placeholder="prime-run" />
+                            <span class="text-[11px] text-subtle">{shared.tr("settings.game.wrapperHint")}</span>
+                        </div>
+                        <div class="flex min-w-0 flex-col gap-1">
+                            <label class="text-[12px] font-semibold text-muted">{shared.tr("settings.game.envVars")}</label>
+                            <textarea class="volt-input min-h-[76px] font-mono text-[12px]" bind="defaultEnvVars" placeholder="__GL_THREADED_OPTIMIZATIONS=1"></textarea>
+                        </div>
+                        <div class="grid items-end gap-3 sm:grid-cols-2">
+                            <div class="flex min-w-0 flex-col gap-1">
+                                <label class="text-[12px] font-semibold text-muted">{shared.tr("settings.game.preLaunch")}</label>
+                                <input class="volt-input font-mono text-[12px]" bind="defaultPreLaunchCommand" placeholder="echo starting..." />
+                            </div>
+                            <div class="flex min-w-0 flex-col gap-1">
+                                <label class="text-[12px] font-semibold text-muted">{shared.tr("settings.game.postExit")}</label>
+                                <input class="volt-input font-mono text-[12px]" bind="defaultPostExitCommand" placeholder="echo exited" />
+                            </div>
+                        </div>
+                        <div class="flex justify-end">
+                            <button type="submit" class="volt-btn volt-btn-launch volt-btn-md">{shared.tr("common.save")}</button>
+                        </div>
+                    </div>
+                </form>
+
+            {:else if section == "java"}
+                <form @submit="saveJava" class="flex min-w-0 flex-col gap-4">
+                    <div class="volt-card flex min-w-0 flex-col gap-4">
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                            <h3 class="text-[12px] font-bold tracking-[0.12em] text-muted uppercase">{shared.tr("settings.java.memory")}</h3>
+                            <span class="rounded-full border border-line bg-surface-2 px-2.5 py-0.5 text-[11.5px] font-semibold text-muted">
+                                {formatRamGb(memoryMb)} / {formatRamGb(hostTotalRamMb())} {shared.tr("settings.java.sysRam")}
+                            </span>
+                        </div>
+
+                        <?nv
+                        var maxRamStyle = ramPercentStyle(memoryMb)
+                        var minRamStyle = ramPercentStyle(minMemoryMb)
+                        ?>
+                        <div class="relative h-2.5 overflow-hidden rounded-full border border-line bg-surface-2">
+                            <div class="absolute inset-y-0 left-0 rounded-full bg-accent/45 transition-all" style={maxRamStyle}></div>
+                            <div class="absolute inset-y-0 left-0 rounded-full bg-accent transition-all" style={minRamStyle}></div>
+                        </div>
+
+                        <div class="flex flex-wrap gap-1.5">
+                            {#for presetMb in ramPresetsMb()}
+                                <button type="button" @click="applyRamPreset(presetMb)" class="volt-btn volt-btn-sm" class:volt-btn-primary={memoryMb == presetMb} class:volt-btn-secondary={memoryMb != presetMb}>{formatRamGb(presetMb)}</button>
+                            {/for}
+                        </div>
+
+                        <div class="grid gap-4 sm:grid-cols-2">
+                            <div class="flex min-w-0 flex-col gap-2 rounded-xl border border-line bg-surface-2 p-3">
+                                <div class="flex items-center justify-between gap-2 text-[12px]">
+                                    <label class="font-semibold text-muted">{shared.tr("settings.java.minRam")}</label>
+                                    <span class="font-mono font-bold text-fg">{minMemoryMb} MB ({formatRamGb(minMemoryMb)})</span>
+                                </div>
+                                <input type="range" class="volt-range" bind="minMemoryMb" @change="saveJava" min="256" max={maxRamSliderLimit()} step="256" />
+                                <input class="volt-input text-[12.5px]" type="number" bind="minMemoryMb" min="256" max="65536" step="256" />
+                            </div>
+                            <div class="flex min-w-0 flex-col gap-2 rounded-xl border border-line bg-surface-2 p-3">
+                                <div class="flex items-center justify-between gap-2 text-[12px]">
+                                    <label class="font-semibold text-muted">{shared.tr("settings.java.maxRam")}</label>
+                                    <span class="font-mono font-bold text-accent">{memoryMb} MB ({formatRamGb(memoryMb)})</span>
+                                </div>
+                                <input type="range" class="volt-range" bind="memoryMb" @change="saveJava" min="512" max={maxRamSliderLimit()} step="256" />
+                                <input class="volt-input text-[12.5px]" type="number" bind="memoryMb" min="512" max="65536" step="256" />
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="volt-card flex min-w-0 flex-col gap-3.5">
+                        <div>
+                            <h3 class="text-[12px] font-bold tracking-[0.12em] text-muted uppercase">{shared.tr("settings.java.jvm")}</h3>
+                            <p class="mt-0.5 text-[11.5px] text-subtle">{shared.tr("settings.java.jvmHint")}</p>
+                        </div>
+                        <div class="flex flex-wrap items-center gap-1.5">
+                            <span class="mr-1 text-[11px] font-semibold text-subtle">{shared.tr("settings.java.presets")}:</span>
+                            <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click='applyJvmPreset("g1gc")'>{shared.tr("settings.java.presetG1gc")}</button>
+                            <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click='applyJvmPreset("zgc")'>Gen ZGC (Java 21/25)</button>
+                            <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click='applyJvmPreset("shenandoah")'>Shenandoah</button>
+                            <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click='applyJvmPreset("aikar")'>Aikar / Modpacks</button>
+                            <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm" @click='applyJvmPreset("minimal")'>Minimal</button>
+                        </div>
+                        <textarea class="volt-input min-h-[72px] font-mono text-[12px]" bind="defaultJvmArgs" placeholder="-XX:+UseG1GC -XX:+ParallelRefProcEnabled"></textarea>
+
+                        <div class="flex min-w-0 flex-col gap-1">
+                            <label class="text-[12px] font-semibold text-muted">{shared.tr("settings.java.path")}</label>
+                            <div class="flex min-w-0 gap-2">
+                                <input class="volt-input min-w-0 flex-1 font-mono text-[12.5px]" bind="javaPath" placeholder={shared.tr("settings.java.pathHint")} />
+                                {#if javaPath.trim() != ""}
+                                    <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm shrink-0" @click="clearGlobalJavaPath">{shared.tr("settings.java.clearPath")}</button>
+                                {/if}
+                            </div>
+                        </div>
+
+                        <div class="flex justify-end">
+                            <button type="submit" class="volt-btn volt-btn-launch volt-btn-md">{shared.tr("common.save")}</button>
+                        </div>
+                    </div>
+                </form>
+
+                <div class="volt-card flex min-w-0 flex-col gap-3">
+                    <div>
+                        <h3 class="text-[12px] font-bold tracking-[0.12em] text-muted uppercase">{shared.tr("settings.java.temurinTitle")}</h3>
+                        <p class="mt-0.5 text-[12px] text-subtle">{shared.tr("settings.java.temurinHint")}</p>
+                    </div>
+                    <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        {#for major in installableJavaMajors()}
+                            <?nv
+                            var installing = isJavaInstalling(major)
+                            var managed = isJavaManaged(major)
+                            var detected = isJavaDetected(major)
+                            ?>
+                            <div class="flex min-w-0 items-center justify-between gap-2 overflow-hidden rounded-xl border border-line bg-surface-2 px-3 py-2.5">
+                                <div class="min-w-0 flex-1">
+                                    <div class="flex flex-wrap items-center gap-1.5">
+                                        <span class="text-[13.5px] font-bold">Java {major}</span>
+                                        {#if managed}
+                                            <span class="rounded-md border border-success/35 bg-success-soft px-1.5 py-0.5 text-[10px] font-semibold text-success">{shared.tr("settings.java.managedBadge")}</span>
+                                        {:else if detected}
+                                            <span class="rounded-md border border-line bg-surface-3 px-1.5 py-0.5 text-[10px] font-semibold text-muted">{shared.tr("settings.java.systemBadge")}</span>
+                                        {/if}
+                                    </div>
+                                    <div class="truncate text-[11.5px] text-subtle">{javaVersionHint(major)}</div>
+                                </div>
+                                {#if installing}
+                                    <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm shrink-0" disabled="true">
+                                        {@html shared.iconSvg("loader", "size-3.5 animate-spin")}
+                                        <span>{javaInstallLabel(major)}</span>
+                                    </button>
+                                {:else if managed}
+                                    <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm shrink-0 border-success/35 bg-success-soft text-success" disabled="true">
+                                        {@html shared.iconSvg("check", "size-3.5")}
+                                        <span>{shared.tr("common.installed")}</span>
+                                    </button>
+                                {:else}
+                                    <button type="button" class="volt-btn volt-btn-primary volt-btn-sm shrink-0" @click="installJavaVersion(major)">
+                                        {@html shared.iconSvg("download", "size-3.5")}
+                                        <span>{shared.tr("common.install")}</span>
+                                    </button>
+                                {/if}
+                            </div>
+                        {/for}
+                    </div>
+                </div>
+
+                <div class="volt-card flex min-w-0 flex-col gap-2.5">
+                    <div class="flex items-center justify-between gap-2">
+                        <h3 class="text-[12px] font-bold tracking-[0.12em] text-muted uppercase">{shared.tr("settings.java.detected")}</h3>
+                        <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm" disabled={javaLoading} @click="refreshJavaRuntimes">
+                            {#if javaLoading}
+                                {@html shared.iconSvg("loader", "size-3.5 animate-spin")}
+                            {:else}
+                                {@html shared.iconSvg("refresh", "size-3.5")}
+                            {/if}
+                            <span>{shared.tr("common.refresh")}</span>
+                        </button>
+                    </div>
+                    <div class="flex max-h-[280px] min-w-0 flex-col gap-1.5 overflow-y-auto">
+                        {#if shared.arrOf(javaRuntimes, "detected").length() == 0}
+                            <div class="rounded-lg border border-line bg-surface-2 px-3 py-2.5 text-[12px] text-subtle">{shared.tr("settings.java.noDetected")}</div>
+                        {:else}
+                            {#for runtime in shared.arrOf(javaRuntimes, "detected")}
+                                <?nv
+                                var rtMajor = shared.intOf(runtime, "majorVersion", 0)
+                                var rtPath = shared.strOf(runtime, "path", "")
+                                var rtPinned = isRuntimePinned(rtMajor, rtPath)
+                                ?>
+                                <div class="flex min-w-0 items-center justify-between gap-3 overflow-hidden rounded-lg border border-line bg-surface-2 px-3 py-2 text-[12.5px]">
+                                    <div class="min-w-0 flex-1">
+                                        <div class="flex flex-wrap items-center gap-1.5">
+                                            <span class="font-semibold">Java {rtMajor} ({shared.strOf(runtime, "version", "")})</span>
+                                            {#if shared.boolOf(runtime, "managed", false)}
+                                                <span class="rounded-md border border-success/35 bg-success-soft px-1.5 py-0.5 text-[10px] font-semibold text-success">{shared.tr("settings.java.managedBadge")}</span>
+                                            {:else}
+                                                <span class="rounded-md border border-line bg-surface-3 px-1.5 py-0.5 text-[10px] font-semibold text-muted">{shared.tr("settings.java.systemBadge")}</span>
+                                            {/if}
+                                            {#if rtPinned}
+                                                <span class="rounded-md border border-[var(--accent-border)] bg-accent-soft px-1.5 py-0.5 text-[10px] font-semibold text-accent">{shared.tr("settings.java.pinnedBadge")} {rtMajor}</span>
+                                            {/if}
+                                        </div>
+                                        <div class="truncate font-mono text-[11px] text-subtle">{rtPath}</div>
+                                    </div>
+                                    <button type="button" class="volt-btn volt-btn-sm shrink-0" class:volt-btn-primary={rtPinned} class:volt-btn-secondary={rtPinned == false} @click="togglePinRuntime(rtMajor, rtPath)">
+                                        {#if rtPinned}
+                                            {shared.tr("settings.java.unpinMajor")}
+                                        {:else}
+                                            {shared.tr("settings.java.pinMajor")} {rtMajor}
+                                        {/if}
+                                    </button>
+                                </div>
+                            {/for}
+                        {/if}
+                    </div>
+                </div>
+
+            {:else if section == "downloads"}
+                <form @submit="saveDownloadsBackups" class="flex min-w-0 flex-col gap-4">
+                    <div class="volt-card flex min-w-0 flex-col gap-3.5">
+                        <div class="flex items-center justify-between gap-2">
+                            <div class="min-w-0 flex-1">
+                                <h3 class="text-[12px] font-bold tracking-[0.12em] text-muted uppercase">{shared.tr("settings.dl.network")}</h3>
+                                <p class="mt-0.5 text-[12px] text-subtle">{shared.tr("settings.dl.threadsDesc")}</p>
+                            </div>
+                            <span class="shrink-0 rounded-full border border-[var(--accent-border)] bg-accent-soft px-3 py-0.5 font-mono text-[13px] font-bold text-accent">{downloadThreads}</span>
+                        </div>
+                        <input type="range" class="volt-range" bind="downloadThreads" @change="saveDownloadsBackups" min="1" max="32" step="1" />
+                        <div class="flex flex-wrap gap-1.5">
+                            <button type="button" @click="applyThreadPreset(4)" class="volt-btn volt-btn-sm" class:volt-btn-primary={downloadThreads == 4} class:volt-btn-secondary={downloadThreads != 4}>4</button>
+                            <button type="button" @click="applyThreadPreset(8)" class="volt-btn volt-btn-sm" class:volt-btn-primary={downloadThreads == 8} class:volt-btn-secondary={downloadThreads != 8}>8</button>
+                            <button type="button" @click="applyThreadPreset(16)" class="volt-btn volt-btn-sm" class:volt-btn-primary={downloadThreads == 16} class:volt-btn-secondary={downloadThreads != 16}>16</button>
+                            <button type="button" @click="applyThreadPreset(24)" class="volt-btn volt-btn-sm" class:volt-btn-primary={downloadThreads == 24} class:volt-btn-secondary={downloadThreads != 24}>24</button>
+                        </div>
+                    </div>
+
+                    <div class="volt-card flex min-w-0 flex-col gap-3.5">
+                        <h3 class="text-[12px] font-bold tracking-[0.12em] text-muted uppercase">{shared.tr("settings.dl.backups")}</h3>
+                        <label class="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-line bg-surface-2 px-3.5 py-2.5">
+                            <div class="min-w-0 flex-1">
+                                <div class="text-[13.5px] font-medium">{shared.tr("settings.dl.backupBefore")}</div>
+                                <div class="text-[11.5px] text-subtle">{shared.tr("settings.dl.backupBeforeDesc")}</div>
+                            </div>
+                            <input type="checkbox" class="volt-switch shrink-0" checked={backupBeforePackUpdate} @change="toggleBackupBeforeUpdate" />
+                        </label>
+                        <div class="flex min-w-0 flex-col gap-2 rounded-xl border border-line bg-surface-2 p-3">
+                            <div class="flex items-center justify-between gap-2 text-[12.5px]">
+                                <div class="min-w-0 flex-1">
+                                    <div class="font-semibold">{shared.tr("settings.dl.backupsKeep")}</div>
+                                    <div class="text-[11px] text-subtle">{shared.tr("settings.dl.backupsKeepDesc")}</div>
+                                </div>
+                                <span class="shrink-0 font-mono text-[13px] font-bold text-accent">{backupsToKeep}</span>
+                            </div>
+                            <input type="range" class="volt-range" bind="backupsToKeep" @change="saveDownloadsBackups" min="0" max="50" step="1" />
+                        </div>
+                        <div class="flex justify-end">
+                            <button type="submit" class="volt-btn volt-btn-launch volt-btn-md">{shared.tr("common.save")}</button>
+                        </div>
+                    </div>
+                </form>
+
+            {:else if section == "providers"}
+                <div class="volt-card flex min-w-0 flex-col gap-3.5">
+                    <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface-2 p-4">
+                        <div class="min-w-0 flex-1">
+                            <div class="flex flex-wrap items-center gap-2">
+                                <span class="text-[14.5px] font-bold">Discord Rich Presence</span>
+                                <?nv var discordState = shared.strOf(discordStatus, "state", "idle") ?>
+                                <span class="rounded-md border px-2 py-0.5 text-[10.5px] font-semibold" class:border-success/35={discordState == "connected"} class:bg-success-soft={discordState == "connected"} class:text-success={discordState == "connected"} class:border-line={discordState != "connected"} class:bg-surface-3={discordState != "connected"} class:text-muted={discordState != "connected"}>{discordState}</span>
+                            </div>
+                            <div class="mt-1 text-[12px] text-subtle">{shared.tr("settings.prov.discordDesc")}</div>
+                            {#if shared.strOf(discordStatus, "message", "") != ""}
+                                <div class="mt-1 text-[12px] text-muted">{shared.strOf(discordStatus, "message", "")}</div>
+                            {/if}
+                        </div>
+                        <div class="flex shrink-0 items-center gap-2">
+                            <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm" @click="refreshDiscordStatus">{shared.tr("settings.prov.checkStatus")}</button>
+                            <button type="button" @click="toggleDiscord" class="volt-btn volt-btn-sm" class:volt-btn-primary={discordPresence} class:volt-btn-secondary={discordPresence == false}>
+                                {shared.pickStr(discordPresence, shared.tr("common.enabled"), shared.tr("common.disabled"))}
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="grid gap-3 sm:grid-cols-2">
+                        <div class="min-w-0 rounded-xl border border-line bg-surface-2 p-4">
+                            <div class="flex items-center justify-between gap-2">
+                                <span class="text-[14px] font-bold">{shared.tr("settings.prov.modrinth")}</span>
+                                <span class="shrink-0 rounded-md border border-success/35 bg-success-soft px-2 py-0.5 text-[10.5px] font-semibold text-success">{shared.tr("common.enabled")}</span>
+                            </div>
+                            <p class="mt-1 text-[12px] text-subtle">{shared.tr("settings.prov.modrinthDesc")}</p>
+                        </div>
+                        <div class="min-w-0 rounded-xl border border-line bg-surface-2 p-4">
+                            <div class="flex items-center justify-between gap-2">
+                                <span class="text-[14px] font-bold">CurseForge Bridge</span>
+                                <span class="shrink-0 rounded-md border border-success/35 bg-success-soft px-2 py-0.5 text-[10.5px] font-semibold text-success">{shared.tr("common.enabled")}</span>
+                            </div>
+                            <p class="mt-1 text-[12px] text-subtle">{shared.tr("settings.prov.bridgeDesc")}</p>
+                            <div class="mt-1.5 truncate font-mono text-[11.5px] text-muted">{shared.strOf(cfg, "bridgeUrl", "https://bridge.volt-launcher.app")}</div>
+                        </div>
+                    </div>
+                </div>
+
+            {:else if section == "updates"}
+                <div class="volt-card flex min-w-0 flex-col gap-4">
+                    <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface-2 p-4">
+                        <div class="min-w-0">
+                            <div class="flex flex-wrap items-center gap-2">
+                                <span class="text-[15.5px] font-bold">VoltLauncher v{shared.strOf(updateInfo, "currentVersion", core.version())}</span>
+                                {#if shared.boolOf(updateInfo, "available", false)}
+                                    <span class="rounded-md border border-success/35 bg-success-soft px-2 py-0.5 text-[11px] font-semibold text-success">v{shared.strOf(updateInfo, "latestVersion", "")}</span>
+                                {/if}
+                            </div>
+                            <div class="mt-1 text-[12.5px] text-muted">
+                                {#if shared.boolOf(updateInfo, "available", false)}
+                                    {shared.tr("settings.upd.available")}: v{shared.strOf(updateInfo, "latestVersion", "")}
+                                {:else}
+                                    {shared.tr("settings.upd.upToDate")}
+                                {/if}
+                            </div>
+                        </div>
+                        <div class="flex flex-wrap gap-2">
+                            <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" disabled={updateChecking} @click="checkUpdatesForce">
+                                {#if updateChecking}
+                                    {@html shared.iconSvg("loader", "size-3.5 animate-spin")}
+                                {:else}
+                                    {@html shared.iconSvg("refresh", "size-3.5")}
+                                {/if}
+                                <span>{shared.tr("settings.upd.checkNow")}</span>
+                            </button>
+                            {#if shared.boolOf(updateInfo, "available", false) && shared.boolOf(updateInfo, "downloadable", false)}
+                                <button type="button" class="volt-btn volt-btn-primary volt-btn-sm" disabled={updateDownloading} @click="startUpdateDownload">
+                                    {@html shared.iconSvg("download", "size-3.5")}
+                                    <span>{shared.tr("settings.upd.download")}</span>
+                                </button>
+                            {/if}
+                            <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm" @click="openReleasePage">
+                                {@html shared.iconSvg("external", "size-3.5")}
+                                <span>{shared.tr("settings.upd.openRelease")}</span>
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="flex min-w-0 flex-col gap-2.5">
+                        <label class="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-line bg-surface-2 px-3.5 py-2.5">
+                            <div class="min-w-0 flex-1">
+                                <div class="text-[13.5px] font-medium">{shared.tr("settings.upd.auto")}</div>
+                                <div class="text-[11.5px] text-subtle">{shared.tr("settings.upd.autoDesc")}</div>
+                            </div>
+                            <input type="checkbox" class="volt-switch shrink-0" checked={autoUpdate} @change="toggleAutoUpdate" />
+                        </label>
+                        <label class="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-line bg-surface-2 px-3.5 py-2.5">
+                            <div class="min-w-0 flex-1">
+                                <div class="text-[13.5px] font-medium">{shared.tr("settings.upd.beta")}</div>
+                                <div class="text-[11.5px] text-subtle">{shared.tr("settings.upd.betaDesc")}</div>
+                            </div>
+                            <input type="checkbox" class="volt-switch shrink-0" checked={betaUpdates} @change="toggleBetaUpdates" />
+                        </label>
+                    </div>
+                </div>
+
+            {:else if section == "advanced"}
+                <div class="volt-card flex min-w-0 flex-col gap-3.5">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <h3 class="text-[12px] font-bold tracking-[0.12em] text-muted uppercase">{shared.tr("settings.adv.sysinfo")}</h3>
+                        <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="copyDiagnostics">
+                            {@html shared.iconSvg("copy", "size-3.5")}
+                            <span>{shared.tr("settings.adv.copyInfo")}</span>
+                        </button>
+                    </div>
+                    <div class="grid gap-2 sm:grid-cols-3">
+                        <div class="min-w-0 rounded-xl border border-line bg-surface-2 px-3 py-2.5">
+                            <div class="text-[11px] text-subtle">OS / Arch</div>
+                            <div class="mt-0.5 truncate font-mono text-[13px] font-semibold">{shared.strOf(sysInfo, "os", "linux")} / {shared.strOf(sysInfo, "arch", "x64")}</div>
+                        </div>
+                        <div class="min-w-0 rounded-xl border border-line bg-surface-2 px-3 py-2.5">
+                            <div class="text-[11px] text-subtle">CPU</div>
+                            <div class="mt-0.5 truncate font-mono text-[13px] font-semibold">{shared.intOf(sysInfo, "cpuCores", 0)} Cores</div>
+                        </div>
+                        <div class="min-w-0 rounded-xl border border-line bg-surface-2 px-3 py-2.5">
+                            <div class="text-[11px] text-subtle">{shared.tr("settings.java.sysRam")}</div>
+                            <div class="mt-0.5 truncate font-mono text-[13px] font-semibold">{formatRamGb(shared.intOf(sysInfo, "availableMemoryMb", 0))} / {formatRamGb(hostTotalRamMb())}</div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="volt-card flex min-w-0 flex-col gap-3">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                            <h3 class="text-[12px] font-bold tracking-[0.12em] text-muted uppercase">{shared.tr("settings.adv.storage")}</h3>
+                            <div class="mt-0.5 text-[12px] text-subtle">{shared.tr("settings.adv.totalUsed")}: <strong class="text-fg">{shared.formatBytes(shared.intOf(storageInfo, "totalBytes", 0))}</strong></div>
+                        </div>
+                        <div class="flex flex-wrap gap-2">
+                            <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm" disabled={storageLoading} @click="refreshStorage">
+                                {#if storageLoading}
+                                    {@html shared.iconSvg("loader", "size-3.5 animate-spin")}
+                                {:else}
+                                    {@html shared.iconSvg("refresh", "size-3.5")}
+                                {/if}
+                                <span>{shared.tr("common.refresh")}</span>
+                            </button>
+                            <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" disabled={cacheClearing} @click="clearLauncherCache">
+                                {#if cacheClearing}
+                                    {@html shared.iconSvg("loader", "size-3.5 animate-spin")}
+                                    <span>{shared.tr("settings.adv.clearingCache")}</span>
+                                {:else}
+                                    {@html shared.iconSvg("trash", "size-3.5")}
+                                    <span>{shared.tr("settings.adv.clearCache")}</span>
+                                {/if}
+                            </button>
+                        </div>
+                    </div>
+                    <div class="grid gap-2 sm:grid-cols-2">
+                        {#for item in shared.arrOf(storageInfo, "items")}
+                            <?nv
+                            var itemBytes = shared.intOf(item, "bytes", 0)
+                            var barStyle = storageItemBarStyle(itemBytes)
+                            ?>
+                            <div class="flex min-w-0 flex-col gap-1.5 rounded-xl border border-line bg-surface-2 px-3 py-2">
+                                <div class="flex items-center justify-between gap-2 text-[12px]">
+                                    <span class="truncate font-semibold">{storageItemLabel(shared.strOf(item, "id", ""))}</span>
+                                    <span class="shrink-0 font-mono text-muted">{shared.formatBytes(itemBytes)}</span>
+                                </div>
+                                <div class="h-1.5 overflow-hidden rounded-full bg-surface-3">
+                                    <div class="h-full rounded-full bg-accent/80" style={barStyle}></div>
+                                </div>
+                            </div>
+                        {/for}
+                    </div>
+                </div>
+
+                <div class="volt-card flex min-w-0 flex-col gap-2.5">
+                    <h3 class="text-[12px] font-bold tracking-[0.12em] text-muted uppercase">{shared.tr("settings.adv.dirs")}</h3>
+                    <div class="grid gap-2 sm:grid-cols-2">
+                        {#for dirItem in directories}
+                            <div class="flex min-w-0 items-center justify-between gap-2 overflow-hidden rounded-xl border border-line bg-surface-2 px-3 py-2">
+                                <div class="min-w-0 flex-1">
+                                    <div class="truncate text-[13px] font-semibold">{shared.strOf(dirItem, "label", shared.strOf(dirItem, "id", ""))}</div>
+                                    <div class="truncate font-mono text-[11px] text-subtle">{shared.strOf(dirItem, "path", "")}</div>
+                                </div>
+                                <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm shrink-0" @click='openDirectory(dirItem["id"])'>
+                                    {@html shared.iconSvg("folder", "size-3.5")}
+                                    <span>{shared.tr("common.openFolder")}</span>
+                                </button>
+                            </div>
+                        {/for}
+                    </div>
+                </div>
+
+                <div class="volt-card flex min-w-0 flex-col gap-3 border-danger/30">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <h3 class="text-[12px] font-bold tracking-[0.12em] text-danger-text uppercase">{shared.tr("settings.adv.danger")}</h3>
+                        <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="copySettingsJson">
+                            {@html shared.iconSvg("copy", "size-3.5")}
+                            <span>{shared.tr("settings.adv.exportJson")}</span>
+                        </button>
+                    </div>
+                    <div class="flex flex-wrap items-center justify-between gap-3">
+                        <div class="min-w-0 flex-1">
+                            <div class="text-[14px] font-bold">{shared.tr("settings.reset")}</div>
+                            <div class="text-[12px] text-muted">{shared.tr("settings.adv.resetDesc")}</div>
+                        </div>
+                        {#if confirmReset}
+                            <div class="flex flex-wrap items-center gap-2">
+                                <span class="text-[12px] font-semibold text-danger-text">{shared.tr("settings.resetConfirm")}</span>
+                                <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="cancelResetSettings">{shared.tr("common.cancel")}</button>
+                                <button type="button" class="volt-btn volt-btn-danger volt-btn-sm" @click="resetAllSettings">{shared.tr("settings.resetConfirmBtn")}</button>
+                            </div>
+                        {:else}
+                            <button type="button" class="volt-btn volt-btn-danger volt-btn-md shrink-0" @click="askResetSettings">{shared.tr("settings.reset")}</button>
+                        {/if}
+                    </div>
+                </div>
+            {/if}
+        </div>
+    </div>
+</div>

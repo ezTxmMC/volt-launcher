@@ -1,0 +1,243 @@
+package common
+
+import src/core
+import bytes
+import hash
+import os
+import zlib
+
+// Reading zip archives (pack archives, Solder mod zips, the jars inside
+// them): the central directory, stored and deflated entries, Zip64 sizes,
+// and a CRC-32 check of every entry that is read.
+//
+// zlib.decompress() wants a zlib stream; a zip entry is raw deflate data, so
+// a two byte zlib header is put in front (the decompressor skips it and does
+// not need the Adler-32 trailer).
+
+private final PV_ZIP_EOCD = 0x06054b50
+private final PV_ZIP_CENTRAL = 0x02014b50
+private final PV_ZIP_LOCAL = 0x04034b50
+private final PV_ZIP64_LOCATOR = 0x07064b50
+private final PV_ZIP64_EOCD = 0x06064b50
+private final PV_U32_MAX = 4294967295
+
+define class PvZipEntry {
+    private string name: get, set
+    private integer compression: get, set
+    private integer crc: get, set
+    private integer compressedSize: get, set
+    private integer size: get, set
+    private integer localOffset: get, set
+    private bool directory: get, set
+}
+
+define class PvZip {
+    private string label: get, set
+    private string data: get, set
+    private array entries: get, set
+}
+
+method le16(string data, integer at): integer {
+    return bytes.u8(data, at) + bytes.u8(data, at + 1) * 256
+}
+
+method le32(string data, integer at): integer {
+    return le16(data, at) + le16(data, at + 2) * 65536
+}
+
+method le64(string data, integer at): integer {
+    return le32(data, at) + le32(data, at + 4) * 4294967296
+}
+
+method zipBroken(string label, string why): object {
+    return core.upstream(label + " is not a valid zip archive (" + why + ")")
+}
+
+// Opens the zip archive in `file`.
+method zipOpenFile(string file, string label): PvZip {
+    if (os.isFile(file) == false) {
+        core.internal("archive '" + file + "' is missing")
+    }
+    return zipOpenData(os.readFile(file), label)
+}
+
+method zipFindCentralDir(string data, string label): map<string, object> {
+    var size = bytes.size(data)
+    if (size < 22) {
+        zipBroken(label, "too short")
+    }
+    // The end of central directory record: the last one within the comment range.
+    var eocd = -1
+    var at = size - 22
+    var lowest = size - 22 - 65535
+    if (lowest < 0) {
+        lowest = 0
+    }
+    while (at >= lowest) {
+        if (bytes.u8(data, at) == 0x50 && bytes.u8(data, at + 1) == 0x4b && le32(data, at) == PV_ZIP_EOCD) {
+            eocd = at
+            break
+        }
+        at = at - 1
+    }
+    if (eocd < 0) {
+        zipBroken(label, "no end of central directory")
+    }
+    var count = le16(data, eocd + 10)
+    var cdOffset = le32(data, eocd + 16)
+    if ((count == 65535 || cdOffset == PV_U32_MAX) && eocd >= 20 && le32(data, eocd - 20) == PV_ZIP64_LOCATOR) {
+        var z64 = le64(data, eocd - 12)
+        if (z64 < 0 || z64 + 56 > size || le32(data, z64) != PV_ZIP64_EOCD) {
+            zipBroken(label, "bad Zip64 record")
+        }
+        count = le64(data, z64 + 32)
+        cdOffset = le64(data, z64 + 48)
+    }
+    if (cdOffset < 0 || cdOffset > size) {
+        zipBroken(label, "central directory out of range")
+    }
+    return {"count": count, "offset": cdOffset}
+}
+
+method zipApplyZip64Extra(string data, integer extraStart, integer extraLen, integer usize, integer csize, integer local): map<string, object> {
+    var nextSize = usize
+    var nextCompressed = csize
+    var nextLocal = local
+    var extraPos = extraStart
+    var extraEnd = extraStart + extraLen
+    while (extraPos + 4 <= extraEnd) {
+        var id = le16(data, extraPos)
+        var blockLen = le16(data, extraPos + 2)
+        if (id == 1) {
+            var fieldPos = extraPos + 4
+            var blockEnd = fieldPos + blockLen
+            if (nextSize == PV_U32_MAX && fieldPos + 8 <= blockEnd) {
+                nextSize = le64(data, fieldPos)
+                fieldPos = fieldPos + 8
+            }
+            if (nextCompressed == PV_U32_MAX && fieldPos + 8 <= blockEnd) {
+                nextCompressed = le64(data, fieldPos)
+                fieldPos = fieldPos + 8
+            }
+            if (nextLocal == PV_U32_MAX && fieldPos + 8 <= blockEnd) {
+                nextLocal = le64(data, fieldPos)
+            }
+        }
+        extraPos = extraPos + 4 + blockLen
+    }
+    return {"size": nextSize, "compressedSize": nextCompressed, "localOffset": nextLocal}
+}
+
+method zipParseCentralEntry(string data, string label, integer pos, integer index): map<string, object> {
+    var size = bytes.size(data)
+    if (pos + 46 > size || le32(data, pos) != PV_ZIP_CENTRAL) {
+        zipBroken(label, "bad central directory entry " + index)
+    }
+    var compression = le16(data, pos + 10)
+    var crc = le32(data, pos + 16)
+    var csize = le32(data, pos + 20)
+    var usize = le32(data, pos + 24)
+    var nameLen = le16(data, pos + 28)
+    var extraLen = le16(data, pos + 30)
+    var commentLen = le16(data, pos + 32)
+    var local = le32(data, pos + 42)
+    var nextPos = pos + 46 + nameLen + extraLen + commentLen
+    if (nextPos > size) {
+        zipBroken(label, "central directory entry " + index + " out of range")
+    }
+    var name = bytes.slice(data, pos + 46, pos + 46 + nameLen).replace("\\", "/")
+    if (usize == PV_U32_MAX || csize == PV_U32_MAX || local == PV_U32_MAX) {
+        // Zip64 extended information: the fields that overflowed, in order.
+        var fixed = zipApplyZip64Extra(data, pos + 46 + nameLen, extraLen, usize, csize, local)
+        usize = fixed["size"]
+        csize = fixed["compressedSize"]
+        local = fixed["localOffset"]
+    }
+    var entry = PvZipEntry{
+        name = name,
+        compression = compression,
+        crc = crc,
+        compressedSize = csize,
+        size = usize,
+        localOffset = local,
+        directory = name.endsWith("/")
+    }
+    return {"entry": entry, "next": nextPos}
+}
+
+// Opens a zip archive held in memory (a nested jar).
+method zipOpenData(string data, string label): PvZip {
+    var directory = zipFindCentralDir(data, label)
+    integer count = directory["count"]
+    integer pos = directory["offset"]
+    var entries = []
+    var i = 0
+    while (i < count) {
+        var parsed = zipParseCentralEntry(data, label, pos, i)
+        entries.append(parsed["entry"])
+        pos = parsed["next"]
+        i = i + 1
+    }
+    return PvZip{label = label, data = data, entries = entries}
+}
+
+method zipDecompress(PvZip zip, PvZipEntry entry, string raw): string {
+    if (entry.compression() == 0) {
+        return raw
+    }
+    if (entry.compression() != 8) {
+        zipBroken(zip.label(), "'" + entry.name() + "' uses unsupported compression method " + entry.compression())
+        return ""
+    }
+    if (entry.size() == 0) {
+        return ""
+    }
+    var content = core.inflateRaw(raw, entry.size())
+    if (core.inflateRawFailed()) {
+        zipBroken(zip.label(), "'" + entry.name() + "' does not inflate")
+    }
+    return content
+}
+
+// The bytes of an entry, checked against its CRC-32.
+method zipRead(PvZip zip, PvZipEntry entry): string {
+    var data = zip.data()
+    var size = bytes.size(data)
+    var at = entry.localOffset()
+    if (at < 0 || at + 30 > size || le32(data, at) != PV_ZIP_LOCAL) {
+        zipBroken(zip.label(), "bad local header for '" + entry.name() + "'")
+    }
+    var start = at + 30 + le16(data, at + 26) + le16(data, at + 28)
+    var end = start + entry.compressedSize()
+    if (end > size || entry.compressedSize() < 0) {
+        zipBroken(zip.label(), "'" + entry.name() + "' is cut short")
+    }
+    var raw = data.substring(start, end)
+    var content = zipDecompress(zip, entry, raw)
+    if (bytes.size(content) != entry.size()) {
+        zipBroken(zip.label(), "'" + entry.name() + "' has the wrong size")
+    }
+    if (hash.crc32(content) != entry.crc()) {
+        zipBroken(zip.label(), "CRC mismatch in '" + entry.name() + "'")
+    }
+    return content
+}
+
+// The entry named exactly `name`, or null.
+method zipFind(PvZip zip, string name): object {
+    for (entry in zip.entries()) {
+        if (entry.name() == name) {
+            return entry
+        }
+    }
+    return core.none()
+}
+
+// The content of the entry `name`, or "" when there is none (or it is a directory).
+method zipReadNamed(PvZip zip, string name): string {
+    var entry = zipFind(zip, name)
+    if (core.isNull(entry) || entry.directory()) {
+        return ""
+    }
+    return zipRead(zip, entry)
+}

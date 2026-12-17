@@ -1,0 +1,742 @@
+package shared
+
+import base64
+import bytes
+import math
+import os
+import path
+import web
+import "github.com/ezTxmMC/nvh-tailwindcss/tailwindcss"
+
+// Tailwind CSS compilation via nvh-tailwindcss, dynamic appearance tokens,
+// embedded PNG assets (for offline native WebView), and zero-dependency WebGL 3D Minecraft skin+cape viewer.
+
+final DEFAULT_ACCENT = "#00b2ff"
+final ACCENT_SWATCHES = [
+    "#00b2ff", "#6c63ff", "#8b5cf6", "#ec4899", "#10b981",
+    "#00ffcc", "#f59e0b", "#ef4444", "#f97316", "#64748b"
+]
+
+final DEFAULT_SKIN_DATA_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAzElEQVR42u3ZPQrCMBiA4VzFAwji7O7auWfyAI5dvIYH8ghZInXToUHSokmeFz5qhxbyYKE/IWQ6H3ZpaR736+KE2gMAAAAAAAAaBsgtoBQgdzyAfwconWYAYozpNE6v3/N23gfQE0D3l8A0Dm/THUCz/4DP9sdLWprsCaZbKpovz7/6jRcAAJ0B5BacBSld8NYDAAAAAAAAAKgWoPRhDAAAAJIkSZIkSdu29sfV6l5wAADQGcDPX6oCAAAAAAAAAKoFqP7jJwAAdQM8AdWO9mtcvCPeAAAAAElFTkSuQmCC"
+
+var cachedTailwindCss = ""
+var cachedAssetDataUrls = {}
+
+method resolveAssetPath(string rel): string {
+    if (os.isFile(rel)) {
+        return rel
+    }
+    var selfExe = os.exePath()
+    if (selfExe == "") {
+        selfExe = os.realpath("/proc/self/exe")
+    }
+    if (selfExe != "") {
+        var dir = path.dirname(selfExe)
+        var near = path.join(dir, rel)
+        if (os.isFile(near)) {
+            return near
+        }
+    }
+    return rel
+}
+
+method isNumericFontLiteral(string raw, string suffix): bool {
+    if (raw.endsWith(suffix) == false) {
+        return false
+    }
+    var numPart = raw.substring(0, raw.length() - suffix.length())
+    if (numPart == "") {
+        return false
+    }
+    for (ch in numPart) {
+        if ("0123456789.".contains(ch) == false) {
+            return false
+        }
+    }
+    return true
+}
+
+method isScalableFontValue(string rawVal): bool {
+    var trimmed = rawVal.trim()
+    if (trimmed == "" || trimmed.startsWith("calc(")) {
+        return false
+    }
+    if (trimmed.startsWith("var(--text-") && trimmed.endsWith(")")) {
+        return true
+    }
+    return isNumericFontLiteral(trimmed, "px") || isNumericFontLiteral(trimmed, "rem")
+}
+
+method firstCssDeclEnd(string text): integer {
+    var semi = text.indexOf(";")
+    var brace = text.indexOf("}")
+    if (semi >= 0 && (brace < 0 || semi < brace)) {
+        return semi
+    }
+    if (brace >= 0) {
+        return brace
+    }
+    return text.length()
+}
+
+// Wraps fixed px/rem/var(--text-*) font-size utilities with calc(... * var(--volt-font-scale))
+// so the uiFontSize setting scales every text size in the app without altering layout spacing.
+method scaleFontSizesInCss(string css): string {
+    var parts = css.split("font-size:")
+    if (parts.length() <= 1) {
+        return css
+    }
+    var out = [parts[0]]
+    var idx = 1
+    while (idx < parts.length()) {
+        var part = parts[idx]
+        var endPos = firstCssDeclEnd(part)
+        var rawVal = part.substring(0, endPos).trim()
+        var rewritten = part
+        if (isScalableFontValue(rawVal)) {
+            rewritten = "calc(" + rawVal + " * var(--volt-font-scale))" + part.substring(endPos, part.length())
+        }
+        out.append(rewritten)
+        idx = idx + 1
+    }
+    return out.join("font-size:")
+}
+
+// Compiles styles/app.css -> public/app.css using nvh-tailwindcss (Tailwind CSS 4.3).
+// On normal launch (force=false), reuses prebuilt public/app.css immediately (<1ms) for instant startup.
+method buildTailwindCss(bool force): bool {
+    var inputFile = resolveAssetPath("styles/app.css")
+    var outputFile = resolveAssetPath("public/app.css")
+    if (force == false && os.isFile(outputFile)) {
+        cachedTailwindCss = os.readFile(outputFile)
+        return true
+    }
+    if (os.isFile(inputFile) == false) {
+        return os.isFile(outputFile)
+    }
+    var opts = tailwindcss.options(inputFile, outputFile)
+    opts..minify = true
+        ..sources = ["src/ui"]
+        ..dependencies = false
+    var res = tailwindcss.build(opts)
+    if (res.ok) {
+        var scaled = scaleFontSizesInCss(os.readFile(outputFile))
+        os.writeFile(outputFile, scaled)
+        cachedTailwindCss = scaled
+        return true
+    }
+    eprintln "volt-ui: nvh-tailwindcss build notice: " + res.output
+    return os.isFile(outputFile)
+}
+
+method compiledTailwindCss(): string {
+    if (cachedTailwindCss != "") {
+        return cachedTailwindCss
+    }
+    var outFile = resolveAssetPath("public/app.css")
+    if (os.isFile(outFile) == false) {
+        buildTailwindCss(true)
+    }
+    if (os.isFile(outFile)) {
+        cachedTailwindCss = os.readFile(outFile)
+        return cachedTailwindCss
+    }
+    var rawFile = resolveAssetPath("styles/app.css")
+    if (os.isFile(rawFile)) {
+        return os.readFile(rawFile)
+    }
+    return ""
+}
+
+method assetDataUrl(string relPath): string {
+    if (cachedAssetDataUrls.has(relPath)) {
+        return cachedAssetDataUrls[relPath]
+    }
+    var full = resolveAssetPath(relPath)
+    if (os.isFile(full) == false) {
+        return ""
+    }
+    var raw = os.readFile(full)
+    if (bytes.size(raw) == 0) {
+        return ""
+    }
+    var url = "data:image/png;base64," + base64.encode(raw)
+    cachedAssetDataUrls[relPath] = url
+    return url
+}
+
+method voltLogoUrl(): string {
+    return assetDataUrl("public/assets/voltlauncher.png")
+}
+
+method loaderAssetUrl(string loader): string {
+    var normalized = loader.toLower()
+    if (normalized == "fabric" || normalized == "forge" || normalized == "neoforge" || normalized == "quilt") {
+        return assetDataUrl("public/assets/loaders/" + normalized + ".png")
+    }
+    return ""
+}
+
+method hexByte(string hex, integer idx): integer {
+    var pair = hex.substring(idx, idx + 2).toLower()
+    var hi = hexDigit(pair.charAt(0))
+    var lo = hexDigit(pair.charAt(1))
+    if (hi < 0 || lo < 0) {
+        return 0
+    }
+    return hi * 16 + lo
+}
+
+method hexDigit(string ch): integer {
+    var digits = "0123456789abcdef"
+    return digits.indexOf(ch)
+}
+
+method isValidHexColor(string value): bool {
+    if (value.length() != 7 || value.startsWith("#") == false) {
+        return false
+    }
+    var i = 1
+    while (i < 7) {
+        if (hexDigit(value.charAt(i).toLower()) < 0) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+method uiScaleFactor(map<string, object> settings): float {
+    var scale = strOf(settings, "uiScale", "default")
+    if (scale == "compact") {
+        return 0.9
+    }
+    if (scale == "comfortable") {
+        return 1.12
+    }
+    return 1.0
+}
+
+// Applies native WebKit2GTK viewport zoom so UI scaling preserves exact 100% viewport bounds,
+// crisp vector typography, accurate fixed-position popovers, and crisp WebGL DPR.
+method applyWindowAppearance(map<string, object> settings) {
+    if (web.windowOpen()) {
+        windowSetZoom(uiScaleFactor(settings))
+    }
+}
+
+method themeStyleRule(string theme): string {
+    var lightVars = "color-scheme: light; --bg: #eef3f9; --surface: rgba(255,255,255,0.84); --surface-strong: rgba(255,255,255,0.96); --surface-2: rgba(240,245,251,0.85); --surface-3: rgba(15,30,55,0.06); --card-solid: #ffffff; --header-bg: rgba(255,255,255,0.92); --border: rgba(15,30,55,0.12); --border-strong: rgba(15,30,55,0.2); --fg: #0b1626; --fg-muted: rgba(11,22,38,0.68); --fg-subtle: rgba(11,22,38,0.48); --surface-input: rgba(255,255,255,0.95); --shadow: 0 24px 64px rgb(15 30 55 / 0.16);"
+    if (theme == "light") {
+        return ":root { " + lightVars + " }"
+    }
+    if (theme == "system") {
+        return "@media (prefers-color-scheme: light) { :root { " + lightVars + " } }"
+    }
+    return ""
+}
+
+// In native WebKit2GTK window mode, zoom is applied natively via webkit_web_view_set_zoom_level.
+// CSS zoom is only used as fallback in browser --serve mode.
+method browserZoomStyleRule(string scale): string {
+    if (web.windowOpen()) {
+        return ""
+    }
+    if (scale == "compact") {
+        return "html { zoom: 0.9; }"
+    }
+    if (scale == "comfortable") {
+        return "html { zoom: 1.12; }"
+    }
+    return ""
+}
+
+method fontSizeStyleRule(string fontSize): string {
+    if (fontSize == "small") {
+        return ":root { --volt-font-scale: 0.875; }"
+    }
+    if (fontSize == "large") {
+        return ":root { --volt-font-scale: 1.15; }"
+    }
+    return ":root { --volt-font-scale: 1; }"
+}
+
+method reducedTransparencyRule(bool enabled): string {
+    if (enabled == false) {
+        return ""
+    }
+    return ":root { --surface: var(--card-solid); --surface-strong: var(--card-solid); --surface-2: var(--bg); --header-bg: var(--bg); } .volt-card, .volt-menu { backdrop-filter: none; }"
+}
+
+// Generates live appearance CSS (theme + custom accent + UI scale fallback + font size + glass + animations toggle).
+method appearanceStyleTag(map<string, object> settings): string {
+    var theme = strOf(settings, "theme", "dark")
+    var accent = strOf(settings, "accentColor", DEFAULT_ACCENT).toLower()
+    var scale = strOf(settings, "uiScale", "default")
+    var fontSize = strOf(settings, "uiFontSize", "default")
+    var reducedGlass = boolOf(settings, "reducedTransparency", false)
+    var anims = boolOf(settings, "animationsEnabled", true)
+
+    var rules = []
+    var themeRule = themeStyleRule(theme)
+    if (themeRule != "") {
+        rules.append(themeRule)
+    }
+    if (isValidHexColor(accent) && accent != DEFAULT_ACCENT) {
+        var red = hexByte(accent, 1)
+        var green = hexByte(accent, 3)
+        var blue = hexByte(accent, 5)
+        var rgb = "" + red + ", " + green + ", " + blue
+        rules.append(":root { --accent: " + accent + "; --accent-rgb: " + rgb + "; --accent-hover: " + accent + "; --accent-soft: rgba(" + rgb + ", 0.12); --accent-soft-hover: rgba(" + rgb + ", 0.22); --accent-soft-strong: rgba(" + rgb + ", 0.16); --accent-line: rgba(" + rgb + ", 0.32); --accent-border: rgba(" + rgb + ", 0.24); --accent-border-strong: rgba(" + rgb + ", 0.34); --accent-border-active: rgba(" + rgb + ", 0.5); --accent-focus: rgba(" + rgb + ", 0.45); }")
+    }
+    var zoomRule = browserZoomStyleRule(scale)
+    if (zoomRule != "") {
+        rules.append(zoomRule)
+    }
+    var fontRule = fontSizeStyleRule(fontSize)
+    if (fontRule != "") {
+        rules.append(fontRule)
+    }
+    var glassRule = reducedTransparencyRule(reducedGlass)
+    if (glassRule != "") {
+        rules.append(glassRule)
+    }
+    if (anims == false) {
+        rules.append("*, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }")
+    }
+    return "<style id=\"volt-theme-live\">" + rules.join("\n") + "</style>"
+}
+
+// Matrix 4x4 helpers (column-major) and textured Minecraft box mesh builders.
+method clientSkinMeshScript(): string {
+    return "function m4Id(){return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);}" +
+    "function m4Mul(a,b){var o=new Float32Array(16);for(var c=0;c<4;c++)for(var r=0;r<4;r++)o[c*4+r]=a[r]*b[c*4]+a[4+r]*b[c*4+1]+a[8+r]*b[c*4+2]+a[12+r]*b[c*4+3];return o;}" +
+    "function m4Persp(fov,asp,n,f){var t=1/Math.tan(fov/2),nf=1/(n-f);return new Float32Array([t/asp,0,0,0, 0,t,0,0, 0,0,(f+n)*nf,-1, 0,0,2*f*n*nf,0]);}" +
+    "function m4Trans(x,y,z){var m=m4Id();m[12]=x;m[13]=y;m[14]=z;return m;}" +
+    "function m4RotX(a){var c=Math.cos(a),s=Math.sin(a);return new Float32Array([1,0,0,0, 0,c,s,0, 0,-s,c,0, 0,0,0,1]);}" +
+    "function m4RotY(a){var c=Math.cos(a),s=Math.sin(a);return new Float32Array([c,0,-s,0, 0,1,0,0, s,0,c,0, 0,0,0,1]);}" +
+    "function m4RotZ(a){var c=Math.cos(a),s=Math.sin(a);return new Float32Array([c,s,0,0, -s,c,0,0, 0,0,1,0, 0,0,0,1]);}" +
+    // Build a textured Minecraft box centered at (cx,cy,cz) with dimensions (w,h,d), UV origin (u,v),
+    // verified CCW outward winding on all 6 faces, and 0.06 texel UV inset to eliminate edge bleeding.
+    "function pushBox(pos,uvs,nrm,w,h,d,cx,cy,cz,u,v,tw,th,inflate){" +
+    "var hw=w/2+inflate,hh=h/2+inflate,hd=d/2+inflate,eps=0.06;" +
+    "var x0=cx-hw,x1=cx+hw,y0=cy-hh,y1=cy+hh,z0=cz-hd,z1=cz+hd;" +
+    "function quad(p0,p1,p2,p3,ux,uy,uw,uh,nx,ny,nz){" +
+    "var u0=(ux+eps)/tw,u1=(ux+uw-eps)/tw,v0=(uy+eps)/th,v1=(uy+uh-eps)/th;" +
+    "var pts=[p0,p1,p2,p0,p2,p3];var tc=[[u0,v0],[u0,v1],[u1,v1],[u0,v0],[u1,v1],[u1,v0]];" +
+    "for(var i=0;i<6;i++){pos.push(pts[i][0],pts[i][1],pts[i][2]);uvs.push(tc[i][0],tc[i][1]);nrm.push(nx,ny,nz);}}" +
+    // Front (+Z), Back (-Z), Right (-X), Left (+X), Top (+Y), Bottom (-Y) - all CCW outward
+    "quad([x0,y1,z1],[x0,y0,z1],[x1,y0,z1],[x1,y1,z1], u+d,     v+d, w, h,  0, 0, 1);" +
+    "quad([x1,y1,z0],[x1,y0,z0],[x0,y0,z0],[x0,y1,z0], u+d+w+d, v+d, w, h,  0, 0,-1);" +
+    "quad([x0,y1,z0],[x0,y0,z0],[x0,y0,z1],[x0,y1,z1], u,       v+d, d, h, -1, 0, 0);" +
+    "quad([x1,y1,z1],[x1,y0,z1],[x1,y0,z0],[x1,y1,z0], u+d+w,   v+d, d, h,  1, 0, 0);" +
+    "quad([x0,y1,z0],[x0,y1,z1],[x1,y1,z1],[x1,y1,z0], u+d,     v,   w, d,  0, 1, 0);" +
+    "quad([x0,y0,z1],[x0,y0,z0],[x1,y0,z0],[x1,y0,z1], u+d+w,   v,   w, d,  0,-1, 0);" +
+    "}" +
+    "function makePart(gl,boxes,tw,th){" +
+    "if(!boxes.length)return null;" +
+    "var pos=[],uvs=[],nrm=[];" +
+    "for(var i=0;i<boxes.length;i++){var b=boxes[i];pushBox(pos,uvs,nrm,b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],tw,th,b[8]);}" +
+    "var pb=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,pb);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(pos),gl.STATIC_DRAW);" +
+    "var ub=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,ub);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(uvs),gl.STATIC_DRAW);" +
+    "var nb=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,nb);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(nrm),gl.STATIC_DRAW);" +
+    "return {pb:pb,ub:ub,nb:nb,count:pos.length/3};" +
+    "}" +
+    "function freePart(gl,p){if(!p)return;gl.deleteBuffer(p.pb);gl.deleteBuffer(p.ub);gl.deleteBuffer(p.nb);}"
+}
+
+// WebGL texture/shader initialization, pointer rotation, and 2D head avatar renderer.
+method clientSkinGlScript(): string {
+    return "function makeTex(gl,img){" +
+    "var t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);" +
+    "gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);" +
+    "gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);" +
+    "gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);" +
+    "gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);" +
+    "gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,img);" +
+    "return t;}" +
+    "function initGL(canvas){" +
+    "if(canvas.__glState)return canvas.__glState;" +
+    "var gl=canvas.getContext('webgl',{alpha:true,antialias:true,premultipliedAlpha:false});" +
+    "if(!gl)return null;" +
+    "var vs='attribute vec3 aP;attribute vec2 aU;attribute vec3 aN;uniform mat4 uMVP;uniform mat4 uM;varying vec2 vU;varying vec3 vN;void main(){vU=aU;vN=normalize((uM*vec4(aN,0.0)).xyz);gl_Position=uMVP*vec4(aP,1.0);}';" +
+    "var fs='precision mediump float;uniform sampler2D uT;uniform float uAlpha;varying vec2 vU;varying vec3 vN;void main(){vec4 c=texture2D(uT,vU);if(uAlpha>0.5&&c.a<0.15)discard;vec3 n=gl_FrontFacing?normalize(vN):-normalize(vN);vec3 l=normalize(vec3(0.32,0.58,0.88));float d=max(dot(n,l),0.0)*0.28+0.78;gl_FragColor=vec4(c.rgb*d,uAlpha>0.5?c.a:1.0);}';" +
+    "function sh(type,src){var s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);return s;}" +
+    "var prog=gl.createProgram();gl.attachShader(prog,sh(gl.VERTEX_SHADER,vs));gl.attachShader(prog,sh(gl.FRAGMENT_SHADER,fs));gl.linkProgram(prog);gl.useProgram(prog);" +
+    "var st={gl:gl,prog:prog,aP:gl.getAttribLocation(prog,'aP'),aU:gl.getAttribLocation(prog,'aU'),aN:gl.getAttribLocation(prog,'aN'),uMVP:gl.getUniformLocation(prog,'uMVP'),uM:gl.getUniformLocation(prog,'uM'),uAlpha:gl.getUniformLocation(prog,'uAlpha'),rotY:0,rotX:0.04,drag:false,lx:0,ly:0,draw:null,cleanup:null};" +
+    "canvas.addEventListener('pointerdown',function(e){if(canvas.getAttribute('data-skin-drag')!=='true')return;st.drag=true;st.lx=e.clientX;st.ly=e.clientY;try{canvas.setPointerCapture(e.pointerId);}catch(_){}});" +
+    "canvas.addEventListener('pointermove',function(e){if(!st.drag)return;st.rotY+=(e.clientX-st.lx)*0.012;st.rotX=Math.max(-0.5,Math.min(0.5,st.rotX+(e.clientY-st.ly)*0.008));st.lx=e.clientX;st.ly=e.clientY;if(st.draw)st.draw();});" +
+    "canvas.addEventListener('pointerup',function(){st.drag=false;});" +
+    "canvas.addEventListener('pointercancel',function(){st.drag=false;});" +
+    "if(window.ResizeObserver){new ResizeObserver(function(){if(st.draw)st.draw();}).observe(canvas);}" +
+    "canvas.__glState=st;return st;}" +
+    "function renderHead2D(canvas,src){" +
+    "if(canvas.__vkey===src)return;canvas.__vkey=src;" +
+    "var img=new Image();img.onload=function(){" +
+    "var ctx=canvas.getContext('2d');if(!ctx)return;ctx.imageSmoothingEnabled=false;ctx.clearRect(0,0,canvas.width,canvas.height);" +
+    "var s=canvas.width;ctx.drawImage(img,8,8,8,8,0,0,s,s);ctx.drawImage(img,40,8,8,8,-s*0.04,-s*0.04,s*1.08,s*1.08);" +
+    "};img.src=src;}"
+}
+
+// 3D character inner/outer body parts and resource cleanup setup inside renderSkin3D.
+method clientSkinModelScript(): string {
+    return "function renderSkin3D(canvas){" +
+    "var src=canvas.getAttribute('data-skin-src');if(!src)return;" +
+    "var mode=canvas.getAttribute('data-skin-mode')||'full';" +
+    "if(mode==='head'){renderHead2D(canvas,src);return;}" +
+    "var cape=canvas.getAttribute('data-skin-cape')||'';" +
+    "var slim=canvas.getAttribute('data-skin-slim')==='true';" +
+    "var back=canvas.getAttribute('data-skin-back')==='true';" +
+    "var pose=canvas.getAttribute('data-skin-pose')==='true';" +
+    "var key=src+'|'+cape+'|'+slim+'|'+back+'|'+pose;" +
+    "if(canvas.__vkey===key)return;canvas.__vkey=key;" +
+    "var st=initGL(canvas);if(!st)return;" +
+    "var skinImg=new Image();skinImg.onload=function(){" +
+    "if(canvas.__vkey!==key)return;" +
+    "if(st.cleanup){st.cleanup();st.cleanup=null;}" +
+    "var gl=st.gl,old64=skinImg.height===32,tw=64,th=old64?32:64,aw=slim?3:4;" +
+    "var skinTex=makeTex(gl,skinImg);" +
+    // Inner opaque layer parts
+    "var pHeadIn=makePart(gl,[[8,8,8,0,4,0,0,0,0]],tw,th);" +
+    "var pBodyIn=makePart(gl,[[8,12,4,0,0,0,16,16,0]],tw,th);" +
+    "var pRArmIn=makePart(gl,[[aw,12,4,0,-4,0,40,16,0]],tw,th);" +
+    "var pLArmIn=makePart(gl,[[aw,12,4,0,-4,0,old64?40:32,old64?16:48,0]],tw,th);" +
+    "var pRLegIn=makePart(gl,[[4,12,4,0,-6,0,0,16,0]],tw,th);" +
+    "var pLLegIn=makePart(gl,[[4,12,4,0,-6,0,old64?0:16,old64?16:48,0]],tw,th);" +
+    // Outer overlay layer parts (drawn in Pass 2 without backface culling + alpha cutout)
+    "var pHeadOut=makePart(gl,[[8,8,8,0,4,0,32,0,0.5]],tw,th);" +
+    "var pBodyOut=old64?null:makePart(gl,[[8,12,4,0,0,0,16,32,0.25]],tw,th);" +
+    "var pRArmOut=old64?null:makePart(gl,[[aw,12,4,0,-4,0,40,32,0.25]],tw,th);" +
+    "var pLArmOut=old64?null:makePart(gl,[[aw,12,4,0,-4,0,48,48,0.25]],tw,th);" +
+    "var pRLegOut=old64?null:makePart(gl,[[4,12,4,0,-6,0,0,32,0.25]],tw,th);" +
+    "var pLLegOut=old64?null:makePart(gl,[[4,12,4,0,-6,0,0,48,0.25]],tw,th);" +
+    "var capeTex=null,pCape=null;" +
+    "st.cleanup=function(){" +
+    "[pHeadIn,pBodyIn,pRArmIn,pLArmIn,pRLegIn,pLLegIn,pHeadOut,pBodyOut,pRArmOut,pLArmOut,pRLegOut,pLLegOut,pCape].forEach(function(p){freePart(gl,p);});" +
+    "if(skinTex)gl.deleteTexture(skinTex);if(capeTex)gl.deleteTexture(capeTex);};" +
+    "st.rotY=pose?0.35:(back?Math.PI:0);st.rotX=pose?0.04:0.03;"
+}
+
+// 3D character render passes, cape loading, and DOM canvas scanner.
+method clientSkinRenderScript(): string {
+    return "function drawPart(part,tex,modelM,vp){" +
+    "if(!part)return;" +
+    "var mvp=m4Mul(vp,modelM);gl.uniformMatrix4fv(st.uMVP,false,mvp);gl.uniformMatrix4fv(st.uM,false,modelM);" +
+    "gl.bindTexture(gl.TEXTURE_2D,tex);" +
+    "gl.bindBuffer(gl.ARRAY_BUFFER,part.pb);gl.enableVertexAttribArray(st.aP);gl.vertexAttribPointer(st.aP,3,gl.FLOAT,false,0,0);" +
+    "gl.bindBuffer(gl.ARRAY_BUFFER,part.ub);gl.enableVertexAttribArray(st.aU);gl.vertexAttribPointer(st.aU,2,gl.FLOAT,false,0,0);" +
+    "gl.bindBuffer(gl.ARRAY_BUFFER,part.nb);gl.enableVertexAttribArray(st.aN);gl.vertexAttribPointer(st.aN,3,gl.FLOAT,false,0,0);" +
+    "gl.drawArrays(gl.TRIANGLES,0,part.count);}" +
+    "function drawScene(){" +
+    "var dpr=window.devicePixelRatio||1,cw=canvas.clientWidth||280,ch=canvas.clientHeight||320;" +
+    "if(cw<10||ch<10)return;" +
+    "if(canvas.width!==Math.round(cw*dpr)||canvas.height!==Math.round(ch*dpr)){canvas.width=Math.round(cw*dpr);canvas.height=Math.round(ch*dpr);}" +
+    "gl.viewport(0,0,canvas.width,canvas.height);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);" +
+    "gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LEQUAL);" +
+    "var asp=canvas.width/canvas.height,fov=0.58,tanH=Math.tan(fov/2);" +
+    "var dist=Math.max(19.6/tanH,(pose?16.5:11.5)/(tanH*asp));" +
+    "var proj=m4Persp(fov,asp,0.5,250);" +
+    "var view=m4Trans(pose?0.6:0,-4.2,-dist);" +
+    "var vp=m4Mul(proj,view);" +
+    "var root=m4Mul(m4RotX(st.rotX),m4RotY(st.rotY));" +
+    "var mHead=m4Mul(root,m4Trans(0,12,0));if(pose)mHead=m4Mul(mHead,m4RotZ(-0.12));" +
+    "var mBody=m4Mul(root,m4Trans(0,6,0));" +
+    // Exact Three.js XYZ Euler order: Rx * Rz
+    "var mRArm=m4Mul(root,m4Trans(-(4+aw/2),10,0));if(pose)mRArm=m4Mul(m4Mul(mRArm,m4RotX(-0.25)),m4RotZ(-2.5));" +
+    "var mLArm=m4Mul(root,m4Trans(4+aw/2,10,0));if(pose)mLArm=m4Mul(m4Mul(mLArm,m4RotX(0.2)),m4RotZ(0.35));" +
+    "var mRLeg=m4Mul(root,m4Trans(-2,0,0));if(pose)mRLeg=m4Mul(mRLeg,m4RotX(0.25));" +
+    "var mLLeg=m4Mul(root,m4Trans(2,0,0));if(pose)mLLeg=m4Mul(mLLeg,m4RotX(-0.45));" +
+    // Pass 1: opaque inner geometry + cape with backface culling
+    "gl.disable(gl.BLEND);gl.enable(gl.CULL_FACE);gl.cullFace(gl.BACK);gl.uniform1f(st.uAlpha,0.0);" +
+    "drawPart(pHeadIn,skinTex,mHead,vp);drawPart(pBodyIn,skinTex,mBody,vp);" +
+    "drawPart(pRArmIn,skinTex,mRArm,vp);drawPart(pLArmIn,skinTex,mLArm,vp);" +
+    "drawPart(pRLegIn,skinTex,mRLeg,vp);drawPart(pLLegIn,skinTex,mLLeg,vp);" +
+    "if(capeTex&&pCape){var mCape=m4Mul(m4Mul(m4Mul(root,m4Trans(0,12.0,-2.35)),m4RotY(Math.PI)),m4RotX(-0.19));drawPart(pCape,capeTex,mCape,vp);}" +
+    // Pass 2: outer overlay layers double-sided with alpha cutout
+    "gl.disable(gl.CULL_FACE);gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.uniform1f(st.uAlpha,1.0);" +
+    "drawPart(pHeadOut,skinTex,mHead,vp);drawPart(pBodyOut,skinTex,mBody,vp);" +
+    "drawPart(pRArmOut,skinTex,mRArm,vp);drawPart(pLArmOut,skinTex,mLArm,vp);" +
+    "drawPart(pRLegOut,skinTex,mRLeg,vp);drawPart(pLLegOut,skinTex,mLLeg,vp);" +
+    "}" +
+    "st.draw=drawScene;drawScene();" +
+    "if(cape){var ci=new Image();ci.onload=function(){if(canvas.__vkey!==key)return;capeTex=makeTex(gl,ci);pCape=makePart(gl,[[10,16,1,0,-8,0.5,0,0,0]],64,32);drawScene();};ci.src=cape;}" +
+    "};skinImg.src=src;}" +
+    "function scanSkins(){document.querySelectorAll('canvas[data-skin-src]').forEach(renderSkin3D);}"
+}
+
+method clientSkinViewerScript(): string {
+    return clientSkinMeshScript() +
+        clientSkinGlScript() +
+        clientSkinModelScript() +
+        clientSkinRenderScript()
+}
+
+// Custom Volt Select progressive enhancer (replaces native <select> popups everywhere).
+method clientSelectScript(): string {
+    return "var activePortal=null,activeTrigger=null,mo=null,scanRaf=0;" +
+    "function closeSelectPortal(){if(activePortal){activePortal.remove();activePortal=null;}if(activeTrigger){activeTrigger.setAttribute('aria-expanded','false');activeTrigger=null;}}" +
+    "function syncSelectTrigger(sel,btn){" +
+    "var lbl=btn.querySelector('.vs-lbl');if(!lbl)return;" +
+    "var opt=sel.options[sel.selectedIndex];var txt=opt?opt.textContent:'';" +
+    "if(lbl.textContent!==txt)lbl.textContent=txt;" +
+    "if(btn.disabled!==sel.disabled)btn.disabled=sel.disabled;" +
+    "}" +
+    "function openSelectPortal(sel,btn){" +
+    "if(typeof closeCtxMenu==='function')closeCtxMenu();" +
+    "if(activeTrigger===btn){closeSelectPortal();return;}" +
+    "closeSelectPortal();" +
+    "var r=btn.getBoundingClientRect();" +
+    "var list=document.createElement('div');list.className='volt-select-portal';" +
+    "var maxH=Math.min(300,Math.max(120,window.innerHeight-r.bottom-16));" +
+    "var openUp=(window.innerHeight-r.bottom)<180&&r.top>200;" +
+    "list.style.left=Math.max(8,Math.min(r.left,window.innerWidth-Math.max(r.width,180)-8))+'px';" +
+    "list.style.width=Math.max(r.width,170)+'px';" +
+    "list.style.maxHeight=(openUp?Math.min(300,r.top-12):maxH)+'px';" +
+    "if(openUp){list.style.bottom=(window.innerHeight-r.top+4)+'px';list.style.transformOrigin='bottom left';}" +
+    "else{list.style.top=(r.bottom+4)+'px';list.style.transformOrigin='top left';}" +
+    "Array.prototype.forEach.call(sel.options,function(opt,idx){" +
+    "var item=document.createElement('button');item.type='button';item.className='volt-select-opt';" +
+    "var isSel=idx===sel.selectedIndex;item.setAttribute('data-selected',isSel?'true':'false');" +
+    "var sp=document.createElement('span');sp.style.cssText='overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;';sp.textContent=opt.textContent;item.appendChild(sp);" +
+    "if(isSel){var ck=document.createElement('span');ck.innerHTML='<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" style=\"width:14px;height:14px\"><path d=\"M20 6 9 17l-5-5\"/></svg>';item.appendChild(ck);}" +
+    "item.addEventListener('mousedown',function(e){e.preventDefault();});" +
+    "item.addEventListener('click',function(e){e.stopPropagation();sel.selectedIndex=idx;sel.value=opt.value;syncSelectTrigger(sel,btn);closeSelectPortal();sel.dispatchEvent(new Event('change',{bubbles:true}));});" +
+    "list.appendChild(item);" +
+    "});" +
+    "document.body.appendChild(list);activePortal=list;activeTrigger=btn;btn.setAttribute('aria-expanded','true');" +
+    "}" +
+    "function upgradeSelects(){" +
+    "if(activeTrigger&&!document.body.contains(activeTrigger))closeSelectPortal();" +
+    "document.querySelectorAll('select.volt-input').forEach(function(sel){" +
+    "if(sel.__vbtn&&sel.__vbtn.parentNode&&sel.parentNode===sel.__vbtn.parentNode){syncSelectTrigger(sel,sel.__vbtn);return;}" +
+    "var cls=sel.className.replace(/\\bvolt-input\\b/g,'').replace(/\\bvolt-select-native-hidden\\b/g,'').trim();" +
+    "var wrap=document.createElement('div');wrap.className='volt-select-wrap '+cls;" +
+    "var btn=document.createElement('button');btn.type='button';btn.className='volt-select-trigger';btn.setAttribute('aria-expanded','false');" +
+    "btn.innerHTML='<span class=\"vs-lbl\" style=\"overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;\"></span><svg class=\"volt-select-chevron\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m6 9 6 6 6-6\"/></svg>';" +
+    "btn.addEventListener('click',function(e){e.stopPropagation();openSelectPortal(sel,btn);});" +
+    "sel.parentNode.insertBefore(wrap,sel);wrap.appendChild(sel);wrap.appendChild(btn);" +
+    "sel.classList.add('volt-select-native-hidden');sel.__vbtn=btn;" +
+    "syncSelectTrigger(sel,btn);" +
+    "});}"
+}
+
+// Lightweight live FPS monitor (runs rAF loop only while #volt-fps-badge is mounted).
+method clientFpsScript(): string {
+    return "var fpsRaf=0,fpsFrames=0,fpsLastTs=0,fpsText='-- FPS',fpsColor='var(--success)',fpsTitle='';" +
+    "function applyFpsDom(){" +
+    "var badge=document.getElementById('volt-fps-badge');if(!badge)return false;" +
+    "var val=document.getElementById('volt-fps-val');" +
+    "var dot=document.getElementById('volt-fps-dot');" +
+    "if(val&&val.textContent!==fpsText)val.textContent=fpsText;" +
+    "if(dot&&dot.style.background!==fpsColor)dot.style.background=fpsColor;" +
+    "if(fpsTitle&&badge.title!==fpsTitle)badge.title=fpsTitle;" +
+    "return true;}" +
+    "function fpsTick(ts){" +
+    "if(!document.getElementById('volt-fps-badge')){fpsRaf=0;fpsFrames=0;fpsLastTs=0;return;}" +
+    "if(!fpsLastTs){fpsLastTs=ts;fpsFrames=0;}else{" +
+    "fpsFrames++;var dt=ts-fpsLastTs;" +
+    "if(dt>=350){" +
+    "var fps=Math.max(1,Math.round((fpsFrames*1000)/dt));" +
+    "var ms=(dt/fpsFrames).toFixed(1);" +
+    "fpsText=fps+' FPS';" +
+    "fpsTitle=fps+' FPS ('+ms+' ms)';" +
+    "fpsColor=fps>=50?'var(--success)':(fps>=30?'var(--warning)':'var(--danger)');" +
+    "fpsFrames=0;fpsLastTs=ts;applyFpsDom();" +
+    "}}" +
+    "fpsRaf=requestAnimationFrame(fpsTick);}" +
+    "function syncFpsMonitor(){" +
+    "var has=applyFpsDom();" +
+    "if(has&&!fpsRaf){fpsFrames=0;fpsLastTs=0;fpsRaf=requestAnimationFrame(fpsTick);}" +
+    "if(!has&&fpsRaf){cancelAnimationFrame(fpsRaf);fpsRaf=0;fpsFrames=0;fpsLastTs=0;}}"
+}
+
+// Scroll-to-top button + zero-jump anchor restoration & bidirectional infinite scroll for NewsView.
+method clientScrollScript(): string {
+    return "var newsAnchorId='',newsAnchorTop=0,newsAnchorSeq='',newsCooldownUntil=0,lastNewsView='',lastSettingsSec='';" +
+    "function activeScrollBox(){return document.getElementById('volt-settings-scroll')||document.getElementById('volt-main-scroll');}" +
+    "function findNewsCardById(feed,id){" +
+    "var cards=feed.querySelectorAll('[data-news-id]');" +
+    "for(var i=0;i<cards.length;i++){if(cards[i].getAttribute('data-news-id')===id)return cards[i];}" +
+    "return null;}" +
+    "function captureNewsAnchor(mainEl,feed){" +
+    "if(!mainEl||!feed)return;" +
+    "var mr=mainEl.getBoundingClientRect(),targetY=mr.top+mr.height*0.45,cards=feed.querySelectorAll('[data-news-id]'),best=null,bestDist=1e9,bestTop=0;" +
+    "for(var i=0;i<cards.length;i++){var r=cards[i].getBoundingClientRect(),d=Math.abs(r.top-targetY);if(d<bestDist){bestDist=d;best=cards[i];bestTop=r.top;}}" +
+    "if(best){newsAnchorId=best.getAttribute('data-news-id')||'';newsAnchorTop=bestTop;newsAnchorSeq=feed.getAttribute('data-news-seq')||'';}}" +
+    "function syncScrollTopBtn(){" +
+    "var sc=activeScrollBox(),btn=document.getElementById('volt-scroll-top-btn');" +
+    "if(!sc||!btn)return;" +
+    "var feed=document.getElementById('volt-news-feed'),off=feed?parseInt(feed.getAttribute('data-news-offset')||'0',10):0;" +
+    "btn.setAttribute('data-visible',((sc.scrollTop>=260)||(off>0))?'true':'false');}" +
+    "function onMainScroll(){" +
+    "syncScrollTopBtn();" +
+    "var mainEl=document.getElementById('volt-main-scroll'),feed=document.getElementById('volt-news-feed');" +
+    "if(!mainEl||!feed||Date.now()<newsCooldownUntil||feed.getAttribute('data-news-busy')==='true'||!window.novus)return;" +
+    "var distBottom=mainEl.scrollHeight-(mainEl.scrollTop+mainEl.clientHeight);" +
+    "if(distBottom<320&&feed.getAttribute('data-news-has-more')==='true'){" +
+    "captureNewsAnchor(mainEl,feed);newsCooldownUntil=Date.now()+280;" +
+    "window.novus.emit('volt:newsWindow',{action:'down',tab:feed.getAttribute('data-news-tab')||''});return;}" +
+    "var off=parseInt(feed.getAttribute('data-news-offset')||'0',10);" +
+    "if(off>0&&mainEl.scrollTop<240){" +
+    "captureNewsAnchor(mainEl,feed);newsCooldownUntil=Date.now()+280;" +
+    "window.novus.emit('volt:newsWindow',{action:'up',tab:feed.getAttribute('data-news-tab')||''});}}" +
+    "function handleScrollTopClick(){" +
+    "var sc=activeScrollBox(),feed=document.getElementById('volt-news-feed');" +
+    "newsAnchorId='';newsCooldownUntil=Date.now()+550;" +
+    "if(sc){sc.scrollTo({top:0,behavior:'smooth'});}" +
+    "if(feed&&parseInt(feed.getAttribute('data-news-offset')||'0',10)>0&&window.novus){window.novus.emit('volt:newsWindow',{action:'top',tab:feed.getAttribute('data-news-tab')||''});}}" +
+    "function syncScrollHelpers(){" +
+    "var mainEl=document.getElementById('volt-main-scroll'),cfgSc=document.getElementById('volt-settings-scroll');" +
+    "if(mainEl&&!mainEl.__voltScrollBound){mainEl.__voltScrollBound=true;mainEl.addEventListener('scroll',onMainScroll,{passive:true});}" +
+    "if(cfgSc&&!cfgSc.__voltScrollBound){cfgSc.__voltScrollBound=true;cfgSc.addEventListener('scroll',syncScrollTopBtn,{passive:true});}" +
+    "var cfgSec=cfgSc?(cfgSc.getAttribute('data-settings-section')||''):'';" +
+    "if(cfgSc&&cfgSec&&cfgSec!==lastSettingsSec){cfgSc.scrollTop=0;}lastSettingsSec=cfgSec;" +
+    "var viewMode=document.getElementById('volt-news-article')?'article':'list';" +
+    "if(viewMode==='article'&&lastNewsView!=='article'&&mainEl){mainEl.scrollTop=0;}lastNewsView=viewMode;" +
+    "var feed=document.getElementById('volt-news-feed');" +
+    "if(mainEl&&feed&&newsAnchorId&&(feed.getAttribute('data-news-seq')||'')!==newsAnchorSeq){" +
+    "var anchorEl=findNewsCardById(feed,newsAnchorId);if(anchorEl){var delta=anchorEl.getBoundingClientRect().top-newsAnchorTop;if(Math.abs(delta)>1){mainEl.scrollTop+=delta;newsCooldownUntil=Date.now()+300;}}newsAnchorId='';}" +
+    "syncScrollTopBtn();}"
+}
+
+// Lazy-loaded screenshot thumbnails (downscaled ~25KB JPEG Blob URLs) & full-res Lightbox cache.
+method clientShotCacheScript(): string {
+    return "var shotThumbCache=new Map(),shotFullCache=new Map(),shotFailed=new Set(),shotPending={},shotQueuedKeys=new Set(),shotQueue=[],shotInFlight=0,shotSeq=0,shotBridgeReady=false,shotIO=null;" +
+    "function lruPut(map,max,key,url){" +
+    "if(map.has(key)){var old=map.get(key);map.delete(key);if(old&&old!==url)try{URL.revokeObjectURL(old);}catch(_){}}" +
+    "map.set(key,url);" +
+    "while(map.size>max){var fk=map.keys().next().value;var fv=map.get(fk);map.delete(fk);if(fv)try{URL.revokeObjectURL(fv);}catch(_){}}}" +
+    "function dataUrlToBlobUrl(du){" +
+    "var comma=du.indexOf(',');if(comma<0)return '';" +
+    "var head=du.slice(0,comma),m=/data:([^;]+)/.exec(head),mime=m?m[1]:'image/png';" +
+    "var bin=atob(du.slice(comma+1)),u8=new Uint8Array(bin.length);" +
+    "for(var i=0;i<bin.length;i++)u8[i]=bin.charCodeAt(i);" +
+    "return URL.createObjectURL(new Blob([u8],{type:mime}));}" +
+    "function makeThumbUrl(blobUrl,cb){" +
+    "var im=new Image();im.onload=function(){" +
+    "var mw=480,w=im.naturalWidth||mw,h=im.naturalHeight||270;" +
+    "if(w>mw){h=Math.max(1,Math.round(h*(mw/w)));w=mw;}" +
+    "var c=document.createElement('canvas');c.width=w;c.height=h;" +
+    "var ctx=c.getContext('2d');if(!ctx){cb(blobUrl,false);return;}" +
+    "ctx.drawImage(im,0,0,w,h);" +
+    "if(c.toBlob){c.toBlob(function(b){cb(b?URL.createObjectURL(b):blobUrl,!!b);},'image/jpeg',0.82);}else{cb(blobUrl,false);}" +
+    "};im.onerror=function(){cb(blobUrl,false);};im.src=blobUrl;}" +
+    "function bindShotBridge(){" +
+    "if(shotBridgeReady||!window.novus||!window.novus.on)return;shotBridgeReady=true;" +
+    "window.novus.on('volt:shotData',function(msg){" +
+    "var id=msg&&msg.reqId;var req=shotPending[id];if(!req)return;" +
+    "delete shotPending[id];shotQueuedKeys.delete(req.qkey);shotInFlight=Math.max(0,shotInFlight-1);" +
+    "setTimeout(pumpShotQueue,16);" +
+    "if(!msg.ok||!msg.dataUrl){shotFailed.add(req.key);applyAllShotFrames();return;}" +
+    "var fullUrl=dataUrlToBlobUrl(msg.dataUrl);if(!fullUrl){shotFailed.add(req.key);applyAllShotFrames();return;}" +
+    "if(req.mode==='full'){lruPut(shotFullCache,8,req.key,fullUrl);applyAllShotFrames();}" +
+    "if(!shotThumbCache.has(req.key)){makeThumbUrl(fullUrl,function(tUrl,madeNew){" +
+    "lruPut(shotThumbCache,120,req.key,tUrl);" +
+    "if(req.mode!=='full'&&madeNew&&shotFullCache.get(req.key)!==fullUrl){try{URL.revokeObjectURL(fullUrl);}catch(_){}}" +
+    "applyAllShotFrames();});}else if(req.mode!=='full'){try{URL.revokeObjectURL(fullUrl);}catch(_){}}" +
+    "});}"
+}
+
+method clientShotScanScript(): string {
+    return "function pumpShotQueue(){" +
+    "if(!window.novus||!window.novus.invoke)return;bindShotBridge();" +
+    "while(shotInFlight<2&&shotQueue.length>0){" +
+    "var req=shotQueue.shift();shotInFlight++;var rid='s'+(++shotSeq);" +
+    "req.id=rid;shotPending[rid]=req;" +
+    "window.novus.invoke('volt.requestScreenshot',req.pid,req.file,rid).catch(function(){" +
+    "if(shotPending[rid]){delete shotPending[rid];shotQueuedKeys.delete(req.qkey);shotInFlight=Math.max(0,shotInFlight-1);shotFailed.add(req.key);applyAllShotFrames();pumpShotQueue();}" +
+    "});}}" +
+    "function enqueueShot(pid,file,mode){" +
+    "var key=pid+'|'+file,qkey=mode+':'+key;" +
+    "if(mode==='full'&&shotFullCache.has(key))return;" +
+    "if(mode==='thumb'&&(shotThumbCache.has(key)||shotFullCache.has(key)))return;" +
+    "if(shotQueuedKeys.has(qkey)||shotFailed.has(key))return;" +
+    "shotQueuedKeys.add(qkey);" +
+    "if(mode==='full'){shotQueue.unshift({pid:pid,file:file,mode:mode,key:key,qkey:qkey});}" +
+    "else{shotQueue.push({pid:pid,file:file,mode:mode,key:key,qkey:qkey});}" +
+    "pumpShotQueue();}" +
+    "function ensureShotIO(){" +
+    "if(shotIO||typeof IntersectionObserver==='undefined')return;" +
+    "shotIO=new IntersectionObserver(function(entries){" +
+    "entries.forEach(function(en){if(!en.isIntersecting)return;var fr=en.target;shotIO.unobserve(fr);" +
+    "var pid=fr.getAttribute('data-shot-profile')||'',fn=fr.getAttribute('data-shot-file')||'';" +
+    "if(pid&&fn)enqueueShot(pid,fn,'thumb');});},{rootMargin:'260px'});}" +
+    "function applyAllShotFrames(){" +
+    "ensureShotIO();bindShotBridge();" +
+    "document.querySelectorAll('.volt-shot-frame[data-shot-profile][data-shot-file]').forEach(function(fr){" +
+    "var pid=fr.getAttribute('data-shot-profile')||'',fn=fr.getAttribute('data-shot-file')||'',mode=fr.getAttribute('data-shot-mode')||'thumb';" +
+    "if(!pid||!fn)return;var key=pid+'|'+fn;" +
+    "var url=mode==='full'?shotFullCache.get(key):(shotThumbCache.get(key)||shotFullCache.get(key));" +
+    "var img=fr.querySelector('img.volt-shot-img');" +
+    "if(url){if(img&&img.getAttribute('src')!==url)img.setAttribute('src',url);fr.setAttribute('data-shot-state','ready');return;}" +
+    "if(shotFailed.has(key)){fr.setAttribute('data-shot-state','error');return;}" +
+    "if(img&&img.getAttribute('src'))img.removeAttribute('src');" +
+    "fr.setAttribute('data-shot-state','loading');" +
+    "if(mode==='full'||!shotIO){enqueueShot(pid,fn,mode);return;}" +
+    "if(fr.__shotObsKey!==key){fr.__shotObsKey=key;shotIO.observe(fr);}" +
+    "});}"
+}
+
+// Native window drag/resize hooks, external link routing, log auto-scroll, MutationObserver, and PNG upload bridge.
+method clientEventsAndObserverScript(): string {
+    return "document.addEventListener('mousedown',function(e){" +
+    "if(activePortal&&!activePortal.contains(e.target)&&activeTrigger&&!activeTrigger.contains(e.target))closeSelectPortal();" +
+    "if(activeCtx&&!activeCtx.contains(e.target))closeCtxMenu();" +
+    "if(e.target&&e.target.closest&&e.target.closest('[data-news-capture]'))captureNewsAnchor(document.getElementById('volt-main-scroll'),document.getElementById('volt-news-feed'));" +
+    "if(e.button!==0)return;" +
+    "var rsz=e.target&&e.target.closest&&e.target.closest('[data-volt-resize]');" +
+    "if(rsz&&window.novus){e.preventDefault();window.novus.invoke('volt.resizeWindow',parseInt(rsz.getAttribute('data-volt-resize'),10));return;}" +
+    "var drg=e.target&&e.target.closest&&e.target.closest('[data-volt-drag]');" +
+    "if(drg&&!e.target.closest('[data-volt-nodrag],button,a,input,select')&&window.novus){e.preventDefault();window.novus.invoke('volt.dragWindow');}" +
+    "});" +
+    "document.addEventListener('dblclick',function(e){" +
+    "var drg=e.target&&e.target.closest&&e.target.closest('[data-volt-drag]');" +
+    "if(drg&&!e.target.closest('[data-volt-nodrag],button,a,input,select')&&window.novus){window.novus.invoke('volt.toggleMaximize');}" +
+    "});" +
+    "document.addEventListener('keydown',function(e){" +
+    "if(e.key==='Escape'){closeSelectPortal();closeCtxMenu();return;}" +
+    "if(activeCtx&&e.key==='ArrowDown'){e.preventDefault();ctxMoveFocus(1);return;}" +
+    "if(activeCtx&&e.key==='ArrowUp'){e.preventDefault();ctxMoveFocus(-1);return;}" +
+    "});" +
+    "document.addEventListener('click',function(e){" +
+    "if(e.target&&e.target.closest&&e.target.closest('#volt-scroll-top-btn')){handleScrollTopClick();return;}" +
+    "var a=e.target&&e.target.closest&&e.target.closest('a[href]');" +
+    "if(!a)return;var hr=a.getAttribute('href')||'';" +
+    "if((hr.indexOf('https://')===0||hr.indexOf('http://')===0)&&window.novus&&window.novus.isNative){e.preventDefault();window.novus.invoke('volt.openUrl',hr);}" +
+    "});" +
+    "function syncLogScroll(){" +
+    "var el=document.getElementById('volt-log-scroll');" +
+    "if(!el||el.getAttribute('data-autoscroll')!=='true')return;" +
+    "var sz=el.getAttribute('data-log-size')||'';" +
+    "if(el.__lastLogSz!==sz){el.__lastLogSz=sz;el.scrollTop=el.scrollHeight;}" +
+    "}" +
+    "var obsCfg={subtree:true,childList:true,attributes:true,attributeFilter:['data-skin-src','data-skin-cape','data-skin-back','data-skin-slim','data-skin-pose','data-log-size','data-autoscroll','data-news-seq','data-news-offset','data-settings-section','data-shot-profile','data-shot-file','data-shot-mode','value','selected']};" +
+    "function scanAll(){" +
+    "if(mo)mo.disconnect();" +
+    "try{scanSkins();upgradeSelects();syncLogScroll();syncFpsMonitor();syncScrollHelpers();applyAllShotFrames();}finally{if(mo&&document.body)mo.observe(document.body,obsCfg);}" +
+    "}" +
+    "function scheduleScan(){if(scanRaf)return;scanRaf=requestAnimationFrame(function(){scanRaf=0;scanAll();});}" +
+    "mo=new MutationObserver(scheduleScan);" +
+    "window.addEventListener('DOMContentLoaded',function(){scanAll();});" +
+    "window.voltPickSkinFile=function(input){" +
+    "var f=input.files&&input.files[0];if(!f)return;" +
+    "var r=new FileReader();r.onload=function(){" +
+    "var url=String(r.result||'');var idx=url.indexOf(',');var b64=idx>=0?url.slice(idx+1):url;" +
+    "if(window.novus){window.novus.invoke('volt.stageSkinUpload',f.name.replace(/\\.png$/i,''),b64).then(function(){window.novus.emit('volt:skinStaged',{name:f.name});});}" +
+    "};r.readAsDataURL(f);};"
+}
+
+// Self-contained WebGL1 3D Minecraft character + cape renderer (exact skinview3d pose & UV layout),
+// 2D head avatar renderer, and local PNG skin upload bridge helper.
+method clientHelperScript(): string {
+    return "<script>(function(){" +
+        clientSkinViewerScript() +
+        clientSelectScript() +
+        clientContextMenuScript() +
+        clientFpsScript() +
+        clientScrollScript() +
+        clientShotCacheScript() +
+        clientShotScanScript() +
+        clientEventsAndObserverScript() +
+        "})();</script>"
+}

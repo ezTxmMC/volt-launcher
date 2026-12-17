@@ -1,0 +1,10 @@
+project "github.com/ezTxmMC/volt-launcher"
+version "0.3.0"
+main "src/main.nv"
+output "volt-launcher"
+mode "window"
+title "VoltLauncher"
+width "1800"
+height "1200"
+
+require "github.com/ezTxmMC/nvh-tailwindcss" "latest"

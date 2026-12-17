@@ -1,0 +1,507 @@
+package launch
+
+import json
+import os
+import path
+import strings
+import thread
+import src/core
+import src/launch/meta
+
+// Installing a resolved version (see launchResolve): client jar, the loader
+// installer (Forge/NeoForge), libraries and natives, assets and the logging
+// configuration. Everything lives in the shared directories; files that are
+// present with the right hash are skipped.
+
+private final LAUNCH_DEFAULT_MAVEN = "https://libraries.minecraft.net/"
+private final LAUNCH_RESOURCES_URL = "https://resources.download.minecraft.net/"
+
+// group:artifact:version[:classifier][@ext] -> group/path/artifact/version/artifact-version[-classifier].ext
+method launchMavenPath(string gav): string {
+    var parts = gav.trim().split(":")
+    if (parts.length() < 3) {
+        return ""
+    }
+    var group = parts[0]
+    var artifact = parts[1]
+    var version = parts[2]
+    var classifier = ""
+    if (parts.length() >= 4) {
+        classifier = parts[3]
+    }
+    var extension = "jar"
+    var at = version.indexOf("@")
+    if (at >= 0) {
+        if (version.substring(at + 1, version.length()).trim() != "") {
+            extension = version.substring(at + 1, version.length()).trim()
+        }
+        version = version.substring(0, at)
+    }
+    at = classifier.indexOf("@")
+    if (at >= 0) {
+        if (classifier.substring(at + 1, classifier.length()).trim() != "") {
+            extension = classifier.substring(at + 1, classifier.length()).trim()
+        }
+        classifier = classifier.substring(0, at)
+    }
+    var file = artifact + "-" + version
+    if (classifier != "") {
+        file = file + "-" + classifier
+    }
+    return group.replace(".", "/") + "/" + artifact + "/" + version + "/" + file + "." + extension
+}
+
+// A path below `root`, or "" when `relative` would leave it.
+method launchInside(string root, string relative): string {
+    var clean = relative.replace("\\", "/")
+    if (clean == "" || clean.startsWith("/") || clean.contains(":")) {
+        return ""
+    }
+    var full = path.normalize(path.join(root, clean))
+    if (full.startsWith(path.normalize(root) + "/") == false) {
+        return ""
+    }
+    return full
+}
+
+method launchText(object value): string {
+    if (core.isString(value)) {
+        return value
+    }
+    return ""
+}
+
+// --- libraries ---------------------------------------------------------------------
+
+method launchLibraryExcludes(map<string, object> lib): array {
+    var excludes = []
+    var extract = core.getOr(lib, "extract", core.none())
+    if (core.isMap(extract) == false || core.isArray(core.getOr(extract, "exclude", 0)) == false) {
+        return excludes
+    }
+    for (prefix in extract["exclude"]) {
+        if (core.isString(prefix)) {
+            excludes.append(prefix)
+        }
+    }
+    return excludes
+}
+
+method launchAddLibraryDownload(map<string, object> plan, map<string, object> planned, string url, string target, string sha1, bool optional) {
+    if (planned.has(target)) {
+        return
+    }
+    planned[target] = true
+    plan["downloads"].append({"url": url, "path": target, "hash": sha1, "optional": optional})
+}
+
+method launchAddClasspath(map<string, object> plan, string target) {
+    if (plan["classpath"].contains(target) == false) {
+        plan["classpath"].append(target)
+    }
+}
+
+method launchPlanMavenLibrary(map<string, object> lib, string name, string libsDir, map<string, object> plan, map<string, object> planned) {
+    var relative = launchMavenPath(name)
+    if (relative == "") {
+        return
+    }
+    var target = launchInside(libsDir, relative)
+    if (target == "") {
+        return
+    }
+    var repo = launchText(core.getOr(lib, "url", "")).trim()
+    if (repo == "") {
+        repo = LAUNCH_DEFAULT_MAVEN
+    }
+    if (repo.endsWith("/") == false) {
+        repo = repo + "/"
+    }
+    launchAddLibraryDownload(plan, planned, repo + relative, target, launchText(core.getOr(lib, "sha1", "")), true)
+    launchAddClasspath(plan, target)
+}
+
+method launchPlanArtifact(map<string, object> artifact, string name, string libsDir, array excludes, map<string, object> plan, map<string, object> planned) {
+    var relative = launchText(core.getOr(artifact, "path", ""))
+    if (relative == "") {
+        relative = launchMavenPath(name)
+    }
+    var target = launchInside(libsDir, relative)
+    if (target == "") {
+        return
+    }
+    var url = launchText(core.getOr(artifact, "url", "")).trim()
+    if (url == "") {
+        // produced by the Forge/NeoForge installer's processors
+        plan["generated"].append(target)
+        launchAddClasspath(plan, target)
+        return
+    }
+    launchAddLibraryDownload(plan, planned, url, target, launchText(core.getOr(artifact, "sha1", "")), false)
+    launchAddClasspath(plan, target)
+    var lower = name.toLower()
+    if (lower.contains(":natives-") || lower.contains("-natives-")) {
+        plan["natives"].append({"archive": target, "exclude": excludes})
+    }
+}
+
+method launchPlanClassifierNative(map<string, object> lib, map<string, object> downloadsMap, string libsDir, array excludes, map<string, object> plan, map<string, object> planned) {
+    var classifiers = core.getOr(downloadsMap, "classifiers", core.none())
+    var classifier = meta.launchNativeClassifier(core.getOr(lib, "natives", core.none()))
+    if (core.isMap(classifiers) == false || classifier == "" || core.isMap(core.getOr(classifiers, classifier, 0)) == false) {
+        return
+    }
+    var native = classifiers[classifier]
+    var target = launchInside(libsDir, launchText(core.getOr(native, "path", "")))
+    var url = launchText(core.getOr(native, "url", "")).trim()
+    if (target == "" || url == "") {
+        return
+    }
+    launchAddLibraryDownload(plan, planned, url, target, launchText(core.getOr(native, "sha1", "")), false)
+    plan["natives"].append({"archive": target, "exclude": excludes})
+}
+
+// What the libraries of `versionMeta` need: {classpath: [...], downloads: [{url, path, hash}],
+// natives: [{archive, exclude: [...]}], generated: [paths without a URL]}.
+method launchPlanLibraries(map<string, object> versionMeta): map<string, object> {
+    var libsDir = meta.launchLibrariesDir()
+    var plan = {"classpath": [], "downloads": [], "natives": [], "generated": []}
+    var planned = {}
+    var libraries = core.getOr(versionMeta, "libraries", [])
+    if (core.isArray(libraries) == false) {
+        return plan
+    }
+    for (lib in libraries) {
+        if (core.isMap(lib) == false) {
+            continue
+        }
+        if (meta.launchRulesAllow(core.getOr(lib, "rules", core.none()), {}) == false) {
+            continue
+        }
+        var name = launchText(core.getOr(lib, "name", ""))
+        var excludes = launchLibraryExcludes(lib)
+        var downloadsMap = core.getOr(lib, "downloads", core.none())
+        if (core.isMap(downloadsMap) == false) {
+            // a plain Maven coordinate (Fabric, Quilt, older Forge)
+            launchPlanMavenLibrary(lib, name, libsDir, plan, planned)
+            continue
+        }
+        var artifact = core.getOr(downloadsMap, "artifact", core.none())
+        if (core.isMap(artifact)) {
+            launchPlanArtifact(artifact, name, libsDir, excludes, plan, planned)
+        }
+        launchPlanClassifierNative(lib, downloadsMap, libsDir, excludes, plan, planned)
+    }
+    return plan
+}
+
+// --- assets --------------------------------------------------------------------------
+
+method launchAssetPresent(string target, string hash, map<string, object> entry, bool verify): bool {
+    if (verify) {
+        return meta.launchHashOk(target, hash)
+    }
+    var size = core.getOr(entry, "size", -1)
+    return os.isFile(target) && (core.isWholeNumber(size) == false || os.fileSize(target) == core.toInteger(size))
+}
+
+method launchMissingAssets(map<string, object> objects, string objectsDir, string assetIndexId, string jobId, bool verify): array {
+    var missing = []
+    var seen = {}
+    var checked = 0
+    for (name in objects) {
+        var entry = objects[name]
+        if (core.isMap(entry) == false) {
+            continue
+        }
+        var hash = launchText(core.getOr(entry, "hash", "")).toLower()
+        if (hash.length() < 2 || seen.has(hash)) {
+            continue
+        }
+        seen[hash] = true
+        var prefix = hash.substring(0, 2)
+        var target = path.join(objectsDir, prefix, hash)
+        if (launchAssetPresent(target, hash, entry, verify) == false) {
+            missing.append({"url": LAUNCH_RESOURCES_URL + prefix + "/" + hash, "path": target, "hash": hash})
+        }
+        checked = checked + 1
+        if (checked % 500 == 0) {
+            core.checkCancelled(jobId)
+            core.jobMessage(jobId, "Prüfe Assets (" + checked + ")")
+        }
+    }
+    core.logInfo("launch: asset index " + assetIndexId + ": " + seen.length() + " objects, " + missing.length() + " to download")
+    return missing
+}
+
+method launchCopyLegacyAssets(map<string, object> index, map<string, object> objects, string assetsDir, string objectsDir, string assetIndexId, string gameDir, string jobId) {
+    var isVirtual = core.getOr(index, "virtual", false) == true
+    var toResources = core.getOr(index, "map_to_resources", false) == true
+    if (isVirtual == false && toResources == false) {
+        return
+    }
+    core.jobProgress(jobId, 0.97, "Kopiere Assets")
+    var targets = []
+    if (isVirtual || toResources) {
+        targets.append(path.join(assetsDir, "virtual", assetIndexId))
+    }
+    if (toResources) {
+        targets.append(path.join(gameDir, "resources"))
+    }
+    for (root in targets) {
+        for (name in objects) {
+            var hash = launchText(core.getOr(objects[name], "hash", "")).toLower()
+            var dest = launchInside(root, name)
+            if (hash.length() < 2 || dest == "" || os.isFile(dest)) {
+                continue
+            }
+            meta.launchEnsureDir(path.dirname(dest))
+            os.copy(path.join(objectsDir, hash.substring(0, 2), hash), dest)
+        }
+    }
+}
+
+// Downloads the asset index and the objects; returns the asset index id.
+// `verify`: hash every present object (install-game) instead of checking its size (launch).
+method launchInstallAssets(map<string, object> versionMeta, string gameDir, string jobId, bool verify): string {
+    var assetsDir = meta.launchAssetsDir()
+    var assetIndexId = launchText(core.getOr(versionMeta, "assets", "legacy"))
+    var assetIndex = core.getOr(versionMeta, "assetIndex", core.none())
+    if (core.isMap(assetIndex) == false) {
+        return assetIndexId
+    }
+    assetIndexId = launchText(core.getOr(assetIndex, "id", assetIndexId))
+    var indexFile = launchInside(path.join(assetsDir, "indexes"), assetIndexId + ".json")
+    if (indexFile == "") {
+        core.upstream("invalid asset index id '" + assetIndexId + "'")
+    }
+    core.jobProgress(jobId, 0.6, "Lade den Asset-Index " + assetIndexId)
+    meta.launchDownload(launchText(core.getOr(assetIndex, "url", "")), indexFile, launchText(core.getOr(assetIndex, "sha1", "")))
+    var index = meta.launchReadJsonMap(indexFile)
+    var objects = core.getOr(index, "objects", {})
+    if (core.isMap(objects) == false) {
+        objects = {}
+    }
+    var objectsDir = path.join(assetsDir, "objects")
+    var missing = launchMissingAssets(objects, objectsDir, assetIndexId, jobId, verify)
+    meta.launchDownloadMany(missing, jobId, 0.62, 0.96, "Lade Assets")
+    launchCopyLegacyAssets(index, objects, assetsDir, objectsDir, assetIndexId, gameDir, jobId)
+    return assetIndexId
+}
+
+// The client logging configuration (downloaded, not passed to the game:
+// its XML layout is meant for a log viewer, the plain output is kept in
+// launch.log instead). Returns the file or "".
+method launchInstallLogging(map<string, object> versionMeta): string {
+    var logging = core.getOr(versionMeta, "logging", core.none())
+    if (core.isMap(logging) == false || core.isMap(core.getOr(logging, "client", 0)) == false) {
+        return ""
+    }
+    var file = core.getOr(logging["client"], "file", core.none())
+    if (core.isMap(file) == false) {
+        return ""
+    }
+    var target = launchInside(path.join(meta.launchAssetsDir(), "log_configs"), launchText(core.getOr(file, "id", "")))
+    var url = launchText(core.getOr(file, "url", ""))
+    if (target == "" || url == "") {
+        return ""
+    }
+    meta.launchDownload(url, target, launchText(core.getOr(file, "sha1", "")))
+    return target
+}
+
+// --- Forge / NeoForge installer ---------------------------------------------------------
+
+// The last non-empty line of a (log) file, shortened.
+method launchLastLine(string file): string {
+    if (os.isFile(file) == false) {
+        return ""
+    }
+    var lines = os.readFile(file).split("\n")
+    var i = lines.length() - 1
+    while (i >= 0) {
+        var line = lines[i].trim()
+        if (line != "") {
+            if (line.length() > 160) {
+                return line.substring(0, 160) + "..."
+            }
+            return line
+        }
+        i = i - 1
+    }
+    return ""
+}
+
+method launchInstallerComplete(string installed, array generated): bool {
+    if (os.isFile(installed) == false) {
+        return false
+    }
+    for (file in generated) {
+        if (os.isFile(file) == false) {
+            return false
+        }
+    }
+    return true
+}
+
+method launchWaitInstaller(integer pid, string loader, string log, string jobId): integer {
+    var code = -2
+    var ticks = 0
+    while (code == -2) {
+        thread.sleep(500)
+        code = launchPoll(pid)
+        if (code != -2) {
+            break
+        }
+        if (core.cancelRequested(jobId)) {
+            launchSignal(pid, true)
+            launchWaitPid(pid)
+            core.checkCancelled(jobId)
+        }
+        ticks = ticks + 1
+        if (ticks % 4 == 0) {
+            var line = launchLastLine(log)
+            if (line != "") {
+                core.jobMessage(jobId, loader + "-Installer: " + line)
+            }
+        }
+    }
+    return code
+}
+
+// Runs the official installer headless: java -jar installer.jar --installClient <shared>.
+// It downloads the loader libraries into shared/libraries, runs the
+// processors (binary patches, remapping with Mojang's mappings) and writes
+// shared/versions/<id>/<id>.json. Skipped when that JSON exists and every
+// processor output listed by the version is present.
+// Minecraft 1.12.2 and older: the installer has no headless mode, so it is
+// read as a zip instead (legacyforge.nv) and never run.
+method launchRunInstaller(map<string, object> resolved, map<string, object> plan, string javaPath, string jobId) {
+    if (launchIsLegacyForge(launchText(resolved["minecraftVersion"]))) {
+        launchLegacyForgeInstall(resolved, jobId)
+        return
+    }
+    var versionId = resolved["versionId"]
+    var installed = meta.launchVersionJson(versionId)
+    if (launchInstallerComplete(installed, plan["generated"])) {
+        return
+    }
+    var shared = meta.launchSharedDir()
+    var profiles = path.join(shared, "launcher_profiles.json")
+    if (os.isFile(profiles) == false) {
+        // the installer refuses to run without a launcher profile file
+        meta.launchWriteJson(profiles, {"profiles": {}})
+    }
+    var installer = resolved["installer"]
+    var log = installer + ".log"
+    os.remove(log)
+    core.jobProgress(jobId, 0.4, "Führe den " + resolved["loader"] + "-Installer aus")
+    core.logInfo("launch: running " + path.basename(installer) + " --installClient " + shared)
+    var started = launchSpawn([javaPath, "-jar", installer, "--installClient", shared], meta.launchInstallersDir(), log)
+    if (started["pid"] <= 0) {
+        core.internal("cannot start the installer: " + started["error"])
+    }
+    var code = launchWaitInstaller(started["pid"], resolved["loader"], log, jobId)
+    if (code != 0 || os.isFile(installed) == false) {
+        core.fail(500, "internal", "the " + resolved["loader"] + " installer failed (exit code " + code + "): " + launchLastLine(log) + " - see " + log)
+    }
+    for (file in plan["generated"]) {
+        if (os.isFile(file) == false) {
+            core.fail(500, "internal", "the " + resolved["loader"] + " installer did not produce " + file + " - see " + log)
+        }
+    }
+}
+
+// --- the whole installation ---------------------------------------------------------------
+
+method launchDownloadClientJar(map<string, object> versionMeta, map<string, object> resolved, string jobId): string {
+    var client = core.none()
+    var downloadsMap = core.getOr(versionMeta, "downloads", core.none())
+    if (core.isMap(downloadsMap)) {
+        client = core.getOr(downloadsMap, "client", core.none())
+    }
+    if (core.isMap(client) == false) {
+        core.internal("the metadata of " + resolved["minecraftVersion"] + " has no client download")
+    }
+    var clientJar = resolved["clientJar"]
+    core.jobProgress(jobId, 0.3, "Lade den Minecraft-Client")
+    meta.launchDownload(launchText(core.getOr(client, "url", "")), clientJar, launchText(core.getOr(client, "sha1", "")))
+    core.checkCancelled(jobId)
+    return clientJar
+}
+
+method launchInstallLibraries(map<string, object> plan, string nativesDir, string jobId) {
+    core.jobProgress(jobId, 0.5, "Prüfe Bibliotheken")
+    var missing = []
+    for (item in plan["downloads"]) {
+        if (meta.launchHashOk(item["path"], item["hash"]) == false) {
+            missing.append(item)
+        }
+    }
+    meta.launchDownloadMany(missing, jobId, 0.5, 0.58, "Lade Bibliotheken")
+
+    core.jobProgress(jobId, 0.58, "Entpacke Natives")
+    for (native in plan["natives"]) {
+        if (os.isFile(native["archive"])) {
+            meta.launchZipExtract(native["archive"], nativesDir, native["exclude"])
+        }
+    }
+}
+
+// The client jar goes last on the classpath. Forge and NeoForge get a copy
+// in their own version folder, like the official launcher makes it: their
+// arguments name it (-DignoreList=...,${version_name}.jar).
+method launchBuildClasspath(map<string, object> resolved, map<string, object> plan, string clientJar): map<string, object> {
+    var classpathJar = clientJar
+    if (resolved["installer"] != "") {
+        classpathJar = meta.launchVersionJar(resolved["versionId"])
+        if (os.isFile(classpathJar) == false || os.fileSize(classpathJar) != os.fileSize(clientJar)) {
+            meta.launchEnsureDir(path.dirname(classpathJar))
+            if (os.copy(clientJar, classpathJar) == false) {
+                core.internal("cannot copy the client jar to " + classpathJar)
+            }
+        }
+    }
+    var classpath = []
+    for (entry in plan["classpath"]) {
+        if (entry != classpathJar) {
+            classpath.append(entry)
+        }
+    }
+    classpath.append(classpathJar)
+    return {"classpath": classpath, "clientJar": classpathJar}
+}
+
+// Installs everything and returns
+//   {versionId, versionName, meta, classpath: [...], clientJar, nativesDir, assetIndex, assetsDir}
+method launchInstall(map<string, object> resolved, string javaPath, string gameDir, string jobId, bool verify): map<string, object> {
+    var versionMeta = resolved["meta"]
+    var versionId = resolved["versionId"]
+    meta.launchEnsureDir(meta.launchVersionsDir())
+    meta.launchEnsureDir(meta.launchLibrariesDir())
+    meta.launchEnsureDir(path.join(meta.launchAssetsDir(), "indexes"))
+    meta.launchEnsureDir(path.join(meta.launchAssetsDir(), "objects"))
+    var nativesDir = meta.launchEnsureDir(path.join(meta.launchNativesRoot(), meta.launchFolderName(versionId)))
+
+    var clientJar = launchDownloadClientJar(versionMeta, resolved, jobId)
+    var plan = launchPlanLibraries(versionMeta)
+    if (resolved["installer"] != "") {
+        launchRunInstaller(resolved, plan, javaPath, jobId)
+        core.checkCancelled(jobId)
+    }
+    launchInstallLibraries(plan, nativesDir, jobId)
+
+    var assetIndex = launchInstallAssets(versionMeta, gameDir, jobId, verify)
+    launchInstallLogging(versionMeta)
+    var classpathInfo = launchBuildClasspath(resolved, plan, clientJar)
+    return {
+        "versionId": versionId,
+        "meta": versionMeta,
+        "classpath": classpathInfo["classpath"],
+        "clientJar": classpathInfo["clientJar"],
+        "nativesDir": nativesDir,
+        "assetIndex": assetIndex,
+        "assetsDir": meta.launchAssetsDir(),
+        "librariesDir": meta.launchLibrariesDir()
+    }
+}

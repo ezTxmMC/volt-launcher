@@ -1,0 +1,331 @@
+package clients
+
+import src/core
+import src/providers/common
+
+// Feed the Beast. api.feed-the-beast.com serves the same documents as the
+// old api.modpacks.ch, which no longer knows current releases ("Version id
+// not valid."), plus a hash map (sha1/sha256/sha512) per file. Searches
+// return bare pack ids; documents are looked up at most 8 at a time and
+// cached.
+
+private final FTB_API = "https://api.feed-the-beast.com/v1/modpacks/public"
+private final FTB_LIST_SIZE = 200
+
+method ftbHeaders(): map<string, string> {
+    return {"Accept": "application/json"}
+}
+
+method ftbRequireSuccess(object doc, string what) {
+    if (core.isMap(doc) == false) {
+        core.upstream("FTB returned nothing for " + what)
+    }
+    var status = common.jstr(doc, "status")
+    if (status != "" && status.toLower() != "success") {
+        var message = common.jstr(doc, "message")
+        if (message.toLower().contains("not found")) {
+            core.notFound(what + " not found on FTB")
+        }
+        core.upstream(what + " is not available on FTB: " + message)
+    }
+}
+
+method ftbPackId(string value): string {
+    var id = value.trim()
+    var colon = id.indexOf(":")
+    if (colon >= 0) {
+        id = id.substring(0, colon)
+    }
+    if (common.isDigits(id) == false) {
+        core.badRequest("an FTB pack id is a number")
+    }
+    return id
+}
+
+// The pack document (cached 5 minutes).
+method ftbPack(string value): map<string, object> {
+    var id = ftbPackId(value)
+    var key = "ftb:pack:" + id
+    var cached = common.cacheGet(key)
+    if (core.isNull(cached) == false) {
+        return cached
+    }
+    var doc = common.getJson(FTB_API + "/modpack/" + id, ftbHeaders())
+    ftbRequireSuccess(doc, "FTB pack " + id)
+    common.cachePut(key, doc)
+    return doc
+}
+
+// The release document with its file list.
+method ftbRelease(string packId, string versionId): map<string, object> {
+    var pack = ftbPackId(packId)
+    var ver = versionId.trim()
+    var colon = ver.indexOf(":")
+    if (colon >= 0) {
+        ver = ver.substring(colon + 1, ver.length())
+    }
+    if (common.isDigits(ver) == false) {
+        core.badRequest("an FTB version id is a number")
+    }
+    var doc = common.getJson(FTB_API + "/modpack/" + pack + "/" + ver, ftbHeaders())
+    ftbRequireSuccess(doc, "FTB release " + pack + "/" + ver)
+    return doc
+}
+
+// {gameVersions, loaders: [{name, version}]} of a targets block.
+method ftbTargets(object release): map<string, object> {
+    var games = []
+    var loaders = []
+    for (target in common.jarr(release, "targets")) {
+        var type = common.jstr(target, "type").toLower()
+        var name = common.jstr(target, "name").toLower()
+        var version = common.jstr(target, "version")
+        if (type == "game" || name == "minecraft") {
+            if (version != "") {
+                games.append(version)
+            }
+            continue
+        }
+        if (type == "modloader" && name != "") {
+            loaders.append({"name": name, "version": version})
+        }
+    }
+    return {"gameVersions": games, "loaders": loaders}
+}
+
+method ftbArt(object doc): string {
+    var fallback = ""
+    for (image in common.jarr(doc, "art")) {
+        var artUrl = common.jstr(image, "url")
+        if (artUrl == "") {
+            continue
+        }
+        if (common.jstr(image, "type").toLower() == "square") {
+            return artUrl
+        }
+        if (fallback == "") {
+            fallback = artUrl
+        }
+    }
+    return fallback
+}
+
+method ftbSummary(object doc): map<string, object> {
+    var tags = []
+    for (tag in common.jarr(doc, "tags")) {
+        if (common.jstr(tag, "name") != "") {
+            tags.append(common.jstr(tag, "name"))
+        }
+    }
+    var author = ""
+    var authors = common.jarr(doc, "authors")
+    if (authors.length() > 0) {
+        author = common.jstr(authors[0], "name")
+    }
+    var gameVersions = []
+    var loaders = []
+    for (version in common.jarr(doc, "versions")) {
+        var targets = ftbTargets(version)
+        for (gameVersion in targets["gameVersions"]) {
+            if (gameVersions.contains(gameVersion) == false) {
+                gameVersions.append(gameVersion)
+            }
+        }
+        for (loader in targets["loaders"]) {
+            if (loaders.contains(loader["name"]) == false) {
+                loaders.append(loader["name"])
+            }
+        }
+    }
+    var id = common.jstr(doc, "id")
+    return {
+        "provider": "ftb",
+        "id": id,
+        "slug": common.jstr(doc, "slug"),
+        "name": common.jstr(doc, "name"),
+        "summary": common.jstr(doc, "synopsis"),
+        "iconUrl": ftbArt(doc),
+        "author": author,
+        "downloads": common.jint(doc, "installs", 0),
+        "follows": common.jint(doc, "plays", 0),
+        "kind": "modpack",
+        "categories": tags,
+        "loaders": loaders,
+        "gameVersions": gameVersions,
+        "updated": common.isoFromEpoch(common.jint(doc, "updated", 0))
+    }
+}
+
+define class FtbPackTask {
+    private string packId: get, set
+
+    method run(): object {
+        return ftbPack(packId)
+    }
+}
+
+// The documents of these ids, in order; packs whose lookup fails (delisted) are left out.
+method ftbPacks(array ids): array {
+    var tasks = []
+    for (id in ids) {
+        tasks.append(FtbPackTask{packId = id})
+    }
+    var outcomes = common.runParallel(tasks, common.PV_MAX_PARALLEL, "")
+    var out = []
+    for (outcome in outcomes) {
+        if (outcome.failed() == false) {
+            out.append(outcome.result())
+        }
+    }
+    return out
+}
+
+method ftbSearchUrl(string query, string sort): string {
+    if (query != "") {
+        return FTB_API + "/modpack/search/" + FTB_LIST_SIZE + "?term=" + common.urlEncode(query)
+    }
+    if (sort == "follows") {
+        return FTB_API + "/modpack/popular/plays/" + FTB_LIST_SIZE
+    }
+    if (sort == "updated") {
+        return FTB_API + "/modpack/updated/" + FTB_LIST_SIZE
+    }
+    return FTB_API + "/modpack/popular/installs/" + FTB_LIST_SIZE
+}
+
+method ftbPackIds(object response): array {
+    var ids = []
+    for (value in common.jarr(response, "packs")) {
+        var id = "" + value
+        if (typeOf(value) == "float") {
+            id = "" + core.toInteger(value)
+        }
+        if (common.isDigits(id) && id != "0" && ids.contains(id) == false) {
+            ids.append(id)
+        }
+    }
+    return ids
+}
+
+method ftbSortSummaries(array summaries, string sort): array {
+    if (sort == "updated") {
+        return common.sortByTextDesc(summaries, "updated")
+    }
+    if (sort == "follows") {
+        return common.sortByNumberDesc(summaries, "follows")
+    }
+    return common.sortByNumberDesc(summaries, "downloads")
+}
+
+// Sorts: installs (downloads), plays (follows), updated; relevance (the default) keeps
+// the order of FTB's list or search. FTB's lists are only approximately ordered (the
+// pack documents are the truth), so every sort other than relevance reads the documents
+// of the candidates (cached) and sorts them. The lists choose the candidates: popular
+// installs, popular plays, updated, or the search matches. gameVersion and loader filter
+// on the version targets of each pack.
+method ftbSearch(string query, string kind, string gameVersion, string loader, integer offset, integer limit, string sort): map<string, object> {
+    if (kind != "modpack") {
+        return emptySearch()
+    }
+    var response = common.getJson(ftbSearchUrl(query, sort), ftbHeaders())
+    var ids = ftbPackIds(response)
+    var filtering = gameVersion != "" || loader != ""
+    var ranked = sort != "relevance"
+    if (filtering == false && ranked == false) {
+        // Page the id list; only the packs on the page are looked up.
+        var items = []
+        for (doc in ftbPacks(common.pageOf(ids, offset, limit))) {
+            items.append(ftbSummary(doc))
+        }
+        return {"total": ids.length(), "items": items}
+    }
+    // Filters need every document (cached), and paging comes after them.
+    var matching = []
+    for (doc in ftbPacks(ids)) {
+        var summary = ftbSummary(doc)
+        var versions = summary["gameVersions"]
+        var loaders = summary["loaders"]
+        if ((gameVersion == "" || versions.contains(gameVersion)) && (loader == "" || loaders.contains(loader.toLower()))) {
+            matching.append(summary)
+        }
+    }
+    if (ranked) {
+        matching = ftbSortSummaries(matching, sort)
+    }
+    return {"total": matching.length(), "items": common.pageOf(matching, offset, limit)}
+}
+
+method ftbProject(string id): map<string, object> {
+    var doc = ftbPack(id)
+    var summary = ftbSummary(doc)
+    var gallery = []
+    for (image in common.jarr(doc, "art")) {
+        var artUrl = common.jstr(image, "url")
+        if (artUrl != "" && common.jstr(image, "type").toLower() != "square") {
+            gallery.append(artUrl)
+        }
+    }
+    var links = {}
+    for (link in common.jarr(doc, "links")) {
+        var linkUrl = common.jstr(link, "link")
+        var name = common.jstr(link, "name")
+        if (name == "") {
+            name = common.jstr(link, "type")
+        }
+        if (linkUrl != "" && name != "" && links.has(name.toLower()) == false) {
+            links[name.toLower()] = linkUrl
+        }
+    }
+    var body = common.jstr(doc, "description")
+    if (body == "") {
+        body = common.jstr(doc, "synopsis")
+    }
+    summary["description"] = body
+    summary["gallery"] = gallery
+    summary["links"] = links
+    return summary
+}
+
+method ftbReleaseType(string value): string {
+    var normalized = value.trim().toLower()
+    if (normalized == "alpha" || normalized == "beta") {
+        return normalized
+    }
+    return "release"
+}
+
+method ftbVersions(string id, string gameVersion, string loader): array {
+    var doc = ftbPack(id)
+    var packId = common.jstr(doc, "id")
+    var out = []
+    for (version in common.jarr(doc, "versions")) {
+        var targets = ftbTargets(version)
+        var loaders = []
+        for (loaderEntry in targets["loaders"]) {
+            loaders.append(loaderEntry["name"])
+        }
+        var games = targets["gameVersions"]
+        if (gameVersion != "" && games.contains(gameVersion) == false) {
+            continue
+        }
+        if (loader != "" && loaders.contains(loader.toLower()) == false) {
+            continue
+        }
+        var versionId = common.jstr(version, "id")
+        out.append({
+            "id": versionId,
+            "projectId": packId,
+            "name": common.jstr(version, "name"),
+            "versionNumber": common.jstr(version, "name"),
+            "gameVersions": games,
+            "loaders": loaders,
+            "releaseType": ftbReleaseType(common.jstr(version, "type")),
+            "fileName": "",
+            "downloadUrl": FTB_API + "/modpack/" + packId + "/" + versionId,
+            "sha1": "",
+            "datePublished": common.isoFromEpoch(common.jint(version, "updated", 0)),
+            "dependencies": []
+        })
+    }
+    return common.sortByTextDesc(out, "datePublished")
+}

@@ -1,0 +1,200 @@
+package logo
+
+import src/core
+import os
+import path
+import src/providers/common
+
+// The default Minecraft logo: the official 256x256 Grass Block (release) or Dirt Block
+// (snapshot) icon from the user's downloaded Minecraft assets, with a fallback to the
+// client jar block texture when only legacy assets are present. Nothing from Mojang is
+// bundled into the repository.
+
+private final LOGO_TEXTURE_RELEASE = "assets/minecraft/textures/block/grass_block_side.png"
+private final LOGO_TEXTURE_SNAPSHOT = "assets/minecraft/textures/block/dirt.png"
+private final LOGO_ASSET_RELEASE_KEYS = [
+    "icons/icon_256x256.png",
+    "icons/icon_128x128.png",
+    "icons/icon_48x48.png",
+    "icons/icon_32x32.png"
+]
+private final LOGO_ASSET_SNAPSHOT_KEYS = [
+    "icons/snapshot/icon_256x256.png",
+    "icons/snapshot/icon_128x128.png",
+    "icons/snapshot/icon_48x48.png",
+    "icons/snapshot/icon_32x32.png"
+]
+
+define class LogoVanillaTask {
+    private string minecraftVersion: get, set
+
+    method run(): object {
+        return logoVanillaDataUrl(minecraftVersion)
+    }
+}
+
+// Whether a Minecraft version id names a release: two or three numeric parts, such as
+// "1.21.1", "26.1" or "26.1.2". Anything else ("26w14a", "1.21.4-pre1", "1.20-rc1") is a snapshot.
+method logoIsRelease(string id): bool {
+    var parts = id.split(".")
+    if (parts.length() < 2 || parts.length() > 3) {
+        return false
+    }
+    for (part in parts) {
+        if (logoAllDigits(part) == false) {
+            return false
+        }
+    }
+    return true
+}
+
+method logoAllDigits(string text): bool {
+    if (text == "") {
+        return false
+    }
+    for (ch in text) {
+        if ("0123456789".contains(ch) == false) {
+            return false
+        }
+    }
+    return true
+}
+
+// <dataDir>/shared/versions/<mc>/<mc>.jar
+method logoClientJar(string minecraftVersion): string {
+    return path.join(core.dataDir(), "shared", "versions", minecraftVersion, minecraftVersion + ".jar")
+}
+
+method logoVersionAssetIndexId(string minecraftVersion): string {
+    var versionJson = path.join(core.dataDir(), "shared", "versions", minecraftVersion, minecraftVersion + ".json")
+    if (os.isFile(versionJson) == false) {
+        return ""
+    }
+    var doc = core.readJsonFile(versionJson, {})
+    if (core.isMap(doc) == false) {
+        return ""
+    }
+    var indexObj = core.getOr(doc, "assetIndex", core.none())
+    if (core.isMap(indexObj) && core.isString(core.getOr(indexObj, "id", ""))) {
+        return "" + core.getOr(indexObj, "id", "")
+    }
+    var assetsId = core.getOr(doc, "assets", "")
+    if (core.isString(assetsId)) {
+        return "" + assetsId
+    }
+    return ""
+}
+
+method logoFindIconInIndex(string assetsDir, string indexFile, array keys): string {
+    var doc = core.readJsonFile(indexFile, {})
+    if (core.isMap(doc) == false) {
+        return ""
+    }
+    var objects = core.getOr(doc, "objects", {})
+    if (core.isMap(objects) == false) {
+        return ""
+    }
+    var objectsDir = path.join(assetsDir, "objects")
+    for (key in keys) {
+        if (objects.has(key) == false || core.isMap(objects[key]) == false) {
+            continue
+        }
+        var digest = ("" + core.getOr(objects[key], "hash", "")).toLower()
+        if (digest.length() < 2) {
+            continue
+        }
+        var objectPath = path.join(objectsDir, digest.substring(0, 2), digest)
+        if (os.isFile(objectPath)) {
+            return objectPath
+        }
+    }
+    return ""
+}
+
+method logoFindAssetIcon(string minecraftVersion, bool release): string {
+    var assetsDir = path.join(core.dataDir(), "shared", "assets")
+    var indexesDir = path.join(assetsDir, "indexes")
+    if (os.isDir(indexesDir) == false) {
+        return ""
+    }
+    var keys = LOGO_ASSET_SNAPSHOT_KEYS
+    if (release) {
+        keys = LOGO_ASSET_RELEASE_KEYS
+    }
+    var preferredFile = ""
+    var preferredId = logoVersionAssetIndexId(minecraftVersion)
+    if (preferredId != "") {
+        var candidate = path.join(indexesDir, preferredId + ".json")
+        if (os.isFile(candidate)) {
+            preferredFile = candidate
+        }
+    }
+    var files = os.listDir(indexesDir)
+    for (key in keys) {
+        if (preferredFile != "") {
+            var direct = logoFindIconInIndex(assetsDir, preferredFile, [key])
+            if (direct != "") {
+                return direct
+            }
+        }
+        for (name in files) {
+            if (("" + name).endsWith(".json") == false) {
+                continue
+            }
+            var indexPath = path.join(indexesDir, "" + name)
+            if (indexPath == preferredFile) {
+                continue
+            }
+            var found = logoFindIconInIndex(assetsDir, indexPath, [key])
+            if (found != "") {
+                return found
+            }
+        }
+    }
+    return ""
+}
+
+method logoReadAndCache(string rawBytes, string cacheFile): string {
+    if (logoImageType(rawBytes) != "png") {
+        return ""
+    }
+    logoEnsureCacheDir()
+    var problem = core.writeFileAtomic(cacheFile, rawBytes)
+    if (problem != "") {
+        core.logWarn("logo: cannot cache " + cacheFile + ": " + problem)
+    }
+    return logoDataUrl("png", rawBytes)
+}
+
+// The official icon data URL for a Minecraft version; "" when neither downloaded assets
+// nor a client jar are available yet. Cached after the first read.
+method logoVanillaDataUrl(string minecraftVersion): string {
+    if (logoPlainName(minecraftVersion) == false) {
+        return ""
+    }
+    var release = logoIsRelease(minecraftVersion)
+    var cacheName = "vanilla-snapshot-icon.png"
+    var fallbackEntry = LOGO_TEXTURE_SNAPSHOT
+    if (release) {
+        cacheName = "vanilla-release-icon.png"
+        fallbackEntry = LOGO_TEXTURE_RELEASE
+    }
+    var cacheFile = path.join(logoCacheDir(), cacheName)
+    if (os.isFile(cacheFile)) {
+        return logoDataUrl("png", os.readFile(cacheFile))
+    }
+    var assetFile = logoFindAssetIcon(minecraftVersion, release)
+    if (assetFile != "") {
+        var fromAsset = logoReadAndCache(os.readFile(assetFile), cacheFile)
+        if (fromAsset != "") {
+            return fromAsset
+        }
+    }
+    var jar = logoClientJar(minecraftVersion)
+    if (os.isFile(jar) == false) {
+        return ""
+    }
+    var zip = common.zipOpenFile(jar, "client jar " + minecraftVersion)
+    var texture = common.zipReadNamed(zip, fallbackEntry)
+    return logoReadAndCache(texture, cacheFile)
+}

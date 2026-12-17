@@ -61,3 +61,11 @@ dependency-reduced-pom.xml
 
 ### CurseForge bridge ###
 bridge/.env
+
+### Novus & nvh-tailwindcss ###
+.nvh-tailwind/
+/volt-launcher
+
+### Python ###
+__pycache__/
+*.pyc

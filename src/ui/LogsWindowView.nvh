@@ -1,0 +1,303 @@
+<?nv
+import web
+import src/ui/shared
+
+// Standalone Live Logs Window launched automatically when `openLogsOnLaunch` is enabled
+// (or on-demand via `--logs-window <profileId>`). Streams `<gameDir>/logs/launch.log` live
+// via `virtual logsWindowWatcherLoop()`.
+
+ref map<string, object> settings = {}
+ref map<string, object> profile = {}
+ref array logSources = []
+ref string activeLogId = "launcher"
+ref string logText = ""
+ref integer logSize = 0
+ref string levelFilter = "all"
+ref string searchQuery = ""
+ref bool autoScroll = true
+ref bool isMaximized = false
+
+method mount() {
+    shared.windowInitSubChrome(980, 640)
+    loadSettings()
+    loadTargetProfile()
+    shared.readLogsWindowOnce()
+    pullSnapshot()
+    shared.startLogsWindowWatcher()
+}
+
+method loadSettings() {
+    var settingsResponse = shared.apiGet("/api/settings")
+    if (settingsResponse["ok"] && typeOf(settingsResponse["body"]) == "map") {
+        settings = settingsResponse["body"]
+        shared.setUiLanguage(shared.strOf(settings, "language", "de"))
+        shared.applyWindowAppearance(settings)
+    }
+}
+
+method loadTargetProfile() {
+    var profileId = shared.logsWindowTargetProfile()
+    if (profileId == "") {
+        return
+    }
+    var profileResponse = shared.apiGet("/api/profiles/" + shared.urlEncodeSeg(profileId))
+    if (profileResponse["ok"] && typeOf(profileResponse["body"]) == "map") {
+        profile = profileResponse["body"]
+    }
+    shared.asyncGet("logwin:list", "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/logs")
+}
+
+method onBridge(string event, object data) {
+    if (event == "volt:logUpdate") {
+        pullSnapshot()
+        return
+    }
+    if (event != "volt:async") {
+        return
+    }
+    var tag = shared.strOf(data, "tag", "")
+    var response = shared.asyncTakeResult(tag)
+    handleAsyncResult(tag, response)
+}
+
+method handleAsyncResult(string tag, map<string, object> response) {
+    if (tag == "logwin:list") {
+        handleLogSourcesResult(response)
+        return
+    }
+    if (tag == "logwin:clear") {
+        handleLogClearResult()
+        return
+    }
+    if (tag == "logwin:openDir") {
+        handleOpenDirResult(response)
+        return
+    }
+}
+
+method handleLogSourcesResult(map<string, object> response) {
+    if (shared.boolOf(response, "ok", false) == false) {
+        return
+    }
+    if (typeOf(response["body"]) != "map") {
+        return
+    }
+    logSources = shared.arrOf(response["body"], "logs")
+}
+
+method handleLogClearResult() {
+    shared.setLogsWindowTarget(shared.logsWindowTargetProfile(), activeLogId)
+    shared.readLogsWindowOnce()
+    pullSnapshot()
+}
+
+method handleOpenDirResult(map<string, object> response) {
+    if (shared.boolOf(response, "ok", false) == false) {
+        return
+    }
+    if (typeOf(response["body"]) != "map") {
+        return
+    }
+    shared.openFolderPath(shared.strOf(response["body"], "path", ""))
+}
+
+method pullSnapshot() {
+    var snapshot = shared.logsWindowSnapshot()
+    logText = shared.strOf(snapshot, "text", "")
+    logSize = shared.intOf(snapshot, "size", 0)
+}
+
+method selectLogSource(string nextLogId) {
+    activeLogId = nextLogId
+    shared.setLogsWindowTarget(shared.logsWindowTargetProfile(), nextLogId)
+    shared.readLogsWindowOnce()
+    pullSnapshot()
+}
+
+method refreshLogsList() {
+    var profileId = shared.logsWindowTargetProfile()
+    if (profileId != "") {
+        shared.asyncGet("logwin:list", "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/logs")
+    }
+    shared.setLogsWindowTarget(profileId, activeLogId)
+    shared.readLogsWindowOnce()
+    pullSnapshot()
+}
+
+method setLevel(string level) {
+    levelFilter = level
+}
+
+method toggleAutoScroll() {
+    autoScroll = autoScroll == false
+}
+
+method clearConsoleLog() {
+    var profileId = shared.logsWindowTargetProfile()
+    if (profileId == "" || activeLogId != "launcher") {
+        return
+    }
+    shared.asyncDelete("logwin:clear", "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/logs/launcher")
+}
+
+method openLogsFolder() {
+    var profileId = shared.logsWindowTargetProfile()
+    if (profileId == "") {
+        return
+    }
+    shared.asyncPost("logwin:openDir", "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/logs/" + shared.urlEncodeSeg(activeLogId) + "/open-folder", {})
+}
+
+method winMinimize() {
+    web.minimize()
+}
+
+method winToggleMax() {
+    isMaximized = shared.windowToggleMaximize()
+}
+
+method winClose() {
+    web.closeWindow()
+}
+
+method tailwindTag(): string {
+    return "<style id=\"volt-tailwind\">" + shared.compiledTailwindCss() + "</style>"
+}
+
+method profileTitle(): string {
+    var profileName = shared.strOf(profile, "name", "")
+    if (profileName != "") {
+        return profileName
+    }
+    return shared.logsWindowTargetProfile()
+}
+
+method profileVersion(): string {
+    return shared.strOf(profile, "minecraftVersion", "")
+}
+
+method profileLoaderLabel(): string {
+    return shared.loaderName(shared.strOf(profile, "loader", "vanilla"))
+}
+
+method autoScrollAttr(): string {
+    if (autoScroll) {
+        return "true"
+    }
+    return "false"
+}
+?>
+<head>
+    <title>VoltLauncher Logs — {profileTitle()}</title>
+    {@html tailwindTag()}
+    {@html shared.clientHelperScript()}
+</head>
+<div class="flex h-full w-full flex-col overflow-hidden bg-bg text-fg antialiased">
+    {@html shared.appearanceStyleTag(settings)}
+
+    {#if isMaximized == false}
+        <div class="volt-resize-n" data-volt-resize="1"></div>
+        <div class="volt-resize-s" data-volt-resize="6"></div>
+        <div class="volt-resize-w" data-volt-resize="3"></div>
+        <div class="volt-resize-e" data-volt-resize="4"></div>
+        <div class="volt-resize-nw" data-volt-resize="0"></div>
+        <div class="volt-resize-ne" data-volt-resize="2"></div>
+        <div class="volt-resize-sw" data-volt-resize="5"></div>
+        <div class="volt-resize-se" data-volt-resize="7"></div>
+    {/if}
+
+    <header data-volt-drag="true" class="flex h-[48px] shrink-0 items-center gap-3 border-b border-line bg-surface-strong pr-2 pl-4">
+        <div class="flex min-w-0 items-center gap-2.5">
+            {#if shared.voltLogoUrl() != ""}
+                <img src={shared.voltLogoUrl()} alt="Volt Launcher" class="size-6 shrink-0 rounded-md" />
+            {/if}
+            <span class="truncate text-[14px] font-bold">
+                <span class="text-accent">Logs</span> &middot; {profileTitle()}
+            </span>
+            {#if profileVersion() != ""}
+                <span class="rounded bg-surface-3 px-2 py-0.5 text-[11px] font-semibold text-muted">
+                    {profileVersion()} {profileLoaderLabel()}
+                </span>
+            {/if}
+            <span class="inline-flex items-center gap-1.5 rounded-full border border-success/30 bg-success-soft px-2 py-0.5 text-[11px] font-semibold text-success">
+                <span class="size-1.5 rounded-full bg-success"></span>
+                Live
+            </span>
+        </div>
+
+        <div data-volt-nodrag="true" class="ml-auto flex shrink-0 items-center gap-1.5">
+            <button type="button" @click="winMinimize" title={shared.tr("window.minimize")} class="grid h-7 w-8 place-items-center rounded-[7px] border border-line bg-surface-3 text-muted transition-all hover:bg-line hover:text-fg">
+                {@html shared.iconSvg("minus", "size-3.5")}
+            </button>
+            <button type="button" @click="winToggleMax" title={shared.tr("window.maximize")} class="grid h-7 w-8 place-items-center rounded-[7px] border border-line bg-surface-3 text-muted transition-all hover:bg-line hover:text-fg">
+                {#if isMaximized}
+                    {@html shared.iconSvg("copy", "size-3")}
+                {:else}
+                    {@html shared.iconSvg("maximize", "size-3")}
+                {/if}
+            </button>
+            <button type="button" @click="winClose" title={shared.tr("common.close")} class="grid h-7 w-8 place-items-center rounded-[7px] border border-line bg-surface-3 text-muted transition-all hover:border-danger/40 hover:bg-danger hover:text-white">
+                {@html shared.iconSvg("x", "size-3.5")}
+            </button>
+        </div>
+    </header>
+
+    <div class="flex flex-wrap items-center gap-2 border-b border-line bg-surface px-3 py-2.5">
+        <select class="volt-input w-48 shrink-0" aria-label={shared.tr("logs.sourceLabel")} @change="selectLogSource($value)" value={activeLogId}>
+            <option value="launcher" selected={activeLogId == "launcher"}>{shared.tr("logs.sourceLive")}</option>
+            {#for logSource in logSources}
+                <?nv var logSourceId = shared.strOf(logSource, "id", "") ?>
+                {#if logSourceId != "launcher"}
+                    <option value={logSourceId} selected={activeLogId == logSourceId}>{shared.strOf(logSource, "label", logSourceId)}</option>
+                {/if}
+            {/for}
+        </select>
+
+        <div class="flex items-center gap-1 rounded-lg border border-line bg-surface-2 p-1">
+            <button type="button" @click='setLevel("all")' class="volt-btn volt-btn-sm" class:volt-btn-primary={levelFilter == "all"} class:volt-btn-ghost={levelFilter != "all"}>{shared.tr("common.all")}</button>
+            <button type="button" @click='setLevel("info")' class="volt-btn volt-btn-sm" class:volt-btn-primary={levelFilter == "info"} class:volt-btn-ghost={levelFilter != "info"}>Info</button>
+            <button type="button" @click='setLevel("warn")' class="volt-btn volt-btn-sm" class:volt-btn-primary={levelFilter == "warn"} class:volt-btn-ghost={levelFilter != "warn"}>Warn</button>
+            <button type="button" @click='setLevel("error")' class="volt-btn volt-btn-sm" class:volt-btn-primary={levelFilter == "error"} class:volt-btn-ghost={levelFilter != "error"}>Error</button>
+        </div>
+
+        <input class="volt-input min-w-[160px] flex-1" type="search" bind="searchQuery" placeholder={shared.tr("logs.filterPlaceholder")} aria-label={shared.tr("logs.filterLabel")} />
+
+        <button
+            type="button"
+            @click="toggleAutoScroll"
+            class="volt-btn volt-btn-sm shrink-0"
+            class:volt-btn-primary={autoScroll}
+            class:volt-btn-secondary={autoScroll == false}
+        >
+            Auto-Scroll
+        </button>
+
+        <button type="button" @click="refreshLogsList" title={shared.tr("common.refresh")} class="volt-btn volt-btn-secondary volt-btn-sm shrink-0">
+            {@html shared.iconSvg("refresh", "size-3.5")}
+        </button>
+
+        <button type="button" @click="openLogsFolder" title={shared.tr("common.openFolder")} class="volt-btn volt-btn-secondary volt-btn-sm shrink-0">
+            {@html shared.iconSvg("folder", "size-3.5")}
+        </button>
+
+        {#if activeLogId == "launcher"}
+            <button type="button" @click="clearConsoleLog" title={shared.tr("logs.clear")} class="volt-btn volt-btn-ghost volt-btn-sm shrink-0 text-danger-text">
+                {@html shared.iconSvg("trash", "size-3.5")}
+            </button>
+        {/if}
+    </div>
+
+    <div
+        id="volt-log-scroll"
+        data-autoscroll={autoScrollAttr()}
+        data-log-size={logSize}
+        class="min-h-0 flex-1 overflow-y-auto bg-[#02060e] px-4 py-3 font-mono text-[12px] select-text"
+    >
+        {@html shared.renderColoredLogHtml(logText, levelFilter, searchQuery)}
+    </div>
+
+    <footer class="flex h-7 shrink-0 items-center justify-between border-t border-line bg-surface-strong px-3 text-[11px] text-subtle">
+        <span>{activeLogId}</span>
+        <span>{shared.formatBytes(logSize)}</span>
+    </footer>
+</div>

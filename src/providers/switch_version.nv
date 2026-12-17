@@ -1,0 +1,827 @@
+package providers
+
+import os
+import path
+import src/core
+import src/mods
+import src/providers/common
+import src/providers/clients
+
+// POST /api/profiles/:id/switch-version
+// Body: {"minecraftVersion": string, "loader": "vanilla"|"fabric"|"quilt"|"forge"|"neoforge", "loaderVersion"?: string|null}
+//
+// Switches a profile's Minecraft version and/or loader and automatically migrates
+// enabled mods:
+//   - Switching to vanilla: disables all enabled mods with a warning.
+//   - Changing MC version or loader on a modded profile:
+//       1. Identifies unidentified enabled mods (Modrinth + CurseForge if configured).
+//       2. Finds compatible builds for the new (minecraftVersion, loader).
+//       3. Updates every mod that has a compatible build (backing up old jars to .volt-backup).
+//       4. Disables every mod without a compatible build (or unrecognized mod) with a warning.
+
+private final SW_MR_BATCH = 100
+
+method switchLoaderLabel(string loader): string {
+    if (loader == "fabric") {
+        return "Fabric"
+    }
+    if (loader == "quilt") {
+        return "Quilt"
+    }
+    if (loader == "forge") {
+        return "Forge"
+    }
+    if (loader == "neoforge") {
+        return "NeoForge"
+    }
+    return "Vanilla"
+}
+
+method switchModName(map<string, object> item): string {
+    var meta = common.jobj(item, "metadata")
+    var mn = common.jstr(meta, "name")
+    if (mn != "") {
+        return mn
+    }
+    var src = common.jobj(item, "source")
+    var sn = common.jstr(src, "name")
+    if (sn != "") {
+        return sn
+    }
+    return common.jstr(item, "fileName")
+}
+
+method switchModVersion(map<string, object> item): string {
+    var src = common.jobj(item, "source")
+    var sv = common.jstr(src, "versionNumber")
+    if (sv != "") {
+        return sv
+    }
+    var meta = common.jobj(item, "metadata")
+    return common.jstr(meta, "version")
+}
+
+// Picks the newest downloadable build: release > beta > alpha > any.
+method pickBestBuild(array versions): object {
+    var bestRelease = core.none()
+    var bestBeta = core.none()
+    var bestAlpha = core.none()
+    var bestAny = core.none()
+    for (version in versions) {
+        if (core.isMap(version) == false || common.jstr(version, "downloadUrl") == "") {
+            continue
+        }
+        if (core.isNull(bestAny)) {
+            bestAny = version
+        }
+        var releaseType = common.jstr(version, "releaseType").toLower()
+        if (releaseType == "release" && core.isNull(bestRelease)) {
+            bestRelease = version
+            continue
+        }
+        if (releaseType == "beta" && core.isNull(bestBeta)) {
+            bestBeta = version
+            continue
+        }
+        if (releaseType == "alpha" && core.isNull(bestAlpha)) {
+            bestAlpha = version
+        }
+    }
+    if (core.isNull(bestRelease) == false) {
+        return bestRelease
+    }
+    if (core.isNull(bestBeta) == false) {
+        return bestBeta
+    }
+    if (core.isNull(bestAlpha) == false) {
+        return bestAlpha
+    }
+    return bestAny
+}
+
+// Disables an enabled mod jar safely. If `<name>.disabled` already exists, moves
+// the pre-existing disabled copy to `.volt-backup` so renaming never collides.
+method disableModSafely(ContentLoc loc, string fileName): string {
+    var dir = loc.dir()
+    var srcPath = path.join(dir, fileName)
+    if (os.isFile(srcPath) == false) {
+        return fileName
+    }
+    if (mods.isEnabledName(fileName) == false) {
+        return fileName
+    }
+    var targetName = mods.nameWithState(fileName, false)
+    var targetPath = path.join(dir, targetName)
+    if (os.exists(targetPath)) {
+        var backup = mods.backupPath(dir, targetName)
+        os.rename(targetPath, backup)
+    }
+    if (os.rename(srcPath, targetPath) == false) {
+        core.internal("cannot disable '" + fileName + "'")
+    }
+    var store = mods.loadStore(loc)
+    var info = mods.modFile(loc, targetName, store)
+    if (core.isNull(info["source"]) == false) {
+        mods.changeStore(loc, [{"sha1": info["sha1"], "fileName": targetName, "update": core.none()}], [])
+    }
+    return targetName
+}
+
+// Clears stale `update` objects stored for the old version/loader.
+method clearStaleModUpdates(ContentLoc loc) {
+    var store = mods.loadStore(loc)
+    var puts = []
+    for (sha in store) {
+        if (core.isMap(store[sha]) && core.isNull(core.getOr(store[sha], "update", core.none())) == false) {
+            puts.append({"sha1": sha, "update": core.none()})
+        }
+    }
+    if (puts.length() > 0) {
+        mods.changeStore(loc, puts, [])
+    }
+}
+
+method collectUnknownFingerprints(ContentLoc loc, array enabledFiles): map<string, object> {
+    var unknowns = []
+    var fpByFile = {}
+    var fps = []
+    for (modEntry in enabledFiles) {
+        if (core.isNull(modEntry["source"]) == false) {
+            continue
+        }
+        var fileName = common.jstr(modEntry, "fileName")
+        var full = path.join(loc.dir(), fileName)
+        if (os.isFile(full) == false) {
+            continue
+        }
+        var fp = common.cfFingerprint(os.readFile(full))
+        if (fp > 0) {
+            unknowns.append(modEntry)
+            fpByFile[fileName] = fp
+            fps.append(fp)
+        }
+    }
+    return {"unknowns": unknowns, "fpByFile": fpByFile, "fps": fps}
+}
+
+method fetchCurseForgeMatches(array matches): map<string, object> {
+    var byFp = {}
+    var modIds = []
+    for (cfMatch in matches) {
+        var fpKey = "" + common.jint(cfMatch, "fingerprint", 0)
+        byFp[fpKey] = cfMatch
+        var mid = common.jstr(cfMatch, "modId")
+        if (mid != "" && modIds.contains(mid) == false) {
+            modIds.append(mid)
+        }
+    }
+    var modDocs = {}
+    if (modIds.length() > 0) {
+        var namesOutcome = core.runTrapped(SwCfModsByIdTask{modIds = modIds})
+        if (namesOutcome.failed() == false && core.isMap(namesOutcome.result())) {
+            modDocs = namesOutcome.result()
+        }
+    }
+    return {"byFp": byFp, "modDocs": modDocs}
+}
+
+method recordCurseForgeMatches(ContentLoc loc, array unknowns, map<string, object> fpByFile, map<string, object> byFp, map<string, object> modDocs) {
+    for (modEntry in unknowns) {
+        var fileName = common.jstr(modEntry, "fileName")
+        var fpKey = "" + fpByFile[fileName]
+        if (byFp.has(fpKey) == false) {
+            continue
+        }
+        var cfMatch = byFp[fpKey]
+        var modId = common.jstr(cfMatch, "modId")
+        var version = clients.cfVersion(common.jobj(cfMatch, "file"))
+        var modName = common.jstr(version, "name")
+        if (modDocs.has(modId) && common.jstr(modDocs[modId], "name") != "") {
+            modName = common.jstr(modDocs[modId], "name")
+        }
+        var source = {
+            "provider": "curseforge",
+            "projectId": modId,
+            "versionId": common.jstr(version, "id"),
+            "versionNumber": common.jstr(version, "versionNumber"),
+            "name": modName
+        }
+        mods.recordSource(loc, fileName, common.jstr(modEntry, "sha1"), source)
+    }
+}
+
+// Tries to identify remaining unidentified enabled mods via CurseForge fingerprints (when bridge is up).
+method identifyCurseForgeMods(ContentLoc loc, array enabledFiles) {
+    var status = clients.cfStatus()
+    if (status["ok"] == false) {
+        return
+    }
+    var collected = collectUnknownFingerprints(loc, enabledFiles)
+    var fps = common.jarr(collected, "fps")
+    if (fps.length() == 0) {
+        return
+    }
+    var matchOutcome = core.runTrapped(SwCfFingerprintsTask{fingerprints = fps})
+    if (matchOutcome.failed()) {
+        core.logWarn("switch-version: CurseForge fingerprint lookup failed: " + common.failureMessage(matchOutcome.error()))
+        return
+    }
+    var matches = matchOutcome.result()
+    if (core.isArray(matches) == false || matches.length() == 0) {
+        return
+    }
+    var lookup = fetchCurseForgeMatches(matches)
+    recordCurseForgeMatches(loc, common.jarr(collected, "unknowns"), common.jobj(collected, "fpByFile"), common.jobj(lookup, "byFp"), common.jobj(lookup, "modDocs"))
+}
+
+define class SwCfFingerprintsTask {
+    private array fingerprints: get, set
+
+    method run(): object {
+        return clients.cfFingerprintMatches(fingerprints)
+    }
+}
+
+define class SwCfModsByIdTask {
+    private array modIds: get, set
+
+    method run(): object {
+        return clients.cfModsById(modIds)
+    }
+}
+
+define class SwMrProjectBuildTask {
+    private string projectId: get, set
+    private string gameVersion: get, set
+    private array loaders: get, set
+
+    method run(): object {
+        var versions = clients.mrVersionsForLoaders(projectId, gameVersion, loaders)
+        return pickBestBuild(versions)
+    }
+}
+
+define class SwCfProjectBuildTask {
+    private string projectId: get, set
+    private string gameVersion: get, set
+    private string loader: get, set
+
+    method run(): object {
+        var versions = clients.cfVersions(projectId, gameVersion, loader)
+        var picked = pickBestBuild(versions)
+        if (core.isNull(picked) && loader == "quilt") {
+            picked = pickBestBuild(clients.cfVersions(projectId, gameVersion, "fabric"))
+        }
+        return picked
+    }
+}
+
+method downloadModTempFile(string jobId, string dir, string provider, map<string, object> version): string {
+    var downloadUrl = common.jstr(version, "downloadUrl")
+    if (downloadUrl == "") {
+        core.upstream("Download ist vom Autor deaktiviert")
+    }
+    var headers = {}
+    if (provider == "modrinth") {
+        headers = clients.mrHeaders()
+    }
+    var tempPath = path.join(dir, ".volt-migrate-" + core.newId() + ".tmp")
+    var hashes = common.hashMap(common.jstr(version, "sha1"), common.jstr(version, "md5"), "", common.jstr(version, "sha512"))
+    var dlOutcome = core.runTrapped(SwDownloadTask{url = downloadUrl, target = tempPath, hashes = hashes, headers = headers})
+    if (dlOutcome.failed()) {
+        if (os.exists(tempPath)) {
+            os.remove(tempPath)
+        }
+        core.raise(dlOutcome.error())
+    }
+    core.checkCancelled(jobId)
+    return tempPath
+}
+
+method swapMigratedModFile(string dir, string oldName, string targetName, string tempPath): string {
+    var oldPath = path.join(dir, oldName)
+    var backup = mods.backupPath(dir, oldName)
+    if (os.rename(oldPath, backup) == false) {
+        os.remove(tempPath)
+        core.internal("cannot move '" + oldName + "' to backup")
+    }
+    var targetPath = path.join(dir, targetName)
+    if (targetName != oldName && os.exists(targetPath)) {
+        var extraBackup = mods.backupPath(dir, targetName)
+        os.rename(targetPath, extraBackup)
+    }
+    if (os.rename(tempPath, targetPath) == false) {
+        os.rename(backup, oldPath)
+        os.remove(tempPath)
+        core.internal("cannot install '" + targetName + "'")
+    }
+    return targetPath
+}
+
+method recordMigratedMod(ContentLoc loc, map<string, object> current, string provider, map<string, object> version, string targetName, string targetPath) {
+    var oldSha = common.jstr(current, "sha1").toLower()
+    var gotSha = common.sha1Hex(os.readFile(targetPath)).toLower()
+    var newInfo = mods.fileInfo(targetPath, os.fileSize(targetPath), os.modifiedMillis(targetPath))
+    var modName = common.jstr(common.jobj(newInfo, "metadata"), "name")
+    if (modName == "") {
+        modName = common.jstr(version, "name")
+    }
+    if (modName == "") {
+        modName = switchModName(current)
+    }
+    var newSource = {
+        "provider": provider,
+        "projectId": common.jstr(version, "projectId"),
+        "versionId": common.jstr(version, "id"),
+        "versionNumber": common.jstr(version, "versionNumber"),
+        "name": modName
+    }
+    var removes = []
+    if (oldSha != "" && oldSha != gotSha && mods.otherFileHasSha(loc, targetName, oldSha) == false) {
+        removes.append(oldSha)
+    }
+    mods.changeStore(loc, [{"sha1": gotSha, "fileName": targetName, "source": newSource, "update": core.none()}], removes)
+}
+
+// Downloads `version` into loc.dir(), verifies its hash, backs up the old jar to `.volt-backup`,
+// installs the new jar, and updates `.volt/mods.json`. Returns the new file name.
+method replaceModWithVersion(string jobId, ContentLoc loc, map<string, object> current, string provider, map<string, object> version): string {
+    var dir = loc.dir()
+    var oldName = common.jstr(current, "fileName")
+    var rawName = common.jstr(version, "fileName")
+    if (rawName == "") {
+        rawName = common.jstr(version, "id") + ".jar"
+    }
+    var targetName = safeFileName(rawName)
+    if (targetName.endsWith(".jar") == false) {
+        targetName = targetName + ".jar"
+    }
+    var tempPath = downloadModTempFile(jobId, dir, provider, version)
+    var targetPath = swapMigratedModFile(dir, oldName, targetName, tempPath)
+    recordMigratedMod(loc, current, provider, version, targetName, targetPath)
+    core.logInfo("switch-version: " + loc.profileId() + ": updated " + oldName + " -> " + targetName)
+    return targetName
+}
+
+define class SwDownloadTask {
+    private string url: get, set
+    private string target: get, set
+    private map<string, string> hashes: get, set
+    private map<string, string> headers: get, set
+
+    method run(): object {
+        common.downloadFile(url, target, hashes, headers)
+        return true
+    }
+}
+
+define class SwReplaceTask {
+    private string jobId: get, set
+    private ContentLoc loc: get, set
+    private map<string, object> current: get, set
+    private string provider: get, set
+    private map<string, object> version: get, set
+
+    method run(): object {
+        return replaceModWithVersion(jobId, loc, current, provider, version)
+    }
+}
+
+define class PvSwitchVersionTask {
+    private string jobId: get, set
+    private string profileId: get, set
+    private string targetMc: get, set
+    private string targetLoader: get, set
+    private string targetLoaderVersion: get, set
+
+    method run(): object {
+        return runSwitchProfileVersion(jobId, profileId, targetMc, targetLoader, targetLoaderVersion)
+    }
+}
+
+define class PvSwitchVersionJob based JobBody {
+    private string profileId: get, set
+    private string targetMc: get, set
+    private string targetLoader: get, set
+    private string targetLoaderVersion: get, set
+
+    method execute(string jobId): object {
+        core.jobSetProfile(jobId, profileId)
+        var outcome = core.runTrapped(PvSwitchVersionTask{
+            jobId = jobId,
+            profileId = profileId,
+            targetMc = targetMc,
+            targetLoader = targetLoader,
+            targetLoaderVersion = targetLoaderVersion
+        })
+        releaseBusy(profileId)
+        mods.releaseProfile(profileId)
+        if (outcome.failed()) {
+            core.raise(outcome.error())
+        }
+        return outcome.result()
+    }
+}
+
+method switchProfileVersion(string profileId, object body): map<string, object> {
+    if (core.isId(profileId) == false) {
+        core.notFound("profile '" + profileId + "' not found")
+    }
+    var profile = core.requireProfile(profileId)
+    if (core.isMap(body) == false) {
+        core.badRequest("expected a JSON object {minecraftVersion, loader, loaderVersion?}")
+    }
+    var targetMc = common.bodyText(body, "minecraftVersion")
+    if (targetMc == "") {
+        core.badRequest("'minecraftVersion' is required")
+    }
+    var rawLoader = common.bodyText(body, "loader")
+    if (rawLoader == "") {
+        core.badRequest("'loader' is required")
+    }
+    var targetLoader = core.checkLoader(rawLoader)
+    var targetLoaderVersion = ""
+    if (targetLoader != "vanilla") {
+        targetLoaderVersion = common.bodyText(body, "loaderVersion")
+    }
+
+    var busy = busyWith(profileId)
+    if (busy != "") {
+        core.conflict("another operation (" + busy + ") is running for this profile")
+    }
+    if (mods.claimProfile(profileId, "profile-switch-version") == false) {
+        core.conflict("another content job (" + mods.busyKind(profileId) + ") is running for this profile")
+    }
+    claimBusy(profileId, "switch-version")
+
+    var title = "Version umstellen: " + profile["name"] + " -> " + targetMc + " (" + switchLoaderLabel(targetLoader) + ")"
+    var job = PvSwitchVersionJob{
+        profileId = profileId,
+        targetMc = targetMc,
+        targetLoader = targetLoader,
+        targetLoaderVersion = targetLoaderVersion
+    }
+    return core.respond(202, core.startJob("profile-switch-version", title, job))
+}
+
+method applyProfileVersionPatch(string profileId, string targetMc, string targetLoader, string targetLoaderVersion) {
+    var patch = {
+        "minecraftVersion": targetMc,
+        "loader": targetLoader,
+        "loaderVersion": core.none()
+    }
+    if (targetLoader != "vanilla" && targetLoaderVersion != "") {
+        patch["loaderVersion"] = targetLoaderVersion
+    }
+    core.patchProfile(profileId, patch)
+}
+
+method switchResultPayload(
+    string profileId,
+    string fromMc,
+    string fromLoader,
+    string toMc,
+    string toLoader,
+    string loaderVersion,
+    bool modsMigrated,
+    integer totalEnabled,
+    array updated,
+    array unchanged,
+    array disabled,
+    array warnings
+): map<string, object> {
+    var lv = core.none()
+    if (toLoader != "vanilla" && loaderVersion != "") {
+        lv = loaderVersion
+    }
+    return {
+        "profileId": profileId,
+        "fromVersion": fromMc,
+        "fromLoader": fromLoader,
+        "toVersion": toMc,
+        "toLoader": toLoader,
+        "loaderVersion": lv,
+        "modsMigrated": modsMigrated,
+        "totalEnabled": totalEnabled,
+        "updated": updated,
+        "unchanged": unchanged,
+        "disabled": disabled,
+        "warnings": warnings
+    }
+}
+
+method enabledModFiles(array scanned): array {
+    var enabled = []
+    for (modEntry in scanned) {
+        if (common.jbool(modEntry, "enabled")) {
+            enabled.append(modEntry)
+        }
+    }
+    return enabled
+}
+
+method switchToVanilla(string jobId, string profileId, ContentLoc loc, string oldMc, string oldLoader, string targetMc, array enabledFiles): map<string, object> {
+    applyProfileVersionPatch(profileId, targetMc, "vanilla", "")
+    clearStaleModUpdates(loc)
+    var reason = "Vanilla unterstützt keine Mods"
+    var disabled = []
+    var warnings = []
+    var total = enabledFiles.length()
+    var idx = 0
+    for (modEntry in enabledFiles) {
+        core.checkCancelled(jobId)
+        var fileName = common.jstr(modEntry, "fileName")
+        var name = switchModName(modEntry)
+        core.jobProgress(jobId, 0.1 + 0.85 * toF(idx) / toF(total), "Deaktiviere " + name)
+        var disName = disableModSafely(loc, fileName)
+        disabled.append({
+            "name": name,
+            "fileName": fileName,
+            "disabledFileName": disName,
+            "reason": reason
+        })
+        warnings.append(name + ": " + reason)
+        idx = idx + 1
+    }
+    core.logInfo("switch-version: profile " + profileId + " switched to vanilla " + targetMc + " (" + disabled.length() + " mod(s) disabled)")
+    core.jobProgress(jobId, 1.0, "Auf Vanilla " + targetMc + " umgestellt (" + disabled.length() + " Mods deaktiviert)")
+    return switchResultPayload(profileId, oldMc, oldLoader, targetMc, "vanilla", "", true, total, [], [], disabled, warnings)
+}
+
+method identifyEnabledMods(string jobId, ContentLoc loc): array {
+    mods.identifyContent(jobId, loc, 0.06, 0.24)
+    core.checkCancelled(jobId)
+    identifyCurseForgeMods(loc, enabledModFiles(mods.scanContent(loc)))
+    core.checkCancelled(jobId)
+    return enabledModFiles(mods.scanContent(loc))
+}
+
+method groupModsByProvider(array enabledFiles): map<string, object> {
+    var mrFiles = []
+    var cfFiles = []
+    for (modEntry in enabledFiles) {
+        var src = common.jobj(modEntry, "source")
+        var prov = common.jstr(src, "provider")
+        var pid = common.jstr(src, "projectId")
+        if (pid == "") {
+            continue
+        }
+        if (prov == "modrinth") {
+            mrFiles.append(modEntry)
+            continue
+        }
+        if (prov == "curseforge") {
+            cfFiles.append(modEntry)
+        }
+    }
+    return {"modrinth": mrFiles, "curseforge": cfFiles}
+}
+
+method fetchModrinthBatchByHash(string jobId, array mrFiles, string targetMc, array targetLoaders): map<string, object> {
+    var hashes = []
+    for (modEntry in mrFiles) {
+        var sha1 = common.jstr(modEntry, "sha1").toLower()
+        if (sha1 != "" && hashes.contains(sha1) == false) {
+            hashes.append(sha1)
+        }
+    }
+    var batchByHash = {}
+    var offset = 0
+    while (offset < hashes.length()) {
+        core.checkCancelled(jobId)
+        var chunk = common.pageOf(hashes, offset, SW_MR_BATCH)
+        var response = clients.mrLatestByHash(chunk, targetLoaders, [targetMc])
+        for (hashKey in response) {
+            batchByHash[hashKey.toLower()] = response[hashKey]
+        }
+        offset = offset + chunk.length()
+    }
+    return batchByHash
+}
+
+method matchingBatchBuild(map<string, object> batchByHash, string sha1, string targetMc): object {
+    if (batchByHash.has(sha1) == false || core.isMap(batchByHash[sha1]) == false) {
+        return core.none()
+    }
+    var version = batchByHash[sha1]
+    if (common.jstr(version, "downloadUrl") == "" || common.jarr(version, "gameVersions").contains(targetMc) == false) {
+        return core.none()
+    }
+    return version
+}
+
+method resolveModrinthTargets(string jobId, array mrFiles, string targetMc, string targetLoader, array targetLoaders): map<string, object> {
+    var targetByFile = {}
+    if (mrFiles.length() == 0) {
+        return targetByFile
+    }
+    core.jobProgress(jobId, 0.28, "Suche Modrinth-Builds für " + targetMc + " (" + switchLoaderLabel(targetLoader) + ")...")
+    var batchByHash = fetchModrinthBatchByHash(jobId, mrFiles, targetMc, targetLoaders)
+
+    // For any Modrinth mod not returned by the hash update endpoint (e.g. only beta/alpha
+    // or hash not matched), verify directly via GET /project/:id/version in parallel.
+    var fallbackFiles = []
+    var fallbackTasks = []
+    for (modEntry in mrFiles) {
+        var fileName = common.jstr(modEntry, "fileName")
+        var candidate = matchingBatchBuild(batchByHash, common.jstr(modEntry, "sha1").toLower(), targetMc)
+        if (core.isNull(candidate) == false) {
+            targetByFile[fileName] = candidate
+            continue
+        }
+        var pid = common.jstr(common.jobj(modEntry, "source"), "projectId")
+        fallbackFiles.append(fileName)
+        fallbackTasks.append(SwMrProjectBuildTask{projectId = pid, gameVersion = targetMc, loaders = targetLoaders})
+    }
+    if (fallbackTasks.length() == 0) {
+        return targetByFile
+    }
+    core.jobProgress(jobId, 0.42, "Prüfe " + fallbackTasks.length() + " weitere Modrinth-Projekte...")
+    var outcomes = common.runParallel(fallbackTasks, common.PV_MAX_PARALLEL, jobId)
+    var i = 0
+    while (i < fallbackFiles.length()) {
+        var fileName = fallbackFiles[i]
+        var outcome = outcomes[i]
+        i = i + 1
+        if (outcome.failed()) {
+            if (core.isCancelFailure(outcome.error())) {
+                core.raiseCancelled()
+            }
+            core.logWarn("switch-version: Modrinth fallback lookup failed for " + fileName + ": " + common.failureMessage(outcome.error()))
+            continue
+        }
+        if (core.isMap(outcome.result())) {
+            targetByFile[fileName] = outcome.result()
+        }
+    }
+    return targetByFile
+}
+
+method resolveCurseForgeTargets(string jobId, array cfFiles, string targetMc, string targetLoader, map<string, object> targetByFile): map<string, object> {
+    var lookupErrorByFile = {}
+    if (cfFiles.length() == 0) {
+        return {"available": true, "errors": lookupErrorByFile}
+    }
+    var status = clients.cfStatus()
+    if (status["ok"] != true) {
+        return {"available": false, "errors": lookupErrorByFile}
+    }
+    core.jobProgress(jobId, 0.52, "Suche CurseForge-Builds für " + targetMc + "...")
+    var cfTasks = []
+    for (modEntry in cfFiles) {
+        var pid = common.jstr(common.jobj(modEntry, "source"), "projectId")
+        cfTasks.append(SwCfProjectBuildTask{projectId = pid, gameVersion = targetMc, loader = targetLoader})
+    }
+    var cfOutcomes = common.runParallel(cfTasks, common.PV_MAX_PARALLEL, jobId)
+    var i = 0
+    while (i < cfFiles.length()) {
+        var fileName = common.jstr(cfFiles[i], "fileName")
+        var outcome = cfOutcomes[i]
+        i = i + 1
+        if (outcome.failed()) {
+            if (core.isCancelFailure(outcome.error())) {
+                core.raiseCancelled()
+            }
+            lookupErrorByFile[fileName] = common.failureMessage(outcome.error())
+            continue
+        }
+        if (core.isMap(outcome.result())) {
+            targetByFile[fileName] = outcome.result()
+        }
+    }
+    return {"available": true, "errors": lookupErrorByFile}
+}
+
+method recordDisabledMod(ContentLoc loc, string name, string fileName, string reason, array disabled, array warnings) {
+    var disName = disableModSafely(loc, fileName)
+    disabled.append({"name": name, "fileName": fileName, "disabledFileName": disName, "reason": reason})
+    warnings.append(name + ": " + reason)
+}
+
+method applyModReplacement(string jobId, ContentLoc loc, map<string, object> modEntry, string prov, map<string, object> target, string name, string fileName, string fromVer, array updated, array disabled, array warnings) {
+    var rep = core.runTrapped(SwReplaceTask{jobId = jobId, loc = loc, current = modEntry, provider = prov, version = target})
+    if (rep.failed()) {
+        if (core.isCancelFailure(rep.error())) {
+            core.raiseCancelled()
+        }
+        var errMsg = common.failureMessage(rep.error())
+        recordDisabledMod(loc, name, fileName, "Update fehlgeschlagen (" + errMsg + ") — deaktiviert", disabled, warnings)
+        core.logWarn("switch-version: update of " + fileName + " failed (" + errMsg + "); disabled instead")
+        return
+    }
+    updated.append({
+        "name": name,
+        "fromFile": fileName,
+        "toFile": "" + rep.result(),
+        "fromVersion": fromVer,
+        "toVersion": common.jstr(target, "versionNumber")
+    })
+}
+
+method migrateOneMod(string jobId, ContentLoc loc, map<string, object> modEntry, string targetMc, string targetLoader, bool cfAvailable, map<string, object> targetByFile, map<string, object> lookupErrorByFile, array updated, array unchanged, array disabled, array warnings) {
+    var fileName = common.jstr(modEntry, "fileName")
+    var sha = common.jstr(modEntry, "sha1").toLower()
+    var name = switchModName(modEntry)
+    var fromVer = switchModVersion(modEntry)
+    var src = common.jobj(modEntry, "source")
+    var prov = common.jstr(src, "provider")
+    var pid = common.jstr(src, "projectId")
+    var curVerId = common.jstr(src, "versionId")
+
+    if ((prov != "modrinth" && prov != "curseforge") || pid == "") {
+        recordDisabledMod(loc, name, fileName, "Mod nicht auf Modrinth/CurseForge erkannt — zur Sicherheit deaktiviert", disabled, warnings)
+        return
+    }
+    if (prov == "curseforge" && cfAvailable == false) {
+        recordDisabledMod(loc, name, fileName, "CurseForge-Bridge nicht erreichbar — Kompatibilität nicht prüfbar", disabled, warnings)
+        return
+    }
+    if (targetByFile.has(fileName) == false || core.isMap(targetByFile[fileName]) == false) {
+        var reason = "Kein Build für Minecraft " + targetMc + " (" + switchLoaderLabel(targetLoader) + ") verfügbar"
+        if (lookupErrorByFile.has(fileName)) {
+            reason = "Kompatibilitätsprüfung fehlgeschlagen (" + lookupErrorByFile[fileName] + ") — deaktiviert"
+        }
+        recordDisabledMod(loc, name, fileName, reason, disabled, warnings)
+        return
+    }
+    var target = common.jobj(targetByFile, fileName)
+    var targetId = common.jstr(target, "id")
+    var targetSha = common.jstr(target, "sha1").toLower()
+    if ((targetId != "" && targetId == curVerId) || (targetSha != "" && targetSha == sha)) {
+        unchanged.append({"name": name, "fileName": fileName, "version": fromVer})
+        return
+    }
+    applyModReplacement(jobId, loc, modEntry, prov, target, name, fileName, fromVer, updated, disabled, warnings)
+}
+
+method migrateModFiles(string jobId, ContentLoc loc, array enabledFiles, string targetMc, string targetLoader, bool cfAvailable, map<string, object> targetByFile, map<string, object> lookupErrorByFile): map<string, object> {
+    var updated = []
+    var unchanged = []
+    var disabled = []
+    var warnings = []
+    var total = enabledFiles.length()
+    var i = 0
+    while (i < total) {
+        core.checkCancelled(jobId)
+        var modEntry = enabledFiles[i]
+        var prog = 0.58 + 0.40 * toF(i) / toF(total)
+        core.jobProgress(jobId, prog, "Migriere (" + (i + 1) + "/" + total + "): " + switchModName(modEntry))
+        migrateOneMod(jobId, loc, modEntry, targetMc, targetLoader, cfAvailable, targetByFile, lookupErrorByFile, updated, unchanged, disabled, warnings)
+        i = i + 1
+    }
+    return {"updated": updated, "unchanged": unchanged, "disabled": disabled, "warnings": warnings}
+}
+
+method finishSwitchSummary(string jobId, string profileId, string oldMc, string oldLoader, string targetMc, string targetLoader, string targetLoaderVersion, integer totalEnabled, map<string, object> migrated): map<string, object> {
+    var updated = common.jarr(migrated, "updated")
+    var unchanged = common.jarr(migrated, "unchanged")
+    var disabled = common.jarr(migrated, "disabled")
+    var summary = "Auf " + targetMc + " (" + switchLoaderLabel(targetLoader) + ") umgestellt: " + updated.length() + " aktualisiert"
+    if (disabled.length() > 0) {
+        summary = summary + ", " + disabled.length() + " deaktiviert (Warnung)"
+    }
+    core.logInfo("switch-version: profile " + profileId + ": " + oldMc + "/" + oldLoader + " -> " + targetMc + "/" + targetLoader + " (updated=" + updated.length() + ", unchanged=" + unchanged.length() + ", disabled=" + disabled.length() + ")")
+    core.jobProgress(jobId, 1.0, summary)
+    return switchResultPayload(profileId, oldMc, oldLoader, targetMc, targetLoader, targetLoaderVersion, true, totalEnabled, updated, unchanged, disabled, common.jarr(migrated, "warnings"))
+}
+
+method runSwitchProfileVersion(string jobId, string profileId, string targetMc, string targetLoader, string targetLoaderVersion): map<string, object> {
+    var profile = core.requireProfile(profileId)
+    var oldMc = common.jstr(profile, "minecraftVersion")
+    var oldLoader = common.jstr(profile, "loader")
+    var versionOrLoaderChanged = (oldMc != targetMc || oldLoader != targetLoader)
+    var loc = mods.contentLoc(profileId, "mods", "")
+
+    if (versionOrLoaderChanged == false || os.isDir(loc.dir()) == false) {
+        applyProfileVersionPatch(profileId, targetMc, targetLoader, targetLoaderVersion)
+        core.logInfo("switch-version: profile " + profileId + ": " + oldMc + "/" + oldLoader + " -> " + targetMc + "/" + targetLoader + " (no mods to migrate)")
+        core.jobProgress(jobId, 1.0, "Auf " + targetMc + " (" + switchLoaderLabel(targetLoader) + ") umgestellt")
+        return switchResultPayload(profileId, oldMc, oldLoader, targetMc, targetLoader, targetLoaderVersion, false, 0, [], [], [], [])
+    }
+
+    core.jobProgress(jobId, 0.04, "Scanne installierte Mods...")
+    var initialEnabled = enabledModFiles(mods.scanContent(loc))
+    if (initialEnabled.length() == 0) {
+        applyProfileVersionPatch(profileId, targetMc, targetLoader, targetLoaderVersion)
+        clearStaleModUpdates(loc)
+        core.logInfo("switch-version: profile " + profileId + ": " + oldMc + "/" + oldLoader + " -> " + targetMc + "/" + targetLoader + " (0 enabled mods)")
+        core.jobProgress(jobId, 1.0, "Auf " + targetMc + " (" + switchLoaderLabel(targetLoader) + ") umgestellt")
+        return switchResultPayload(profileId, oldMc, oldLoader, targetMc, targetLoader, targetLoaderVersion, true, 0, [], [], [], [])
+    }
+
+    if (targetLoader == "vanilla") {
+        return switchToVanilla(jobId, profileId, loc, oldMc, oldLoader, targetMc, initialEnabled)
+    }
+
+    var enabledFiles = identifyEnabledMods(jobId, loc)
+    var grouped = groupModsByProvider(enabledFiles)
+    var targetByFile = resolveModrinthTargets(jobId, common.jarr(grouped, "modrinth"), targetMc, targetLoader, mods.modrinthLoaders(targetLoader))
+    var cfResult = resolveCurseForgeTargets(jobId, common.jarr(grouped, "curseforge"), targetMc, targetLoader, targetByFile)
+    core.checkCancelled(jobId)
+
+    applyProfileVersionPatch(profileId, targetMc, targetLoader, targetLoaderVersion)
+    clearStaleModUpdates(loc)
+
+    var migrated = migrateModFiles(jobId, loc, enabledFiles, targetMc, targetLoader, common.jbool(cfResult, "available"), targetByFile, common.jobj(cfResult, "errors"))
+    return finishSwitchSummary(jobId, profileId, oldMc, oldLoader, targetMc, targetLoader, targetLoaderVersion, enabledFiles.length(), migrated)
+}

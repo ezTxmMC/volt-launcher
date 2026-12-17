@@ -1,0 +1,819 @@
+<?nv
+import src/ui/shared
+// Profiles view: search, sort, favourites filter, grouped profile cards,
+// running game strip, Create Profile modal, and Import Profiles modal.
+
+ref array profiles = []
+ref array runningGames = []
+ref string searchQuery = ""
+ref string sortKey = "lastPlayed"
+ref bool favouritesFirst = true
+ref bool favouritesOnly = false
+var defaultNewLoader = "fabric"
+var defaultNewMemoryMb = 4096
+
+// Create Profile modal state
+ref bool showCreate = false
+ref string newName = ""
+ref string newGroup = ""
+ref string newLoader = "fabric"
+ref string newMcVersion = ""
+ref string newLoaderVersion = ""
+ref bool includeSnapshots = false
+ref integer newMemoryMb = 4096
+ref array mcVersions = []
+ref array loaderVersions = []
+ref bool creatingBusy = false
+
+// Import Profiles modal state
+ref bool showImport = false
+ref bool scanningImport = false
+ref array scannedLaunchers = []
+ref map<string, bool> selectedImports = {}
+
+// Confirm delete state
+ref string confirmDeleteId = ""
+ref string confirmDeleteName = ""
+
+ref integer logoGen = 0
+
+method mount() {
+    applyProfileSettingDefaults()
+    reload()
+}
+
+method applyProfileSettingDefaults() {
+    var settingsRes = shared.apiGet("/api/settings")
+    if (settingsRes["ok"] == false || typeOf(settingsRes["body"]) != "map") {
+        return
+    }
+    var cfg = settingsRes["body"]
+    var prefSort = shared.strOf(cfg, "profileSort", "lastPlayed")
+    if (prefSort == "createdAt") {
+        prefSort = "created"
+    }
+    sortKey = prefSort
+    favouritesFirst = shared.boolOf(cfg, "favouritesFirst", true)
+    defaultNewLoader = shared.strOf(cfg, "defaultLoader", "fabric")
+    defaultNewMemoryMb = shared.intOf(cfg, "memoryMb", 4096)
+}
+
+method tick() {
+}
+
+method onBridge(string event, object data) {
+    if (event == "volt:live") {
+        runningGames = shared.liveGames()
+        return
+    }
+    if (event == "volt:logoReady") {
+        logoGen = logoGen + 1
+        return
+    }
+    if (event == "volt:ctx") {
+        handleProfileContext(data)
+        return
+    }
+    if (event == "volt:async") {
+        var tag = shared.strOf(data, "tag", "")
+        var response = shared.asyncTakeResult(tag)
+        handleAsyncResult(tag, response)
+        return
+    }
+}
+
+method findProfileById(string profileId): map<string, object> {
+    for (profile in profiles) {
+        if (shared.strOf(profile, "id", "") == profileId) {
+            return profile
+        }
+    }
+    return {}
+}
+
+method handleProfileContext(object data) {
+    if (shared.strOf(data, "kind", "") != "profile") {
+        return
+    }
+    var targetId = shared.strOf(data, "id", "")
+    var action = shared.strOf(data, "action", "")
+    var profile = findProfileById(targetId)
+    if (profile.has("id") == false) {
+        return
+    }
+    dispatchProfileContextAction(profile, action)
+}
+
+method dispatchProfileContextAction(map<string, object> profile, string action) {
+    var targetId = shared.strOf(profile, "id", "")
+    var name = shared.strOf(profile, "name", "")
+    if (action == "play") {
+        quickLaunch(targetId, name)
+        return
+    }
+    if (action == "stop") {
+        stopGame(targetId)
+        return
+    }
+    if (action == "open") {
+        openProfile(targetId)
+        return
+    }
+    if (action == "saves") {
+        emit("opensaves", targetId)
+        return
+    }
+    if (action == "favourite") {
+        toggleFavourite(targetId, shared.boolOf(profile, "favourite", false))
+        return
+    }
+    dispatchProfileContextTools(profile, action)
+}
+
+method dispatchProfileContextTools(map<string, object> profile, string action) {
+    var targetId = shared.strOf(profile, "id", "")
+    var name = shared.strOf(profile, "name", "")
+    if (action == "folder") {
+        var gameDir = shared.strOf(profile, "gameDir", "")
+        if (gameDir != "") {
+            shared.openFolderPath(gameDir)
+        }
+        return
+    }
+    if (action == "logs") {
+        shared.openProfileLogsWindow(targetId)
+        return
+    }
+    if (action == "duplicate") {
+        duplicateProfileById(targetId)
+        return
+    }
+    if (action == "install") {
+        installProfileFiles(targetId)
+        return
+    }
+    if (action == "delete") {
+        askDelete(targetId, name)
+    }
+}
+
+method duplicateProfileById(string targetId) {
+    var response = shared.apiPost("/api/profiles/" + shared.urlEncodeSeg(targetId) + "/duplicate", {})
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.duplicateFailed")))
+        return
+    }
+    shared.toastAdd("info", shared.tr("common.duplicatingProfile"))
+}
+
+method installProfileFiles(string targetId) {
+    var response = shared.apiPost("/api/profiles/" + shared.urlEncodeSeg(targetId) + "/install-game", {})
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.installFailed")))
+        return
+    }
+    shared.toastAdd("info", shared.tr("common.installingGame"))
+}
+
+method handleAsyncResult(string tag, map<string, object> response) {
+    if (tag == "prof:mcVersions") {
+        handleMcVersionsResult(response)
+        return
+    }
+    if (tag == "prof:loaderVersions") {
+        handleLoaderVersionsResult(response)
+        return
+    }
+    if (tag == "prof:importScan") {
+        handleImportScanResult(response)
+        return
+    }
+}
+
+method handleMcVersionsResult(map<string, object> response) {
+    if (shared.boolOf(response, "ok", false) == false || typeOf(response["body"]) != "array") {
+        return
+    }
+    mcVersions = response["body"]
+    if (mcVersions.length() > 0 && newMcVersion == "") {
+        newMcVersion = shared.strOf(mcVersions[0], "id", "1.21.4")
+    }
+    loadLoaderVersions()
+}
+
+method handleLoaderVersionsResult(map<string, object> response) {
+    if (shared.boolOf(response, "ok", false) == false || typeOf(response["body"]) != "array") {
+        loaderVersions = []
+        return
+    }
+    loaderVersions = response["body"]
+    newLoaderVersion = ""
+    if (loaderVersions.length() > 0) {
+        newLoaderVersion = shared.strOf(loaderVersions[0], "id", "")
+    }
+}
+
+method handleImportScanResult(map<string, object> response) {
+    scanningImport = false
+    if (shared.boolOf(response, "ok", false) == false || typeOf(response["body"]) != "map") {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("profiles.scanFailed")))
+        return
+    }
+    scannedLaunchers = shared.arrOf(response["body"], "launchers")
+}
+
+method reload() {
+    var response = shared.apiGet("/api/profiles")
+    if (response["ok"] && typeOf(response["body"]) == "array") {
+        profiles = response["body"]
+        shared.prefetchProfileLogos(profiles)
+    }
+    runningGames = shared.liveGames()
+}
+
+method loadRunning() {
+    runningGames = shared.liveGames()
+}
+
+method isProfileRunning(string profileId): bool {
+    for (game in runningGames) {
+        if (shared.strOf(game, "profileId", "") == profileId) {
+            return true
+        }
+    }
+    return false
+}
+
+method toggleFavOnly() {
+    favouritesOnly = favouritesOnly == false
+}
+
+method toggleFavourite(string profileId, bool current) {
+    var response = shared.apiPatch("/api/profiles/" + shared.urlEncodeSeg(profileId), {"favourite": current == false})
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.actionFailed")))
+        return
+    }
+    reload()
+}
+
+method openProfile(string profileId) {
+    emit("openprofile", profileId)
+}
+
+method quickLaunch(string profileId, string name) {
+    var response = shared.apiPost("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/launch", {})
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.startFailed")))
+        return
+    }
+    shared.toastAdd("info", name + " " + shared.tr("common.launching"))
+    loadRunning()
+}
+
+method stopGame(string profileId) {
+    shared.apiPost("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/game/stop", {})
+    loadRunning()
+}
+
+method askDelete(string profileId, string name) {
+    confirmDeleteId = profileId
+    confirmDeleteName = name
+}
+
+method cancelDelete() {
+    confirmDeleteId = ""
+    confirmDeleteName = ""
+}
+
+method doDelete() {
+    var profileId = confirmDeleteId
+    var name = confirmDeleteName
+    confirmDeleteId = ""
+    confirmDeleteName = ""
+    if (profileId == "") {
+        return
+    }
+    var response = shared.apiDelete("/api/profiles/" + shared.urlEncodeSeg(profileId))
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.deleteFailed")))
+        return
+    }
+    shared.toastAdd("success", name + " " + shared.tr("common.deleted"))
+    reload()
+}
+
+// --- Filtering & sorting -----------------------------------------------------
+
+method matchesSearch(map<string, object> profile): bool {
+    if (favouritesOnly && shared.boolOf(profile, "favourite", false) == false) {
+        return false
+    }
+    var needle = searchQuery.trim().toLower()
+    if (needle == "") {
+        return true
+    }
+    var searchableText = (shared.strOf(profile, "name", "") + " " + shared.strOf(profile, "group", "") + " " + shared.strOf(profile, "minecraftVersion", "") + " " + shared.strOf(profile, "loader", "")).toLower()
+    return searchableText.contains(needle)
+}
+
+method visibleProfiles(): array {
+    var filtered = []
+    for (profile in profiles) {
+        if (matchesSearch(profile)) {
+            filtered.append(profile)
+        }
+    }
+    // Insertion sort by sortKey
+    var i = 1
+    while (i < filtered.length()) {
+        var current = filtered[i]
+        var j = i - 1
+        while (j >= 0 && comesBefore(current, filtered[j])) {
+            filtered[j + 1] = filtered[j]
+            j = j - 1
+        }
+        filtered[j + 1] = current
+        i = i + 1
+    }
+    return filtered
+}
+
+method comesBefore(map<string, object> first, map<string, object> second): bool {
+    if (favouritesFirst) {
+        var firstFav = shared.boolOf(first, "favourite", false)
+        var secondFav = shared.boolOf(second, "favourite", false)
+        if (firstFav != secondFav) {
+            return firstFav
+        }
+    }
+    if (sortKey == "name") {
+        return shared.strOf(first, "name", "").toLower() < shared.strOf(second, "name", "").toLower()
+    }
+    if (sortKey == "created") {
+        return shared.strOf(first, "createdAt", "") > shared.strOf(second, "createdAt", "")
+    }
+    if (sortKey == "playtime") {
+        return shared.intOf(first, "totalPlaytimeMs", 0) > shared.intOf(second, "totalPlaytimeMs", 0)
+    }
+    var firstLastPlayed = shared.strOf(first, "lastPlayed", "")
+    var secondLastPlayed = shared.strOf(second, "lastPlayed", "")
+    if (firstLastPlayed == "" && secondLastPlayed == "") {
+        return shared.strOf(first, "name", "").toLower() < shared.strOf(second, "name", "").toLower()
+    }
+    if (firstLastPlayed == "") { return false }
+    if (secondLastPlayed == "") { return true }
+    return firstLastPlayed > secondLastPlayed
+}
+
+// --- Create Profile modal ----------------------------------------------------
+
+method openCreateModal() {
+    showCreate = true
+    newName = ""
+    newGroup = ""
+    newLoader = defaultNewLoader
+    newMemoryMb = defaultNewMemoryMb
+    loadMcVersions()
+}
+
+method closeCreateModal() {
+    showCreate = false
+}
+
+method loadMcVersions() {
+    var queryParams = {}
+    if (includeSnapshots) {
+        queryParams["includeSnapshots"] = "true"
+    }
+    shared.asyncGetQ("prof:mcVersions", "/api/versions", queryParams)
+}
+
+method setNewLoader(string loader) {
+    newLoader = loader
+    newLoaderVersion = ""
+    loadLoaderVersions()
+}
+
+method onMcVersionChange(string version) {
+    newMcVersion = version
+    newLoaderVersion = ""
+    loadLoaderVersions()
+}
+
+method toggleSnapshots() {
+    includeSnapshots = includeSnapshots == false
+    loadMcVersions()
+}
+
+method loadLoaderVersions() {
+    if (newLoader == "vanilla" || newMcVersion == "") {
+        loaderVersions = []
+        newLoaderVersion = ""
+        return
+    }
+    shared.asyncGetQ("prof:loaderVersions", "/api/loader-versions", {"platformId": newLoader, "minecraftVersionId": newMcVersion})
+}
+
+method submitCreate() {
+    var trimmedName = newName.trim()
+    if (trimmedName == "" || newMcVersion == "") {
+        shared.toastAdd("error", shared.tr("profiles.missingNameVersion"))
+        return
+    }
+    creatingBusy = true
+    var payload = {
+        "name": trimmedName,
+        "minecraftVersion": newMcVersion,
+        "loader": newLoader,
+        "memoryMb": newMemoryMb
+    }
+    if (newGroup.trim() != "") {
+        payload["group"] = newGroup.trim()
+    }
+    if (newLoader != "vanilla" && newLoaderVersion != "") {
+        payload["loaderVersion"] = newLoaderVersion
+    }
+    var response = shared.apiPost("/api/profiles", payload)
+    creatingBusy = false
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("profiles.createFailed")))
+        return
+    }
+    showCreate = false
+    shared.toastAdd("success", shared.tr("profiles.createdPrefix") + " \"" + trimmedName + "\" " + shared.tr("common.created"))
+    reload()
+    var created = response["body"]
+    if (typeOf(created) == "map" && created.has("id")) {
+        emit("openprofile", shared.strOf(created, "id", ""))
+    }
+}
+
+// --- Import Profiles modal ---------------------------------------------------
+
+method openImportModal() {
+    showImport = true
+    scannedLaunchers = []
+    selectedImports = {}
+    runImportScan()
+}
+
+method closeImportModal() {
+    showImport = false
+}
+
+method runImportScan() {
+    scanningImport = true
+    shared.asyncGet("prof:importScan", "/api/imports/scan")
+}
+
+method toggleImportKey(string importKey) {
+    if (selectedImports.has(importKey) && selectedImports[importKey]) {
+        selectedImports[importKey] = false
+        return
+    }
+    selectedImports[importKey] = true
+}
+
+method selectedImportCount(): integer {
+    var count = 0
+    for (importKey in selectedImports) {
+        if (selectedImports[importKey]) {
+            count = count + 1
+        }
+    }
+    return count
+}
+
+method startSelectedImports() {
+    var items = []
+    for (launcher in scannedLaunchers) {
+        var launcherId = shared.strOf(launcher, "id", "")
+        for (entry in shared.arrOf(launcher, "profiles")) {
+            var entryKey = shared.strOf(entry, "key", "")
+            var compositeKey = launcherId + "::" + entryKey
+            if (selectedImports.has(compositeKey) && selectedImports[compositeKey]) {
+                items.append({"launcher": launcherId, "key": entryKey})
+            }
+        }
+    }
+    if (items.length() == 0) {
+        return
+    }
+    var response = shared.apiPost("/api/imports", {"items": items})
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("profiles.importFailed")))
+        return
+    }
+    showImport = false
+    shared.toastAdd("info", shared.tr("profiles.importStarted") + " (" + items.length() + " " + shared.tr("rail.profiles") + ")")
+}
+
+method cardLogoUrl(string profileId, string loader): string {
+    var generation = logoGen
+    return shared.cachedProfileLogoUrl(profileId, loader)
+}
+?>
+<div class="volt-page grid gap-5 p-6">
+    <div class="flex flex-wrap items-end gap-3">
+        <div class="grid min-w-[200px] gap-1">
+            <label class="text-[11.5px] font-semibold tracking-[0.08em] text-subtle uppercase">{shared.tr("profiles.search")}</label>
+            <input class="volt-input sm:w-64" type="search" bind="searchQuery" placeholder={shared.tr("profiles.search")} />
+        </div>
+        <div class="grid gap-1">
+            <label class="text-[11.5px] font-semibold tracking-[0.08em] text-subtle uppercase">Sort</label>
+            <select class="volt-input sm:w-44" bind="sortKey">
+                <option value="lastPlayed">{shared.tr("profiles.sort.lastPlayed")}</option>
+                <option value="name">{shared.tr("profiles.sort.name")}</option>
+                <option value="created">{shared.tr("profiles.sort.created")}</option>
+                <option value="playtime">{shared.tr("profiles.sort.playtime")}</option>
+            </select>
+        </div>
+        <button
+            type="button"
+            @click="toggleFavOnly"
+            class="volt-btn volt-btn-md"
+            class:volt-btn-primary={favouritesOnly}
+            class:volt-btn-secondary={favouritesOnly == false}
+        >
+            {@html shared.iconSvg("star", "size-3.5")}
+            {shared.tr("profiles.favouritesOnly")}
+        </button>
+        <div class="ml-auto flex flex-wrap gap-2">
+            <button type="button" class="volt-btn volt-btn-secondary volt-btn-md" @click="openImportModal">
+                {@html shared.iconSvg("download", "size-3.5")}
+                {shared.tr("profiles.import")}
+            </button>
+            <button type="button" class="volt-btn volt-btn-launch volt-btn-md" @click="openCreateModal">
+                {@html shared.iconSvg("plus", "size-4")}
+                {shared.tr("profiles.new")}
+            </button>
+        </div>
+    </div>
+
+    {#if runningGames.length() > 0}
+        <div class="flex flex-wrap items-center gap-2 rounded-xl border border-line bg-surface-strong px-4 py-2.5">
+            <span class="flex items-center gap-1.5 text-[12px] font-bold tracking-[0.1em] text-success uppercase">
+                <span class="size-2 rounded-full bg-success"></span>
+                {shared.tr("games.title")} ({runningGames.length()})
+            </span>
+            {#for game in runningGames}
+                <div class="flex items-center gap-2 rounded-lg border border-line bg-surface-2 px-2.5 py-1 text-[12.5px]">
+                    <span class="font-semibold">{shared.strOf(game, "name", "")}</span>
+                    <button type="button" class="text-danger-text hover:underline" @click='stopGame(game["profileId"])'>{shared.tr("home.stop")}</button>
+                </div>
+            {/for}
+        </div>
+    {/if}
+
+    <?nv var visibleList = visibleProfiles() ?>
+    {#if profiles.length() == 0}
+        <div class="volt-card flex flex-col items-center justify-center gap-3 py-14 text-center">
+            <div class="grid size-12 place-items-center rounded-xl bg-accent-soft text-accent">
+                {@html shared.iconSvg("layers", "size-6")}
+            </div>
+            <h3 class="text-[16px] font-bold">{shared.tr("profiles.empty.title")}</h3>
+            <p class="max-w-md text-[13.5px] text-muted">{shared.tr("profiles.empty.desc")}</p>
+            <button type="button" class="volt-btn volt-btn-launch volt-btn-md mt-2" @click="openCreateModal">
+                {@html shared.iconSvg("plus", "size-4")}
+                {shared.tr("profiles.new")}
+            </button>
+        </div>
+    {:else if visibleList.length() == 0}
+        <p class="py-10 text-center text-muted">{shared.tr("profiles.noMatches")}</p>
+    {:else}
+        <div class="volt-stagger grid grid-cols-[repeat(auto-fill,minmax(255px,1fr))] gap-3.5">
+            {#for profile in visibleList}
+                <?nv var profileId = shared.strOf(profile, "id", "") ?>
+                <?nv var isFavourite = shared.boolOf(profile, "favourite", false) ?>
+                <?nv var isRunning = isProfileRunning(profileId) ?>
+                <?nv var profileLoader = shared.strOf(profile, "loader", "vanilla") ?>
+                <?nv var logoUrl = cardLogoUrl(profileId, profileLoader) ?>
+                <?nv var loaderColor = shared.loaderColor(profileLoader) ?>
+                <?nv var loaderBadgeStyle = "background: " + loaderColor + "22; color: " + loaderColor ?>
+                <?nv var profileName = shared.strOf(profile, "name", "") ?>
+                <?nv var ctxSub = shared.ctxProfileSubtitle(profile) ?>
+                <?nv var ctxItems = shared.ctxProfileItemsJson(profile, isRunning) ?>
+                <div
+                    class="volt-card-lift group relative flex flex-col overflow-hidden rounded-xl border border-line bg-[var(--card-solid)]"
+                    data-volt-ctx="profile"
+                    data-volt-ctx-id={profileId}
+                    data-volt-ctx-title={profileName}
+                    data-volt-ctx-sub={ctxSub}
+                    data-volt-ctx-items={ctxItems}
+                >
+                    <button type="button" @click='openProfile(profile["id"])' class="flex flex-1 flex-col text-left">
+                        <div class="volt-art relative flex h-[96px] w-full items-center justify-center overflow-hidden border-b border-black/40">
+                            {#if logoUrl != ""}
+                                <img src={logoUrl} alt="" class="size-16 rounded-xl object-cover shadow-lg" />
+                            {:else}
+                                <span class="text-3xl font-bold text-white/75">{shared.initialOf(shared.strOf(profile, "name", "?"))}</span>
+                            {/if}
+                            {#if isRunning}
+                                <span class="absolute top-2 left-2 inline-flex items-center gap-1 rounded bg-success-soft px-1.5 py-0.5 text-[11px] font-semibold text-success">
+                                    <span class="size-1.5 rounded-full bg-success"></span>
+                                    {shared.tr("profiles.running")}
+                                </span>
+                            {/if}
+                        </div>
+                        <div class="flex flex-1 flex-col justify-center px-3.5 py-3">
+                            <div class="flex items-center justify-between gap-2">
+                                <h3 class="truncate text-[15px] font-semibold">{shared.strOf(profile, "name", "")}</h3>
+                                {#if shared.strOf(profile, "group", "") != ""}
+                                    <span class="shrink-0 rounded bg-surface-3 px-1.5 py-0.5 text-[11px] text-subtle">{shared.strOf(profile, "group", "")}</span>
+                                {/if}
+                            </div>
+                            <div class="mt-1.5 flex flex-wrap items-center gap-1.5 text-[12px]">
+                                <span class="rounded bg-white/[0.07] px-1.5 py-0.5 font-semibold text-muted">{shared.strOf(profile, "minecraftVersion", "")}</span>
+                                <span class="rounded px-1.5 py-0.5 font-semibold" style={loaderBadgeStyle}>{shared.loaderName(profileLoader)}</span>
+                            </div>
+                            <p class="mt-2 truncate text-[12px] text-subtle">
+                                {#if shared.strOf(profile, "lastPlayed", "") != ""}
+                                    {shared.formatShortDate(shared.strOf(profile, "lastPlayed", ""))} &middot; {shared.formatPlaytime(shared.intOf(profile, "totalPlaytimeMs", 0))}
+                                {:else}
+                                    {shared.tr("profiles.neverPlayed")}
+                                {/if}
+                            </p>
+                        </div>
+                    </button>
+
+                    <button
+                        type="button"
+                        @click='toggleFavourite(profile["id"], profile["favourite"] == true)'
+                        title={shared.tr("profiles.favourites")}
+                        class="absolute top-2 right-2 z-10 grid size-8 place-items-center rounded-full border backdrop-blur-sm transition-colors"
+                        class:border-[var(--accent-border-strong)]={isFavourite}
+                        class:bg-accent-soft-strong={isFavourite}
+                        class:text-accent={isFavourite}
+                        class:border-white/10={isFavourite == false}
+                        class:bg-black/40={isFavourite == false}
+                        class:text-white/70={isFavourite == false}
+                    >
+                        {@html shared.iconSvg("star", "size-4")}
+                    </button>
+
+                    <div class="flex items-center gap-1.5 border-t border-line bg-surface-2 px-3 py-2">
+                        {#if isRunning}
+                            <button type="button" class="volt-btn volt-btn-danger volt-btn-sm flex-1" @click='stopGame(profile["id"])'>
+                                {@html shared.iconSvg("square", "size-3")}
+                                {shared.tr("home.stop")}
+                            </button>
+                        {:else}
+                            <button type="button" class="volt-btn volt-btn-primary volt-btn-sm flex-1" @click='quickLaunch(profile["id"], profile["name"])'>
+                                {@html shared.iconSvg("play", "size-3")}
+                                {shared.tr("profile.play")}
+                            </button>
+                        {/if}
+                        <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm" @click='askDelete(profile["id"], profile["name"])' title={shared.tr("common.delete")}>
+                            {@html shared.iconSvg("trash", "size-3.5")}
+                        </button>
+                    </div>
+                </div>
+            {/for}
+        </div>
+    {/if}
+
+    {#if showCreate}
+        <div class="volt-modal-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-md">
+            <div class="volt-modal-box grid w-full max-w-[520px] gap-4 rounded-2xl border border-line-strong bg-surface-strong p-6 shadow-pop">
+                <div class="flex items-center justify-between">
+                    <h2 class="text-[17px] font-bold">{shared.tr("profiles.create.title")}</h2>
+                    <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm" @click="closeCreateModal">{@html shared.iconSvg("x", "size-4")}</button>
+                </div>
+
+                <form @submit="submitCreate" class="grid gap-3.5">
+                    <div class="grid gap-1">
+                        <label class="text-[12px] font-semibold text-muted">{shared.tr("profiles.create.name")}</label>
+                        <input class="volt-input" bind="newName" placeholder={shared.tr("profiles.namePlaceholder")} autofocus />
+                    </div>
+
+                    <div class="grid gap-1.5">
+                        <label class="text-[12px] font-semibold text-muted">{shared.tr("profiles.create.loader")}</label>
+                        <div class="grid grid-cols-5 gap-1.5">
+                            <button type="button" @click='setNewLoader("vanilla")' class="volt-btn volt-btn-sm" class:volt-btn-primary={newLoader == "vanilla"} class:volt-btn-secondary={newLoader != "vanilla"}>Vanilla</button>
+                            <button type="button" @click='setNewLoader("fabric")' class="volt-btn volt-btn-sm" class:volt-btn-primary={newLoader == "fabric"} class:volt-btn-secondary={newLoader != "fabric"}>Fabric</button>
+                            <button type="button" @click='setNewLoader("forge")' class="volt-btn volt-btn-sm" class:volt-btn-primary={newLoader == "forge"} class:volt-btn-secondary={newLoader != "forge"}>Forge</button>
+                            <button type="button" @click='setNewLoader("neoforge")' class="volt-btn volt-btn-sm" class:volt-btn-primary={newLoader == "neoforge"} class:volt-btn-secondary={newLoader != "neoforge"}>NeoForge</button>
+                            <button type="button" @click='setNewLoader("quilt")' class="volt-btn volt-btn-sm" class:volt-btn-primary={newLoader == "quilt"} class:volt-btn-secondary={newLoader != "quilt"}>Quilt</button>
+                        </div>
+                    </div>
+
+                    <div class="grid grid-cols-2 gap-3">
+                        <div class="grid gap-1">
+                            <div class="flex items-center justify-between">
+                                <label class="text-[12px] font-semibold text-muted">{shared.tr("profiles.create.version")}</label>
+                                <button type="button" class="text-[11px] text-accent hover:underline" @click="toggleSnapshots">
+                                    {shared.pickStr(includeSnapshots, "Releases only", shared.tr("profiles.create.snapshots"))}
+                                </button>
+                            </div>
+                            <select class="volt-input" @change="onMcVersionChange($value)" value={newMcVersion}>
+                                {#for version in mcVersions}
+                                    <option value={shared.strOf(version, "id", "")} selected={shared.strOf(version, "id", "") == newMcVersion}>{shared.strOf(version, "id", "")}</option>
+                                {/for}
+                            </select>
+                        </div>
+
+                        <div class="grid gap-1">
+                            <label class="text-[12px] font-semibold text-muted">{shared.tr("profiles.create.loaderVersion")}</label>
+                            {#if newLoader == "vanilla"}
+                                <input class="volt-input opacity-50" value="Vanilla" disabled />
+                            {:else}
+                                <select class="volt-input" bind="newLoaderVersion">
+                                    {#for loaderVersion in loaderVersions}
+                                        <option value={shared.strOf(loaderVersion, "id", "")}>{shared.strOf(loaderVersion, "id", "")}</option>
+                                    {/for}
+                                </select>
+                            {/if}
+                        </div>
+                    </div>
+
+                    <div class="grid grid-cols-2 gap-3">
+                        <div class="grid gap-1">
+                            <label class="text-[12px] font-semibold text-muted">{shared.tr("profiles.create.group")}</label>
+                            <input class="volt-input" bind="newGroup" placeholder="Survival" />
+                        </div>
+                        <div class="grid gap-1">
+                            <label class="text-[12px] font-semibold text-muted">{shared.tr("profiles.create.memory")}</label>
+                            <input class="volt-input" type="number" bind="newMemoryMb" min="512" max="65536" step="256" />
+                        </div>
+                    </div>
+
+                    <div class="mt-2 flex justify-end gap-2">
+                        <button type="button" class="volt-btn volt-btn-ghost volt-btn-md" @click="closeCreateModal">{shared.tr("common.cancel")}</button>
+                        <button type="submit" class="volt-btn volt-btn-launch volt-btn-md" disabled={creatingBusy || newName.trim() == ""}>
+                            {@html shared.iconSvg("plus", "size-4")}
+                            {shared.tr("common.create")}
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    {/if}
+
+    {#if showImport}
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-md">
+            <div class="volt-modal-box grid max-h-[82vh] w-full max-w-[580px] gap-4 overflow-y-auto rounded-2xl border border-line-strong bg-surface-strong p-6 shadow-pop">
+                <div class="flex items-center justify-between">
+                    <h2 class="text-[17px] font-bold">{shared.tr("profiles.import.title")}</h2>
+                    <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm" @click="closeImportModal">{@html shared.iconSvg("x", "size-4")}</button>
+                </div>
+
+                {#if scanningImport}
+                    <p class="py-6 text-center text-muted">{shared.tr("common.loading")}</p>
+                {:else if scannedLaunchers.length() == 0}
+                    <p class="py-6 text-center text-muted">{shared.tr("profiles.import.none")}</p>
+                {:else}
+                    <div class="grid gap-3">
+                        {#for launcher in scannedLaunchers}
+                            <div class="rounded-xl border border-line bg-surface-2 p-3">
+                                <h4 class="mb-2 text-[13px] font-bold text-accent">{shared.strOf(launcher, "name", "")}</h4>
+                                <div class="grid gap-1.5">
+                                    {#for importProfile in shared.arrOf(launcher, "profiles")}
+                                        <?nv var importKey = shared.strOf(launcher, "id", "") + "::" + shared.strOf(importProfile, "key", "") ?>
+                                        <?nv var isChecked = selectedImports.has(importKey) && selectedImports[importKey] ?>
+                                        <button
+                                            type="button"
+                                            @click="toggleImportKey(importKey)"
+                                            class="flex items-center justify-between rounded-lg border px-3 py-2 text-left text-[13px] transition-colors"
+                                            class:border-[var(--accent-border-active)]={isChecked}
+                                            class:bg-accent-soft={isChecked}
+                                            class:border-line={isChecked == false}
+                                        >
+                                            <span>
+                                                <strong>{shared.strOf(importProfile, "name", "")}</strong>
+                                                <span class="ml-2 text-subtle">{shared.strOf(importProfile, "minecraftVersion", "")} {shared.loaderName(shared.strOf(importProfile, "loader", ""))}</span>
+                                            </span>
+                                            {#if isChecked}
+                                                {@html shared.iconSvg("check", "size-4 text-accent")}
+                                            {/if}
+                                        </button>
+                                    {/for}
+                                </div>
+                            </div>
+                        {/for}
+                    </div>
+                {/if}
+
+                <div class="flex justify-end gap-2">
+                    <button type="button" class="volt-btn volt-btn-secondary volt-btn-md" @click="runImportScan">{shared.tr("common.refresh")}</button>
+                    <button type="button" class="volt-btn volt-btn-launch volt-btn-md" disabled={selectedImportCount() == 0} @click="startSelectedImports">
+                        {shared.tr("profiles.import.start")} ({selectedImportCount()})
+                    </button>
+                </div>
+            </div>
+        </div>
+    {/if}
+
+    {#if confirmDeleteId != ""}
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-md">
+            <div class="volt-modal-box grid w-full max-w-[420px] gap-4 rounded-2xl border border-line-strong bg-surface-strong p-6 shadow-pop">
+                <h3 class="text-[16px] font-bold">{shared.tr("profile.delete")}</h3>
+                <p class="text-[13.5px] text-muted">{shared.tr("profile.deleteConfirm")} (<strong>{confirmDeleteName}</strong>)</p>
+                <div class="flex justify-end gap-2">
+                    <button type="button" class="volt-btn volt-btn-ghost volt-btn-md" @click="cancelDelete">{shared.tr("common.cancel")}</button>
+                    <button type="button" class="volt-btn volt-btn-danger volt-btn-md" @click="doDelete">{shared.tr("common.delete")}</button>
+                </div>
+            </div>
+        </div>
+    {/if}
+</div>

@@ -1,0 +1,109 @@
+package providers
+
+import src/core
+import src/providers/common
+import src/providers/clients
+
+// POST /api/providers/icons: batched project icon URL lookup for Modrinth & CurseForge.
+// Request body:  {"items": [{"provider": "modrinth", "projectId": "AANobbMI"}, ...]}
+// Response body: {"icons": {"modrinth:AANobbMI": "https://cdn.modrinth.com/...", ...}}
+
+private final PV_ICON_BATCH_MAX = 200
+
+define class PvMrIconsTask {
+    private array ids: get, set
+
+    method run(): object {
+        return clients.mrProjectIcons(ids)
+    }
+}
+
+define class PvCfIconsTask {
+    private array ids: get, set
+
+    method run(): object {
+        return clients.cfProjectIcons(ids)
+    }
+}
+
+method collectUncachedIconIds(array items, map<string, string> icons, array mrIds, array cfIds) {
+    var seen = {}
+    for (entry in items) {
+        if (mrIds.length() + cfIds.length() >= PV_ICON_BATCH_MAX) {
+            return
+        }
+        var provider = common.jstr(entry, "provider").toLower()
+        var projectId = common.jstr(entry, "projectId")
+        if (projectId == "" || (provider != "modrinth" && provider != "curseforge")) {
+            continue
+        }
+        var key = provider + ":" + projectId
+        if (seen.has(key)) {
+            continue
+        }
+        seen[key] = true
+        var cached = common.cacheGet("icon:" + key)
+        if (core.isNull(cached) == false) {
+            icons[key] = "" + cached
+            continue
+        }
+        if (provider == "modrinth") {
+            mrIds.append(projectId)
+            continue
+        }
+        cfIds.append(projectId)
+    }
+}
+
+method fillFetchedIcons(string provider, array requestedIds, map<string, object> fetched, map<string, string> icons) {
+    for (rawId in requestedIds) {
+        var projectId = "" + rawId
+        var iconUrl = ""
+        if (fetched.has(projectId)) {
+            iconUrl = "" + fetched[projectId]
+        }
+        var key = provider + ":" + projectId
+        common.cachePut("icon:" + key, iconUrl)
+        icons[key] = iconUrl
+    }
+}
+
+method fetchModrinthBatchIcons(array mrIds, map<string, string> icons) {
+    if (mrIds.length() == 0) {
+        return
+    }
+    var outcome = core.runTrapped(PvMrIconsTask{ids = mrIds})
+    if (outcome.failed() || core.isMap(outcome.result()) == false) {
+        return
+    }
+    fillFetchedIcons("modrinth", mrIds, outcome.result(), icons)
+}
+
+method fetchCurseForgeBatchIcons(array cfIds, map<string, string> icons) {
+    if (cfIds.length() == 0) {
+        return
+    }
+    var status = clients.cfStatus()
+    if (common.jbool(status, "ok") == false) {
+        return
+    }
+    var outcome = core.runTrapped(PvCfIconsTask{ids = cfIds})
+    if (outcome.failed() || core.isMap(outcome.result()) == false) {
+        return
+    }
+    fillFetchedIcons("curseforge", cfIds, outcome.result(), icons)
+}
+
+method projectIconsBatch(object body): map<string, object> {
+    if (core.isMap(body) == false) {
+        core.badRequest("expected a JSON object {items: [{provider, projectId}]}")
+    }
+    var items = common.jarr(body, "items")
+    var icons = {}
+    var mrIds = []
+    var cfIds = []
+    collectUncachedIconIds(items, icons, mrIds, cfIds)
+    fetchModrinthBatchIcons(mrIds, icons)
+    fetchCurseForgeBatchIcons(cfIds, icons)
+    return {"icons": icons}
+}

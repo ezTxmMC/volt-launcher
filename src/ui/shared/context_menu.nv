@@ -1,0 +1,187 @@
+package shared
+
+import json
+import src/core
+
+// Declarative custom right-click context menu builders and client portal runtime.
+// Any DOM element with `data-volt-ctx="<kind>"`, `data-volt-ctx-id="<id>"`, and
+// `data-volt-ctx-items="<json>"` opens a themed floating menu at the cursor and
+// dispatches `{kind, id, action, title, sub}` over the `volt:ctx` bridge event.
+
+method ctxItem(string action, string label, string icon, string tone, bool disabled): map<string, object> {
+    return {
+        "action": action,
+        "label": label,
+        "icon": icon,
+        "tone": tone,
+        "disabled": disabled
+    }
+}
+
+method ctxDivider(): map<string, object> {
+    return {"divider": true}
+}
+
+method ctxProfileSubtitle(map<string, object> profile): string {
+    var mcVersion = strOf(profile, "minecraftVersion", "")
+    var loader = loaderName(strOf(profile, "loader", "vanilla"))
+    if (mcVersion == "") {
+        return loader
+    }
+    return mcVersion + " · " + loader
+}
+
+method ctxProfileItemsJson(map<string, object> profile, bool isRunning): string {
+    var isFav = boolOf(profile, "favourite", false)
+    var items = []
+    if (isRunning) {
+        items.append(ctxItem("stop", tr("profile.stop"), "square", "danger", false))
+    }
+    if (isRunning == false) {
+        items.append(ctxItem("play", tr("profile.play"), "play", "accent", false))
+    }
+    items.append(ctxItem("open", tr("ctx.openProfile"), "layers", "", false))
+    items.append(ctxItem("saves", tr("ctx.openSaves"), "archive", "", false))
+    items.append(ctxDivider())
+    var favLabel = pickStr(isFav, tr("ctx.removeFavourite"), tr("ctx.addFavourite"))
+    items.append(ctxItem("favourite", favLabel, "star", "", false))
+    items.append(ctxItem("folder", tr("common.openFolder"), "folder", "", false))
+    items.append(ctxItem("logs", tr("ctx.openLogs"), "file-text", "", false))
+    items.append(ctxItem("duplicate", tr("profile.duplicate"), "copy", "", false))
+    items.append(ctxItem("install", tr("profile.installGame"), "download", "", isRunning))
+    items.append(ctxDivider())
+    items.append(ctxItem("delete", tr("common.delete"), "trash", "danger", isRunning))
+    return json.stringify(items)
+}
+
+method ctxContentItemsJson(map<string, object> item, bool hasUpdate, string updateVer): string {
+    var isEnabled = boolOf(item, "enabled", true)
+    var toggleLabel = pickStr(isEnabled, tr("ctx.disable"), tr("ctx.enable"))
+    var toggleIcon = pickStr(isEnabled, "x", "check")
+    var items = [
+        ctxItem("toggle", toggleLabel, toggleIcon, "", false)
+    ]
+    if (hasUpdate) {
+        var updLabel = tr("common.update")
+        if (updateVer != "") {
+            updLabel = updLabel + " (v" + updateVer + ")"
+        }
+        items.append(ctxItem("update", updLabel, "download", "accent", false))
+    }
+    items.append(ctxItem("copy", tr("ctx.copyFileName"), "copy", "", false))
+    items.append(ctxDivider())
+    items.append(ctxItem("delete", tr("common.delete"), "trash", "danger", false))
+    return json.stringify(items)
+}
+
+method ctxServerItemsJson(bool isBusy): string {
+    var items = [
+        ctxItem("join", tr("ctx.directConnect"), "play", "accent", isBusy),
+        ctxItem("copy", tr("ctx.copyAddress"), "copy", "", false)
+    ]
+    return json.stringify(items)
+}
+
+method openProfileLogsWindow(string profileId) {
+    if (profileId == "") {
+        return
+    }
+    core.spawnLogsWindow(profileId)
+}
+
+// Inline SVG path catalog for context menu icons (matches icons.nv Lucide set).
+method clientCtxIconsScript(): string {
+    return "var ctxIcons={" +
+    "play:'<polygon points=\"6 3 20 12 6 21 6 3\"/>'," +
+    "square:'<rect width=\"14\" height=\"14\" x=\"5\" y=\"5\" rx=\"2\"/>'," +
+    "layers:'<path d=\"m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z\"/><path d=\"m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65\"/><path d=\"m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65\"/>'," +
+    "archive:'<rect width=\"20\" height=\"5\" x=\"2\" y=\"3\" rx=\"1\"/><path d=\"M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8\"/><path d=\"M10 12h4\"/>'," +
+    "star:'<polygon points=\"12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2\"/>'," +
+    "folder:'<path d=\"M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z\"/>'," +
+    "'file-text':'<path d=\"M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z\"/><path d=\"M14 2v4a2 2 0 0 0 2 2h4\"/><path d=\"M10 9H8\"/><path d=\"M16 13H8\"/><path d=\"M16 17H8\"/>'," +
+    "copy:'<rect width=\"14\" height=\"14\" x=\"8\" y=\"8\" rx=\"2\" ry=\"2\"/><path d=\"M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2\"/>'," +
+    "download:'<path d=\"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4\"/><polyline points=\"7 10 12 15 17 10\"/><line x1=\"12\" x2=\"12\" y1=\"15\" y2=\"3\"/>'," +
+    "trash:'<path d=\"M3 6h18\"/><path d=\"M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6\"/><path d=\"M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2\"/>'," +
+    "check:'<path d=\"M20 6 9 17l-5-5\"/>'," +
+    "x:'<path d=\"M18 6 6 18\"/><path d=\"m6 6 12 12\"/>'" +
+    "};" +
+    "function ctxIconSvg(name){var p=ctxIcons[name]||'';if(!p)return '';return '<svg class=\"volt-ctx-icon\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\">'+p+'</svg>';}"
+}
+
+// Portal state, clipboard fallback, native-menu guard, and keyboard focus movement.
+method clientCtxHelpersScript(): string {
+    return "var activeCtx=null,ctxIndex=-1;" +
+    "function closeCtxMenu(){if(activeCtx){activeCtx.remove();activeCtx=null;ctxIndex=-1;}}" +
+    "function ctxAllowNative(target){" +
+    "if(!target||!target.closest)return false;" +
+    "if(target.closest('input,textarea,[contenteditable]'))return true;" +
+    "var sel=window.getSelection&&window.getSelection();" +
+    "return !!(sel&&String(sel).trim().length>0&&target.closest('pre,code,.markdown'));" +
+    "}" +
+    "function ctxCopyText(text){" +
+    "if(!text)return;" +
+    "if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(text).catch(function(){});return;}" +
+    "var ta=document.createElement('textarea');ta.value=text;ta.style.cssText='position:fixed;opacity:0;';document.body.appendChild(ta);ta.select();try{document.execCommand('copy');}catch(_){}ta.remove();" +
+    "}" +
+    "function ctxMoveFocus(delta){" +
+    "if(!activeCtx)return;" +
+    "var btns=Array.prototype.slice.call(activeCtx.querySelectorAll('button.volt-ctx-item:not(:disabled)'));" +
+    "if(!btns.length)return;" +
+    "ctxIndex=(ctxIndex+delta+btns.length)%btns.length;" +
+    "btns[ctxIndex].focus();" +
+    "}" +
+    "function ctxBuildItem(entry,meta){" +
+    "if(entry.divider){var sep=document.createElement('div');sep.className='volt-ctx-sep';sep.setAttribute('role','separator');return sep;}" +
+    "var btn=document.createElement('button');btn.type='button';btn.className='volt-ctx-item';btn.setAttribute('role','menuitem');" +
+    "if(entry.tone==='accent')btn.classList.add('volt-ctx-item-accent');" +
+    "if(entry.tone==='danger')btn.classList.add('volt-ctx-item-danger');" +
+    "if(entry.disabled)btn.disabled=true;" +
+    "btn.innerHTML=ctxIconSvg(entry.icon||'')+'<span class=\"volt-ctx-label\"></span>';" +
+    "btn.querySelector('.volt-ctx-label').textContent=entry.label||'';" +
+    "btn.addEventListener('mousedown',function(ev){ev.preventDefault();});" +
+    "btn.addEventListener('click',function(ev){" +
+    "ev.stopPropagation();closeCtxMenu();" +
+    "if(entry.action==='copy'&&meta.copyVal)ctxCopyText(meta.copyVal);" +
+    "if(window.novus&&window.novus.emit){window.novus.emit('volt:ctx',{kind:meta.kind,id:meta.id,action:entry.action||'',title:meta.title,sub:meta.sub});}" +
+    "});return btn;}"
+}
+
+// Portal DOM construction, viewport edge clamping, and global contextmenu listeners.
+method clientCtxRenderScript(): string {
+    return "function openCtxMenu(host,x,y){" +
+    "closeSelectPortal();closeCtxMenu();" +
+    "var raw=host.getAttribute('data-volt-ctx-items');if(!raw)return;" +
+    "var items;try{items=JSON.parse(raw);}catch(_){return;}" +
+    "if(!Array.isArray(items)||!items.length)return;" +
+    "var meta={kind:host.getAttribute('data-volt-ctx')||'',id:host.getAttribute('data-volt-ctx-id')||'',title:host.getAttribute('data-volt-ctx-title')||'',sub:host.getAttribute('data-volt-ctx-sub')||'',copyVal:host.getAttribute('data-volt-ctx-copy')||''};" +
+    "var menu=document.createElement('div');menu.className='volt-ctx-portal';menu.setAttribute('role','menu');" +
+    "if(meta.title){" +
+    "var hdr=document.createElement('div');hdr.className='volt-ctx-header';" +
+    "var tl=document.createElement('div');tl.className='volt-ctx-title';tl.textContent=meta.title;hdr.appendChild(tl);" +
+    "if(meta.sub){var sb=document.createElement('div');sb.className='volt-ctx-sub';sb.textContent=meta.sub;hdr.appendChild(sb);}" +
+    "menu.appendChild(hdr);" +
+    "}" +
+    "items.forEach(function(entry){menu.appendChild(ctxBuildItem(entry,meta));});" +
+    "menu.style.left='-9999px';menu.style.top='-9999px';document.body.appendChild(menu);" +
+    "var mw=menu.offsetWidth||210,mh=menu.offsetHeight||240;" +
+    "var pad=8,flipX=(x+mw+pad)>window.innerWidth,flipY=(y+mh+pad)>window.innerHeight;" +
+    "menu.style.left=(flipX?Math.max(pad,x-mw):Math.max(pad,x))+'px';" +
+    "menu.style.top=(flipY?Math.max(pad,y-mh):Math.max(pad,y))+'px';" +
+    "menu.style.transformOrigin=(flipY?'bottom':'top')+' '+(flipX?'right':'left');" +
+    "activeCtx=menu;ctxIndex=-1;" +
+    "}" +
+    "document.addEventListener('contextmenu',function(e){" +
+    "if(ctxAllowNative(e.target))return;" +
+    "e.preventDefault();" +
+    "var host=e.target&&e.target.closest&&e.target.closest('[data-volt-ctx]');" +
+    "if(!host){closeCtxMenu();return;}" +
+    "openCtxMenu(host,e.clientX,e.clientY);" +
+    "});" +
+    "window.addEventListener('blur',closeCtxMenu);" +
+    "window.addEventListener('resize',closeCtxMenu);" +
+    "document.addEventListener('scroll',closeCtxMenu,true);"
+}
+
+method clientContextMenuScript(): string {
+    return clientCtxIconsScript() + clientCtxHelpersScript() + clientCtxRenderScript()
+}

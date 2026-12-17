@@ -1,0 +1,412 @@
+package clients
+
+import src/core
+import json
+import src/providers/common
+
+// Modrinth (Labrinth API v2): public, no key, but a descriptive User-Agent.
+
+private final MR_API = "https://api.modrinth.com/v2"
+
+// Mod loaders only. The Discover loader filter offers these; plugin servers (bukkit, paper, …),
+// datapacks and java agents are Modrinth tags too, but they are not mod loaders.
+private final MR_MODLOADERS = ["fabric", "forge", "neoforge", "quilt", "legacy-fabric", "liteloader",
+    "rift", "nilloader", "ornithe", "modloader", "babric", "bta-babric"]
+
+// Loaders that Modrinth folds into the "categories" of a search hit.
+private final MR_LOADERS = ["fabric", "forge", "neoforge", "quilt", "liteloader", "rift", "modloader",
+    "bukkit", "spigot", "paper", "purpur", "sponge", "bungeecord", "velocity", "waterfall", "folia",
+    "iris", "optifine", "canvas", "vanilla", "datapack", "minecraft", "babric", "bta-babric",
+    "java-agent", "legacy-fabric", "nilloader", "ornithe"]
+
+method mrHeaders(): map<string, string> {
+    return {"Accept": "application/json"}
+}
+
+method mrGet(string apiPath): object {
+    return common.getJson(MR_API + apiPath, mrHeaders())
+}
+
+method mrSort(string sort): string {
+    var normalized = sort.toLower()
+    if (normalized == "downloads") {
+        return "downloads"
+    }
+    if (normalized == "follows" || normalized == "followers") {
+        return "follows"
+    }
+    if (normalized == "newest" || normalized == "created") {
+        return "newest"
+    }
+    if (normalized == "updated") {
+        return "updated"
+    }
+    return "relevance"
+}
+
+method mrKind(string projectType): string {
+    if (["mod", "modpack", "resourcepack", "shader", "datapack"].contains(projectType)) {
+        return projectType
+    }
+    return "mod"
+}
+
+method mrSplitCategories(object project): map<string, object> {
+    var categories = common.stringList(common.jarr(project, "categories"))
+    var display = common.stringList(common.jarr(project, "display_categories"))
+    var loaders = common.stringList(common.jarr(project, "loaders"))
+    if (loaders.length() == 0) {
+        for (category in categories) {
+            if (MR_LOADERS.contains(category.toLower())) {
+                loaders.append(category)
+            }
+        }
+    }
+    var source = display
+    if (source.length() == 0) {
+        source = categories
+    }
+    var plain = []
+    for (category in source) {
+        if (MR_LOADERS.contains(category.toLower()) == false) {
+            plain.append(category)
+        }
+    }
+    return {"loaders": loaders, "categories": plain}
+}
+
+// ProjectSummary of a search hit or a project document.
+method mrSummary(object project, string fallbackKind): map<string, object> {
+    var split = mrSplitCategories(project)
+    var id = common.jstr(project, "project_id")
+    if (id == "") {
+        id = common.jstr(project, "id")
+    }
+    var gameVersions = common.stringList(common.jarr(project, "game_versions"))
+    if (gameVersions.length() == 0) {
+        gameVersions = common.stringList(common.jarr(project, "versions"))
+    }
+    var kind = fallbackKind
+    if (common.jstr(project, "project_type") != "") {
+        kind = mrKind(common.jstr(project, "project_type"))
+    }
+    var updated = common.jstr(project, "date_modified")
+    if (updated == "") {
+        updated = common.jstr(project, "updated")
+    }
+    var follows = common.jint(project, "follows", common.jint(project, "followers", 0))
+    return {
+        "provider": "modrinth",
+        "id": id,
+        "slug": common.jstr(project, "slug"),
+        "name": common.jstr(project, "title"),
+        "summary": common.jstr(project, "description"),
+        "iconUrl": common.jstr(project, "icon_url"),
+        "author": common.jstr(project, "author"),
+        "downloads": common.jint(project, "downloads", 0),
+        "follows": follows,
+        "kind": kind,
+        "categories": split["categories"],
+        "loaders": split["loaders"],
+        "gameVersions": gameVersions,
+        "updated": updated
+    }
+}
+
+// The facets of the environment filter: "client" and "server", comma separated. A side counts as
+// supported when Modrinth marks it required or optional (the unsupported value is left out). Each
+// selected side is its own facet, so "client,server" keeps mods that support both, as the categories do.
+method mrEnvironmentFacets(string environment): array {
+    var out = []
+    for (part in environment.split(",")) {
+        var side = part.trim().toLower()
+        if (side == "client") {
+            out.append(["client_side:required", "client_side:optional"])
+        }
+        if (side == "server") {
+            out.append(["server_side:required", "server_side:optional"])
+        }
+    }
+    return out
+}
+
+// categories: comma separated tag names; every one must match (one facet each, AND).
+// environment: "client", "server" or both (see mrEnvironmentFacets). openSource: only projects with an open-source license.
+method mrSearch(string query, string kind, string gameVersion, string loader, integer offset, integer limit, string sort, string categories, string environment, bool openSource): map<string, object> {
+    var facets = [["project_type:" + kind]]
+    if (gameVersion != "") {
+        facets.append(["versions:" + gameVersion])
+    }
+    if (loader != "") {
+        facets.append(["categories:" + loader.toLower()])
+    }
+    for (part in categories.split(",")) {
+        var tag = part.trim().toLower()
+        if (tag != "") {
+            facets.append(["categories:" + tag])
+        }
+    }
+    for (group in mrEnvironmentFacets(environment)) {
+        facets.append(group)
+    }
+    if (openSource) {
+        facets.append(["open_source:true"])
+    }
+    var url = "/search?index=" + mrSort(sort) + "&offset=" + offset + "&limit=" + limit
+    if (query != "") {
+        url = url + "&query=" + common.urlEncode(query)
+    }
+    url = url + "&facets=" + common.urlEncode(json.stringify(facets))
+    var response = mrGet(url)
+    var items = []
+    for (hit in common.jarr(response, "hits")) {
+        items.append(mrSummary(hit, kind))
+    }
+    return {"total": common.jint(response, "total_hits", items.length()), "items": items}
+}
+
+// The category names Modrinth offers for a content kind (GET /v2/tag/category, header "categories").
+method mrCategories(string kind): array {
+    var out = []
+    var list = mrGet("/tag/category")
+    if (core.isArray(list)) {
+        for (category in list) {
+            if (common.jstr(category, "project_type") == kind && common.jstr(category, "header") == "categories") {
+                out.append(common.jstr(category, "name"))
+            }
+        }
+    }
+    return out
+}
+
+// The lists the Discover filters offer for a kind: categories ({id, label}), release game versions
+// (newest first, as Modrinth orders them) and the loaders the kind supports (GET /v2/tag/*).
+method mrFilterLists(string kind): map<string, object> {
+    var categories = []
+    for (name in mrCategories(kind)) {
+        categories.append({"id": name, "label": name})
+    }
+    var gameVersions = []
+    var versions = mrGet("/tag/game_version")
+    if (core.isArray(versions)) {
+        for (version in versions) {
+            if (common.jstr(version, "version_type") == "release" && common.jstr(version, "version") != "") {
+                gameVersions.append(common.jstr(version, "version"))
+            }
+        }
+    }
+    var loaders = []
+    var loaderTags = mrGet("/tag/loader")
+    if (core.isArray(loaderTags)) {
+        for (loaderTag in loaderTags) {
+            var name = common.jstr(loaderTag, "name")
+            if (name != "" && MR_MODLOADERS.contains(name) && common.stringList(common.jarr(loaderTag, "supported_project_types")).contains(kind)) {
+                loaders.append(name)
+            }
+        }
+    }
+    return {"categories": categories, "gameVersions": gameVersions, "loaders": loaders}
+}
+
+method mrProject(string id): map<string, object> {
+    var doc = mrGet("/project/" + common.urlEncode(id))
+    var summary = mrSummary(doc, mrKind(common.jstr(doc, "project_type")))
+    // A project document has no author; the owner comes from the team.
+    var members = core.runTrapped(MrMembersTask{projectId = summary["id"]})
+    if (members.failed() == false && core.isArray(members.result())) {
+        var owner = ""
+        for (member in members.result()) {
+            var name = common.jstr(common.jobj(member, "user"), "username")
+            if (owner == "" && name != "") {
+                owner = name
+            }
+            if (common.jstr(member, "role") == "Owner" && name != "") {
+                owner = name
+                break
+            }
+        }
+        summary["author"] = owner
+    }
+    var gallery = []
+    for (image in common.jarr(doc, "gallery")) {
+        var imageUrl = common.jstr(image, "url")
+        if (imageUrl != "") {
+            gallery.append(imageUrl)
+        }
+    }
+    var links = {}
+    for (pair in [["issues", "issues_url"], ["source", "source_url"], ["wiki", "wiki_url"], ["discord", "discord_url"]]) {
+        if (common.jstr(doc, pair[1]) != "") {
+            links[pair[0]] = common.jstr(doc, pair[1])
+        }
+    }
+    var license = common.jobj(doc, "license")
+    var licenseName = common.jstr(license, "name")
+    if (licenseName == "") {
+        licenseName = common.jstr(license, "id")
+    }
+    summary["description"] = common.jstr(doc, "body")
+    summary["gallery"] = gallery
+    summary["links"] = links
+    summary["license"] = licenseName
+    return summary
+}
+
+define class MrMembersTask {
+    private string projectId: get, set
+
+    method run(): object {
+        return mrGet("/project/" + common.urlEncode(projectId) + "/members")
+    }
+}
+
+method mrPrimaryFile(object version): map<string, object> {
+    var files = common.jarr(version, "files")
+    for (file in files) {
+        if (common.jbool(file, "primary")) {
+            return file
+        }
+    }
+    if (files.length() > 0 && core.isMap(files[0])) {
+        return files[0]
+    }
+    return {}
+}
+
+method mrVersion(object version): map<string, object> {
+    var file = mrPrimaryFile(version)
+    var hashes = common.jobj(file, "hashes")
+    var deps = []
+    for (dep in common.jarr(version, "dependencies")) {
+        deps.append({
+            "projectId": common.jstr(dep, "project_id"),
+            "versionId": common.jstr(dep, "version_id"),
+            "fileName": common.jstr(dep, "file_name"),
+            "dependencyType": common.jstr(dep, "dependency_type")
+        })
+    }
+    var releaseType = common.jstr(version, "version_type")
+    if (releaseType == "") {
+        releaseType = "release"
+    }
+    return {
+        "id": common.jstr(version, "id"),
+        "projectId": common.jstr(version, "project_id"),
+        "name": common.jstr(version, "name"),
+        "versionNumber": common.jstr(version, "version_number"),
+        "gameVersions": common.stringList(common.jarr(version, "game_versions")),
+        "loaders": common.stringList(common.jarr(version, "loaders")),
+        "releaseType": releaseType,
+        "fileName": common.jstr(file, "filename"),
+        "downloadUrl": common.jstr(file, "url"),
+        "sha1": common.jstr(hashes, "sha1"),
+        "sha512": common.jstr(hashes, "sha512"),
+        "size": common.jint(file, "size", 0),
+        "datePublished": common.jstr(version, "date_published"),
+        "dependencies": deps
+    }
+}
+
+method mrVersions(string projectId, string gameVersion, string loader): array {
+    var loaders = []
+    if (loader != "") {
+        loaders.append(loader.toLower())
+    }
+    return mrVersionsForLoaders(projectId, gameVersion, loaders)
+}
+
+method mrVersionsForLoaders(string projectId, string gameVersion, array loaders): array {
+    var url = "/project/" + common.urlEncode(projectId) + "/version"
+    var filters = []
+    if (gameVersion != "") {
+        filters.append("game_versions=" + common.urlEncode(json.stringify([gameVersion])))
+    }
+    if (loaders.length() > 0) {
+        filters.append("loaders=" + common.urlEncode(json.stringify(loaders)))
+    }
+    if (filters.length() > 0) {
+        url = url + "?" + filters.join("&")
+    }
+    var out = []
+    var list = mrGet(url)
+    if (core.isArray(list)) {
+        for (version in list) {
+            out.append(mrVersion(version))
+        }
+    }
+    return out
+}
+
+// Latest matching normalized Modrinth version per SHA-1 ({"<sha1>": ProjectVersion}).
+method mrLatestByHash(array hashes, array loaders, array gameVersions): map<string, object> {
+    var out = {}
+    if (hashes.length() == 0) {
+        return out
+    }
+    var response = common.postJson(MR_API + "/version_files/update", mrHeaders(), {
+        "hashes": hashes,
+        "algorithm": "sha1",
+        "loaders": loaders,
+        "game_versions": gameVersions
+    })
+    if (core.isMap(response)) {
+        for (digest in response) {
+            if (core.isMap(response[digest])) {
+                out[digest] = mrVersion(response[digest])
+            }
+        }
+    }
+    return out
+}
+
+method mrVersionById(string versionId): map<string, object> {
+    return mrVersion(mrGet("/version/" + common.urlEncode(versionId)))
+}
+
+// The raw version document (pack installs need the whole file list).
+method mrVersionDoc(string versionId): map<string, object> {
+    var doc = mrGet("/version/" + common.urlEncode(versionId))
+    if (core.isMap(doc) == false) {
+        core.upstream("Modrinth returned no version '" + versionId + "'")
+    }
+    return doc
+}
+
+// project id per SHA-1 for files Modrinth knows ({"<sha1>": "<projectId>"}).
+method mrProjectsByHash(array hashes): map<string, object> {
+    var out = {}
+    if (hashes.length() == 0) {
+        return out
+    }
+    var response = common.postJson(MR_API + "/version_files", mrHeaders(), {"hashes": hashes, "algorithm": "sha1"})
+    if (core.isMap(response)) {
+        for (digest in response) {
+            var pid = common.jstr(response[digest], "project_id")
+            if (pid != "") {
+                out[digest] = pid
+            }
+        }
+    }
+    return out
+}
+
+// Batch lookup of project icon URLs ({"<projectId>": "<iconUrl>"}) in chunks of 100.
+method mrProjectIcons(array projectIds): map<string, string> {
+    var out = {}
+    var index = 0
+    while (index < projectIds.length()) {
+        var batch = common.pageOf(projectIds, index, 100)
+        var list = mrGet("/projects?ids=" + common.urlEncode(json.stringify(batch)))
+        if (core.isArray(list)) {
+            for (project in list) {
+                var projectId = common.jstr(project, "id")
+                var iconUrl = common.jstr(project, "icon_url")
+                if (projectId != "") {
+                    out[projectId] = iconUrl
+                }
+            }
+        }
+        index = index + 100
+    }
+    return out
+}

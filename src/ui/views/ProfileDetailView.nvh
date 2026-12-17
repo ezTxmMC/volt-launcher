@@ -1,0 +1,1871 @@
+<?nv
+import src/ui/shared
+// Profile Detail View: Overview, Discover, Mods, ResourcePacks, ShaderPacks, DataPacks, Modpack, Settings + Saves link.
+
+prop string profileId = ""
+
+ref map<string, object> profile = {}
+ref map<string, object> gameStatus = {}
+ref string tab = "overview"
+ref string loadedFor = ""
+
+// Content list state (shared across mods / resourcepacks / shaderpacks / datapacks)
+ref array contentItems = []
+ref string contentSearch = ""
+ref array dataPackWorlds = []
+ref string selectedWorld = ""
+
+// Verify & SyncPacks state
+ref map<string, object> verifyReport = {}
+ref array linkedPacks = []
+ref array allSyncPacks = []
+ref string linkPackId = ""
+
+// Modpack state
+ref map<string, object> modpackStatus = {}
+ref string exportVersion = "1.0.0"
+
+// Screenshots gallery state
+ref array profileShots = []
+ref string shotLightboxName = ""
+
+// Inline Discover state
+ref string discQuery = ""
+ref string discKind = "mod"
+ref array discHits = []
+ref bool discBusy = false
+ref map<string, string> discInstalled = {}
+ref integer discActionGen = 0
+
+// Settings edit refs
+ref string editName = ""
+ref string editGroup = ""
+ref integer editMemoryMb = 4096
+ref string editJavaPath = ""
+ref string editJvmArgs = ""
+ref bool confirmDelete = false
+
+// Version & loader switch refs
+ref string editLoader = "vanilla"
+ref string editMcVersion = ""
+ref string editLoaderVersion = ""
+ref bool includeSnapshots = false
+ref array mcVersions = []
+ref array loaderVersions = []
+ref bool loadingMcVersions = false
+ref bool loadingLoaderVersions = false
+ref bool loaderVersionsLoaded = false
+ref bool loaderVersionsOk = true
+ref string loaderReqKey = ""
+ref bool switchingRequest = false
+ref string switchJobId = ""
+ref map<string, object> switchReport = {}
+ref bool showUpdatedMods = false
+
+ref integer logoGen = 0
+ref integer contentIconGen = 0
+
+method mount() {
+    loadProfile()
+}
+
+method tick() {
+    if (profileId != "" && profileId != loadedFor) {
+        loadProfile()
+    }
+}
+
+method onBridge(string event, object data) {
+    if (event == "volt:logoReady") {
+        logoGen = logoGen + 1
+        return
+    }
+    if (event == "volt:contentIconsReady") {
+        contentIconGen = contentIconGen + 1
+        return
+    }
+    if (event == "volt:live") {
+        handleLiveUpdate()
+        return
+    }
+    if (event == "volt:ctx") {
+        handleContextEvent(data)
+        return
+    }
+    if (event == "volt:async") {
+        var tag = shared.strOf(data, "tag", "")
+        var response = shared.asyncTakeResult(tag)
+        handleAsyncResult(tag, response)
+        return
+    }
+}
+
+method handleContextEvent(object data) {
+    var kind = shared.strOf(data, "kind", "")
+    var targetId = shared.strOf(data, "id", "")
+    var action = shared.strOf(data, "action", "")
+    if (kind == "content") {
+        handleContentContext(targetId, action)
+        return
+    }
+    if (kind == "detail-profile") {
+        handleDetailProfileContext(action)
+    }
+}
+
+method handleContentContext(string fileName, string action) {
+    if (fileName == "") {
+        return
+    }
+    if (action == "toggle") {
+        toggleContentItem(fileName)
+        return
+    }
+    if (action == "update") {
+        updateContentItem(fileName)
+        return
+    }
+    if (action == "copy") {
+        shared.toastAdd("success", shared.tr("ctx.copied") + ": " + fileName)
+        return
+    }
+    if (action == "delete") {
+        deleteContentItem(fileName)
+    }
+}
+
+method handleDetailProfileContext(string action) {
+    if (action == "play") {
+        launchNow()
+        return
+    }
+    if (action == "stop") {
+        stopNow()
+        return
+    }
+    if (action == "saves") {
+        openSaves()
+        return
+    }
+    if (action == "favourite") {
+        var nextFav = shared.boolOf(profile, "favourite", false) == false
+        shared.apiPatch("/api/profiles/" + shared.urlEncodeSeg(profileId), {"favourite": nextFav})
+        loadProfile()
+        return
+    }
+    handleDetailProfileTools(action)
+}
+
+method handleDetailProfileTools(string action) {
+    if (action == "folder") {
+        openGameFolder()
+        return
+    }
+    if (action == "logs") {
+        shared.openProfileLogsWindow(profileId)
+        return
+    }
+    if (action == "duplicate") {
+        duplicateProfile()
+        return
+    }
+    if (action == "install") {
+        installGameFiles()
+        return
+    }
+    if (action == "delete") {
+        confirmDelete = true
+    }
+}
+
+method handleLiveUpdate() {
+    if (profileId == "") {
+        return
+    }
+    var runningNow = false
+    for (game in shared.liveGames()) {
+        if (shared.strOf(game, "profileId", "") == profileId) {
+            runningNow = true
+        }
+    }
+    if (runningNow != shared.boolOf(gameStatus, "running", false)) {
+        shared.asyncGet("pd:status", "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/game")
+    }
+    checkSwitchJobCompletion()
+    reconcileProfileDiscoverInstalls()
+}
+
+method handleAsyncResult(string tag, map<string, object> response) {
+    if (handleVersionAsyncResult(tag, response)) {
+        return
+    }
+    if (handleOverviewAsyncResult(tag, response)) {
+        return
+    }
+    handleContentAsyncResult(tag, response)
+}
+
+method handleVersionAsyncResult(string tag, map<string, object> response): bool {
+    if (tag == "pd:mcVersions") {
+        handleMcVersionsResult(response)
+        return true
+    }
+    if (tag == "pd:loaderVersions") {
+        handleLoaderVersionsResult(response)
+        return true
+    }
+    if (tag == "pd:switchVersion") {
+        handleSwitchVersionResult(response)
+        return true
+    }
+    return false
+}
+
+method handleMcVersionsResult(map<string, object> response) {
+    loadingMcVersions = false
+    if (shared.boolOf(response, "ok", false) == false || typeOf(response["body"]) != "array") {
+        return
+    }
+    mcVersions = response["body"]
+    if (editMcVersion == "" && mcVersions.length() > 0) {
+        editMcVersion = shared.strOf(mcVersions[0], "id", "")
+    }
+    if (editLoader != "vanilla" && loaderVersionsLoaded == false && loadingLoaderVersions == false) {
+        loadLoaderVersions()
+    }
+}
+
+method handleLoaderVersionsResult(map<string, object> response) {
+    loadingLoaderVersions = false
+    if (loaderReqKey != editLoader + "|" + editMcVersion) {
+        return
+    }
+    loaderVersionsLoaded = true
+    if (shared.boolOf(response, "ok", false) == false || typeOf(response["body"]) != "array") {
+        loaderVersionsOk = false
+        loaderVersions = []
+        return
+    }
+    loaderVersionsOk = true
+    loaderVersions = response["body"]
+    if (editLoaderVersion != "" && loaderListContains(editLoaderVersion) == false) {
+        editLoaderVersion = ""
+    }
+}
+
+method handleSwitchVersionResult(map<string, object> response) {
+    switchingRequest = false
+    if (shared.boolOf(response, "ok", false) == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("profile.version.switchFailed")))
+        return
+    }
+    var job = shared.mapOf(response, "body")
+    var jobId = shared.strOf(job, "id", "")
+    switchJobId = jobId
+    shared.setSwitchJobId(profileId, jobId)
+    shared.toastAdd("info", shared.tr("profile.version.switching"))
+    checkSwitchJobCompletion()
+}
+
+method handleOverviewAsyncResult(string tag, map<string, object> response): bool {
+    var okMap = shared.boolOf(response, "ok", false) && typeOf(response["body"]) == "map"
+    if (tag == "pd:status") {
+        if (okMap) {
+            gameStatus = response["body"]
+        }
+        return true
+    }
+    if (tag == "pd:verify") {
+        if (okMap) {
+            verifyReport = shared.mapOf(response["body"], "report")
+        }
+        return true
+    }
+    if (tag == "pd:linkedPacks") {
+        if (okMap) {
+            linkedPacks = shared.arrOf(response["body"], "packs")
+        }
+        return true
+    }
+    if (tag == "pd:allPacks") {
+        if (okMap) {
+            allSyncPacks = shared.arrOf(response["body"], "packs")
+        }
+        return true
+    }
+    if (tag == "pd:shots") {
+        profileShots = []
+        if (okMap) {
+            profileShots = shared.arrOf(response["body"], "screenshots")
+        }
+        return true
+    }
+    return false
+}
+
+method handleContentAsyncResult(string tag, map<string, object> response) {
+    if (tag == "pd:content") {
+        contentItems = []
+        if (shared.boolOf(response, "ok", false) && typeOf(response["body"]) == "array") {
+            contentItems = response["body"]
+            shared.prefetchContentIcons(profileId, tab, selectedWorld, contentItems)
+        }
+        return
+    }
+    if (tag == "pd:dpWorlds") {
+        handleDataPackWorldsResult(response)
+        return
+    }
+    if (tag == "pd:modpack") {
+        if (shared.boolOf(response, "ok", false) && typeOf(response["body"]) == "map") {
+            modpackStatus = response["body"]
+        }
+        return
+    }
+    if (tag == "pd:discover") {
+        discBusy = false
+        discHits = []
+        if (shared.boolOf(response, "ok", false) && typeOf(response["body"]) == "map") {
+            discHits = shared.arrOf(response["body"], "items")
+        }
+        return
+    }
+    if (tag == "pd:discInstalled") {
+        discInstalled = {}
+        if (shared.boolOf(response, "ok", false) && typeOf(response["body"]) == "array") {
+            discInstalled = shared.installedProjectsFromContent(response["body"])
+        }
+        discActionGen = discActionGen + 1
+        return
+    }
+    if (tag.startsWith("pd:discInstall:")) {
+        handleDiscInstallResponse(tag.substring(15, tag.length()), response)
+        return
+    }
+    if (tag.startsWith("pd:discRemove:")) {
+        handleDiscRemoveResponse(tag.substring(14, tag.length()), response)
+        return
+    }
+    if (tag == "pd:export") {
+        handleExportResult(response)
+        return
+    }
+}
+
+method handleDataPackWorldsResult(map<string, object> response) {
+    if (shared.boolOf(response, "ok", false) == false || typeOf(response["body"]) != "map") {
+        return
+    }
+    dataPackWorlds = shared.arrOf(response["body"], "worlds")
+    if (selectedWorld == "" && dataPackWorlds.length() > 0) {
+        selectedWorld = shared.strOf(dataPackWorlds[0], "folderName", shared.strOf(dataPackWorlds[0], "folder", ""))
+    }
+    if (selectedWorld == "") {
+        contentItems = []
+        return
+    }
+    shared.asyncGetQ("pd:content", "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/content/datapacks", {"world": selectedWorld})
+}
+
+method handleExportResult(map<string, object> response) {
+    if (shared.boolOf(response, "ok", false) == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("profile.exportFailed")))
+        return
+    }
+    var exportPath = shared.strOf(response["body"], "path", "")
+    shared.toastAdd("success", shared.tr("profile.exported") + ": " + exportPath)
+}
+
+method loadProfile() {
+    if (profileId == "") {
+        return
+    }
+    loadedFor = profileId
+    shared.prefetchProfileLogo(profileId)
+    var response = shared.apiGet("/api/profiles/" + shared.urlEncodeSeg(profileId))
+    if (response["ok"] && typeOf(response["body"]) == "map") {
+        profile = response["body"]
+        editName = shared.strOf(profile, "name", "")
+        editGroup = shared.strOf(profile, "group", "")
+        editMemoryMb = shared.intOf(profile, "memoryMb", 4096)
+        editJavaPath = shared.strOf(profile, "javaPath", "")
+        editJvmArgs = shared.strOf(profile, "jvmArgs", "")
+        editLoader = shared.strOf(profile, "loader", "vanilla")
+        editMcVersion = shared.strOf(profile, "minecraftVersion", "")
+        editLoaderVersion = shared.strOf(profile, "loaderVersion", "")
+    }
+    switchJobId = shared.getSwitchJobId(profileId)
+    switchReport = shared.getSwitchReport(profileId)
+    checkSwitchJobCompletion()
+    reconcileProfileDiscoverInstalls()
+    shared.asyncGet("pd:status", "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/game")
+    shared.asyncGet("pd:shots", "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/screenshots")
+    loadTabData()
+}
+
+method setTab(string nextTab) {
+    tab = nextTab
+    contentSearch = ""
+    loadTabData()
+}
+
+method loadTabData() {
+    if (profileId == "") {
+        return
+    }
+    var basePath = "/api/profiles/" + shared.urlEncodeSeg(profileId)
+    if (tab == "overview") {
+        shared.asyncGet("pd:verify", basePath + "/verify")
+        shared.asyncGet("pd:linkedPacks", basePath + "/syncpacks")
+        shared.asyncGet("pd:allPacks", "/api/syncpacks")
+        return
+    }
+    if (tab == "mods" || tab == "resourcepacks" || tab == "shaderpacks") {
+        shared.asyncGet("pd:content", basePath + "/content/" + tab)
+        return
+    }
+    if (tab == "datapacks") {
+        shared.asyncGet("pd:dpWorlds", basePath + "/content/datapacks/worlds")
+        return
+    }
+    if (tab == "modpack") {
+        shared.asyncGet("pd:modpack", basePath + "/modpack")
+        return
+    }
+    if (tab == "screenshots") {
+        shared.asyncGet("pd:shots", basePath + "/screenshots")
+        return
+    }
+    if (tab == "discover") {
+        loadProfileDiscoverInstalled()
+        reconcileProfileDiscoverInstalls()
+        if (discHits.length() == 0) {
+            runProfileDiscover()
+        }
+        return
+    }
+    if (tab == "settings") {
+        loadSettingsVersions()
+        return
+    }
+}
+
+method loadSettingsVersions() {
+    if (mcVersions.length() == 0 && loadingMcVersions == false) {
+        loadMcVersions()
+    }
+    if (editLoader != "vanilla" && loaderReqKey != editLoader + "|" + editMcVersion) {
+        loadLoaderVersions()
+    }
+}
+
+method selectDpWorld(string folder) {
+    selectedWorld = folder
+    loadTabData()
+}
+
+// --- Screenshots gallery -----------------------------------------------------
+
+method openProfileShot(string fileName) {
+    shotLightboxName = fileName
+}
+
+method closeProfileLightbox() {
+    shotLightboxName = ""
+}
+
+method profileShotIndex(string fileName): integer {
+    var idx = 0
+    while (idx < profileShots.length()) {
+        if (shared.strOf(profileShots[idx], "fileName", "") == fileName) {
+            return idx
+        }
+        idx = idx + 1
+    }
+    return -1
+}
+
+method prevProfileShot() {
+    if (profileShots.length() <= 1) {
+        return
+    }
+    var idx = profileShotIndex(shotLightboxName)
+    if (idx <= 0) {
+        idx = profileShots.length()
+    }
+    shotLightboxName = shared.strOf(profileShots[idx - 1], "fileName", "")
+}
+
+method nextProfileShot() {
+    if (profileShots.length() <= 1) {
+        return
+    }
+    var idx = profileShotIndex(shotLightboxName)
+    var nextIdx = idx + 1
+    if (nextIdx >= profileShots.length()) {
+        nextIdx = 0
+    }
+    shotLightboxName = shared.strOf(profileShots[nextIdx], "fileName", "")
+}
+
+method profileLightboxMeta(): string {
+    var idx = profileShotIndex(shotLightboxName)
+    if (idx < 0) {
+        return ""
+    }
+    var shot = profileShots[idx]
+    return shared.formatShortDate(shared.strOf(shot, "takenAt", "")) + " · " + shared.formatBytes(shared.intOf(shot, "sizeBytes", 0))
+}
+
+method deleteProfileShot(string fileName) {
+    shared.apiDelete("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/screenshots/" + shared.urlEncodeSeg(fileName))
+    if (shotLightboxName == fileName) {
+        shotLightboxName = ""
+    }
+    shared.asyncGet("pd:shots", "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/screenshots")
+}
+
+method openProfileShotsFolder() {
+    var response = shared.apiPost("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/screenshots/open-folder", {})
+    if (response["ok"] && typeOf(response["body"]) == "map") {
+        shared.openFolderPath(shared.strOf(response["body"], "path", ""))
+    }
+}
+
+// --- Top Actions -------------------------------------------------------------
+
+method launchNow() {
+    var response = shared.apiPost("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/launch", {})
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.startFailed")))
+        return
+    }
+    shared.toastAdd("info", shared.strOf(profile, "name", "") + " " + shared.tr("common.launching"))
+}
+
+method stopNow() {
+    shared.apiPost("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/game/stop", {})
+    shared.toastAdd("info", shared.tr("common.stopSent"))
+}
+
+method installGameFiles() {
+    var response = shared.apiPost("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/install-game", {})
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.installFailed")))
+        return
+    }
+    shared.toastAdd("info", shared.tr("common.installingGame"))
+}
+
+method openGameFolder() {
+    var gameDir = shared.strOf(profile, "gameDir", "")
+    if (gameDir != "") {
+        shared.openFolderPath(gameDir)
+    }
+}
+
+method duplicateProfile() {
+    var response = shared.apiPost("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/duplicate", {})
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.duplicateFailed")))
+        return
+    }
+    shared.toastAdd("info", shared.tr("common.duplicatingProfile"))
+}
+
+method runVerify(bool repair) {
+    var response = shared.apiPost("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/verify", {"repair": repair})
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.checkFailed")))
+        return
+    }
+    shared.toastAdd("info", shared.pickStr(repair, shared.tr("profile.repairStarted"), shared.tr("profile.verifyStarted")))
+}
+
+// --- Content Actions ---------------------------------------------------------
+
+method contentQuery(): map<string, string> {
+    if (tab == "datapacks" && selectedWorld != "") {
+        return {"world": selectedWorld}
+    }
+    return {}
+}
+
+method toggleContentItem(string fileName) {
+    var url = "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/content/" + tab + "/" + shared.urlEncodeSeg(fileName) + "/toggle"
+    var response = shared.apiPostQ(url, contentQuery(), {})
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("profile.toggleFailed")))
+        return
+    }
+    loadTabData()
+}
+
+method deleteContentItem(string fileName) {
+    var url = "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/content/" + tab + "/" + shared.urlEncodeSeg(fileName)
+    var response = shared.apiDeleteQ(url, contentQuery())
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.deleteFailed")))
+        return
+    }
+    shared.toastAdd("success", fileName + " " + shared.tr("common.removed"))
+    loadTabData()
+}
+
+method updateContentItem(string fileName) {
+    var url = "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/content/" + tab + "/" + shared.urlEncodeSeg(fileName) + "/update"
+    var response = shared.apiPostQ(url, contentQuery(), {})
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.updateFailed")))
+        return
+    }
+    shared.toastAdd("info", shared.tr("profile.updateStarted") + " " + fileName)
+}
+
+method contentAction(string action) {
+    var url = "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/content/" + tab + "/" + action
+    var response = shared.apiPostQ(url, contentQuery(), {})
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.actionFailed")))
+        return
+    }
+    shared.toastAdd("info", shared.tr("profile.taskStarted") + " " + action)
+}
+
+method toggleAllContent(bool enable) {
+    var url = "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/content/" + tab + "/toggle-all"
+    var response = shared.apiPostQ(url, contentQuery(), {"enabled": enable})
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.actionFailed")))
+        return
+    }
+    loadTabData()
+}
+
+method itemIconUrl(map<string, object> item): string {
+    var unusedIconGen = contentIconGen
+    return shared.cachedContentIconUrl(item)
+}
+
+method contentFallbackIcon(): string {
+    if (tab == "resourcepacks") {
+        return "image"
+    }
+    if (tab == "shaderpacks") {
+        return "sparkles"
+    }
+    if (tab == "datapacks") {
+        return "archive"
+    }
+    return "puzzle"
+}
+
+method itemDisplayName(map<string, object> item): string {
+    var sourceInfo = shared.mapOf(item, "source")
+    var sourceName = shared.strOf(sourceInfo, "name", "")
+    if (sourceName != "") { return sourceName }
+    var metadata = shared.mapOf(item, "metadata")
+    var metadataName = shared.strOf(metadata, "name", "")
+    if (metadataName != "") { return metadataName }
+    return shared.strOf(item, "fileName", "")
+}
+
+method itemVersion(map<string, object> item): string {
+    var sourceInfo = shared.mapOf(item, "source")
+    var sourceVersion = shared.strOf(sourceInfo, "versionNumber", "")
+    if (sourceVersion != "") { return sourceVersion }
+    var metadata = shared.mapOf(item, "metadata")
+    return shared.strOf(metadata, "version", "")
+}
+
+method itemHasUpdate(map<string, object> item): bool {
+    var updateInfo = shared.mapOf(item, "update")
+    return shared.strOf(updateInfo, "versionId", "") != ""
+}
+
+method itemUpdateVer(map<string, object> item): string {
+    var updateInfo = shared.mapOf(item, "update")
+    return shared.strOf(updateInfo, "versionNumber", "")
+}
+
+method filteredContent(): array {
+    var needle = contentSearch.trim().toLower()
+    if (needle == "") {
+        return contentItems
+    }
+    var filtered = []
+    for (item in contentItems) {
+        var searchableText = (itemDisplayName(item) + " " + shared.strOf(item, "fileName", "")).toLower()
+        if (searchableText.contains(needle)) {
+            filtered.append(item)
+        }
+    }
+    return filtered
+}
+
+// --- SyncPacks on Profile ----------------------------------------------------
+
+method linkSelectedPack() {
+    if (linkPackId == "") {
+        return
+    }
+    var response = shared.apiPost("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/syncpacks", {"packId": linkPackId})
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.linkFailed")))
+        return
+    }
+    shared.toastAdd("info", shared.tr("profile.syncpackLinking"))
+    loadTabData()
+}
+
+method unlinkPack(string packId) {
+    var response = shared.apiDeleteQ("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/syncpacks/" + shared.urlEncodeSeg(packId), {"removeFiles": "false"})
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.unlinkFailed")))
+        return
+    }
+    shared.toastAdd("success", shared.tr("profile.syncPackUnlinked"))
+    loadTabData()
+}
+
+// --- Modpack actions ---------------------------------------------------------
+
+method updateModpack() {
+    var response = shared.apiPost("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/modpack/update", {})
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.updateFailed")))
+        return
+    }
+    shared.toastAdd("info", shared.tr("profile.modpackUpdateStarted"))
+}
+
+method disconnectModpack() {
+    var response = shared.apiPost("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/modpack/disconnect", {})
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.unlinkFailed")))
+        return
+    }
+    shared.toastAdd("success", shared.tr("profile.modpackUnlinked"))
+    loadTabData()
+}
+
+method exportMrpack() {
+    shared.toastAdd("info", shared.tr("profile.exportingMrpack"))
+    shared.asyncPost("pd:export", "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/export", {"format": "mrpack", "version": exportVersion})
+}
+
+// --- Inline Discover ---------------------------------------------------------
+
+method loadProfileDiscoverInstalled() {
+    var folder = shared.contentFolderForKind(discKind)
+    if (profileId == "" || folder == "") {
+        discInstalled = {}
+        return
+    }
+    shared.asyncGet("pd:discInstalled", "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/content/" + folder)
+}
+
+method handleDiscInstallResponse(string key, map<string, object> response) {
+    if (shared.boolOf(response, "ok", false) == false) {
+        shared.clearInstallPending(key)
+        discActionGen = discActionGen + 1
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.installFailed")))
+        return
+    }
+    var job = shared.mapOf(response, "body")
+    shared.markInstallJob(key, shared.strOf(job, "id", ""))
+    discActionGen = discActionGen + 1
+    reconcileProfileDiscoverInstalls()
+}
+
+method handleDiscRemoveResponse(string key, map<string, object> response) {
+    shared.clearRemovePending(key)
+    if (shared.boolOf(response, "ok", false) == false) {
+        discActionGen = discActionGen + 1
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.removeFailed")))
+        return
+    }
+    var removedId = shared.keyItemId(key)
+    if (removedId != "" && discInstalled.has(removedId)) {
+        discInstalled.remove(removedId)
+    }
+    shared.toastAdd("success", shared.tr("common.remove"))
+    loadProfileDiscoverInstalled()
+    discActionGen = discActionGen + 1
+}
+
+method reconcileProfileDiscoverInstalls() {
+    if (profileId == "") {
+        return
+    }
+    var finished = shared.reconcilePendingInstalls(profileId + "|")
+    if (finished.length() == 0) {
+        return
+    }
+    var folder = shared.contentFolderForKind(discKind)
+    var needRefresh = false
+    for (entry in finished) {
+        var state = shared.strOf(entry, "state", "")
+        if (state == "failed") {
+            shared.toastAdd("error", shared.strOf(entry, "error", shared.tr("common.installFailed")))
+            continue
+        }
+        if (state == "done") {
+            needRefresh = true
+            for (installed in shared.arrOf(entry, "installed")) {
+                var pid = shared.strOf(installed, "projectId", "")
+                var fileName = shared.strOf(installed, "fileName", "")
+                if (pid != "" && fileName != "" && shared.strOf(installed, "folder", "") == folder) {
+                    discInstalled[pid] = fileName
+                }
+            }
+        }
+    }
+    if (needRefresh) {
+        loadProfileDiscoverInstalled()
+    }
+    discActionGen = discActionGen + 1
+}
+
+method discHitKey(string projectId): string {
+    return shared.installKey(profileId, discKind, projectId)
+}
+
+method isDiscHitInstalling(string projectId): bool {
+    var unusedGen = discActionGen
+    return shared.isInstallPending(discHitKey(projectId))
+}
+
+method isDiscHitRemoving(string projectId): bool {
+    var unusedGen = discActionGen
+    return shared.isRemovePending(discHitKey(projectId))
+}
+
+method isDiscHitInstalled(string projectId): bool {
+    var unusedGen = discActionGen
+    return discInstalled.has(projectId)
+}
+
+method runProfileDiscover() {
+    discBusy = true
+    loadProfileDiscoverInstalled()
+    var queryParams = {
+        "q": discQuery,
+        "kind": discKind,
+        "gameVersion": shared.strOf(profile, "minecraftVersion", ""),
+        "offset": "0",
+        "limit": "18"
+    }
+    var loader = shared.strOf(profile, "loader", "vanilla")
+    if (discKind == "mod" && loader != "vanilla") {
+        queryParams["loader"] = loader
+    }
+    shared.asyncGetQ("pd:discover", "/api/providers/modrinth/search", queryParams)
+}
+
+method setDiscKind(string nextKind) {
+    discKind = nextKind
+    runProfileDiscover()
+}
+
+method installDiscHit(string projectId, string title) {
+    var key = discHitKey(projectId)
+    if (shared.isInstallPending(key) || shared.isRemovePending(key)) {
+        return
+    }
+    shared.markInstallStarting(key)
+    discActionGen = discActionGen + 1
+    var body = {
+        "provider": "modrinth",
+        "projectId": projectId,
+        "kind": discKind,
+        "withDependencies": true
+    }
+    shared.asyncPost("pd:discInstall:" + key, "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/content/install", body)
+    shared.toastAdd("info", shared.tr("common.installingItem") + " " + title + "...")
+}
+
+method removeDiscHit(string projectId) {
+    var folder = shared.contentFolderForKind(discKind)
+    if (folder == "" || discInstalled.has(projectId) == false) {
+        return
+    }
+    var key = discHitKey(projectId)
+    if (shared.isRemovePending(key) || shared.isInstallPending(key)) {
+        return
+    }
+    var fileName = discInstalled[projectId]
+    shared.markRemovePending(key)
+    discActionGen = discActionGen + 1
+    var endpoint = "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/content/" + folder + "/" + shared.urlEncodeSeg(fileName)
+    shared.asyncDelete("pd:discRemove:" + key, endpoint)
+}
+
+method openFullDiscover() {
+    shared.setDiscoverTargetId(profileId)
+    emit("nav", "discover")
+}
+
+// --- Version & Loader switch -------------------------------------------------
+
+method loadMcVersions() {
+    loadingMcVersions = true
+    var queryParams = {}
+    if (includeSnapshots) {
+        queryParams["includeSnapshots"] = "true"
+    }
+    shared.asyncGetQ("pd:mcVersions", "/api/versions", queryParams)
+}
+
+method toggleSnapshots() {
+    includeSnapshots = includeSnapshots == false
+    loadMcVersions()
+}
+
+method loaderListContains(string versionId): bool {
+    for (entry in loaderVersions) {
+        if (shared.strOf(entry, "id", "") == versionId) {
+            return true
+        }
+    }
+    return false
+}
+
+method mcListContains(string versionId): bool {
+    for (version in mcVersions) {
+        if (shared.strOf(version, "id", "") == versionId) {
+            return true
+        }
+    }
+    return false
+}
+
+method resetEditLoaderVersion() {
+    editLoaderVersion = ""
+    var sameMc = editMcVersion == shared.strOf(profile, "minecraftVersion", "")
+    var sameLoader = editLoader == shared.strOf(profile, "loader", "vanilla")
+    if (sameMc && sameLoader) {
+        editLoaderVersion = shared.strOf(profile, "loaderVersion", "")
+    }
+}
+
+method setEditLoader(string nextLoader) {
+    if (editLoader == nextLoader) {
+        return
+    }
+    editLoader = nextLoader
+    if (nextLoader == "vanilla") {
+        editLoaderVersion = ""
+        loaderVersions = []
+        loaderVersionsLoaded = true
+        loaderVersionsOk = true
+        loadingLoaderVersions = false
+        loaderReqKey = ""
+        return
+    }
+    resetEditLoaderVersion()
+    loadLoaderVersions()
+}
+
+method onEditMcVersionChange(string version) {
+    if (editMcVersion == version) {
+        return
+    }
+    editMcVersion = version
+    resetEditLoaderVersion()
+    loadLoaderVersions()
+}
+
+method onEditLoaderVersionChange(string version) {
+    editLoaderVersion = version
+}
+
+method loadLoaderVersions() {
+    if (editLoader == "vanilla" || editMcVersion == "") {
+        loaderVersions = []
+        editLoaderVersion = ""
+        loaderVersionsLoaded = true
+        loaderVersionsOk = true
+        loadingLoaderVersions = false
+        loaderReqKey = ""
+        return
+    }
+    loadingLoaderVersions = true
+    loaderVersionsLoaded = false
+    loaderReqKey = editLoader + "|" + editMcVersion
+    shared.asyncGetQ("pd:loaderVersions", "/api/loader-versions", {"platformId": editLoader, "minecraftVersionId": editMcVersion})
+}
+
+method versionChanged(): bool {
+    var currentMc = shared.strOf(profile, "minecraftVersion", "")
+    var currentLoader = shared.strOf(profile, "loader", "vanilla")
+    var currentLoaderVersion = shared.strOf(profile, "loaderVersion", "")
+    if (editMcVersion == "") {
+        return false
+    }
+    if (editMcVersion != currentMc || editLoader != currentLoader) {
+        return true
+    }
+    if (editLoader != "vanilla" && editLoaderVersion != currentLoaderVersion) {
+        return true
+    }
+    return false
+}
+
+method loaderMissingForMc(): bool {
+    return editLoader != "vanilla" && loaderVersionsLoaded && loaderVersionsOk && loaderVersions.length() == 0
+}
+
+method isVersionLocked(): bool {
+    return isSwitching() || isRunning()
+}
+
+method canApplyVersionSwitch(): bool {
+    return versionChanged() && isVersionLocked() == false && loaderMissingForMc() == false
+}
+
+method currentSwitchJob(): map<string, object> {
+    if (switchJobId == "") {
+        return {}
+    }
+    for (job in shared.liveJobs()) {
+        if (shared.strOf(job, "id", "") == switchJobId) {
+            return job
+        }
+    }
+    return {}
+}
+
+method isSwitching(): bool {
+    if (switchingRequest) {
+        return true
+    }
+    if (switchJobId == "") {
+        return false
+    }
+    var job = currentSwitchJob()
+    var state = shared.strOf(job, "state", "")
+    return state == "" || state == "running"
+}
+
+method switchProgressPct(): integer {
+    var job = currentSwitchJob()
+    var percent = shared.percentInt(shared.floatOf(job, "progress", 0.0))
+    if (percent < 4) { percent = 4 }
+    if (percent > 100) { percent = 100 }
+    return percent
+}
+
+method checkSwitchJobCompletion() {
+    if (switchJobId == "") {
+        return
+    }
+    var job = currentSwitchJob()
+    var state = shared.strOf(job, "state", "")
+    if (state != "done" && state != "failed" && state != "cancelled") {
+        return
+    }
+    switchJobId = ""
+    shared.setSwitchJobId(profileId, "")
+    if (state == "done") {
+        handleSwitchJobSuccess(job)
+        return
+    }
+    if (state == "failed") {
+        shared.toastAdd("error", shared.strOf(job, "error", shared.tr("profile.version.switchFailed")))
+        loadProfile()
+        return
+    }
+    shared.toastAdd("info", shared.tr("profile.switchCancelled"))
+    loadProfile()
+}
+
+method handleSwitchJobSuccess(map<string, object> job) {
+    var report = shared.mapOf(job, "result")
+    switchReport = report
+    shared.setSwitchReport(profileId, report)
+    showUpdatedMods = false
+    notifySwitchReport(report)
+    loadProfile()
+}
+
+method notifySwitchReport(map<string, object> report) {
+    var disabledMods = shared.arrOf(report, "disabled")
+    if (disabledMods.length() > 0) {
+        shared.toastAdd("warning", shared.tr("profile.version.switchedPrefix") + " " + disabledMods.length() + " " + shared.tr("profile.version.modsDisabledSuffix"))
+        return
+    }
+    var updatedMods = shared.arrOf(report, "updated")
+    if (updatedMods.length() > 0) {
+        shared.toastAdd("success", shared.tr("profile.version.switchedPrefix") + " " + updatedMods.length() + " " + shared.tr("profile.version.modsUpdatedSuffix"))
+        return
+    }
+    var targetVersion = shared.strOf(report, "toVersion", "")
+    var targetLoader = shared.loaderName(shared.strOf(report, "toLoader", "vanilla"))
+    shared.toastAdd("success", shared.tr("profile.switchedToPrefix") + " " + targetVersion + " (" + targetLoader + ")")
+}
+
+method applyVersionSwitch() {
+    if (canApplyVersionSwitch() == false) {
+        return
+    }
+    switchingRequest = true
+    switchReport = {}
+    shared.clearSwitchReport(profileId)
+    var payload = {
+        "minecraftVersion": editMcVersion,
+        "loader": editLoader
+    }
+    if (editLoader != "vanilla" && editLoaderVersion != "") {
+        payload["loaderVersion"] = editLoaderVersion
+    }
+    shared.asyncPost("pd:switchVersion", "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/switch-version", payload)
+}
+
+method dismissSwitchReport() {
+    switchReport = {}
+    shared.clearSwitchReport(profileId)
+}
+
+method toggleShowUpdatedMods() {
+    showUpdatedMods = showUpdatedMods == false
+}
+
+// --- Settings save & delete --------------------------------------------------
+
+method saveProfileSettings() {
+    var payload = {
+        "name": editName.trim(),
+        "group": editGroup.trim(),
+        "memoryMb": editMemoryMb,
+        "jvmArgs": editJvmArgs.trim()
+    }
+    if (editJavaPath.trim() != "") {
+        payload["javaPath"] = editJavaPath.trim()
+    }
+    var response = shared.apiPatch("/api/profiles/" + shared.urlEncodeSeg(profileId), payload)
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.saveFailed")))
+        return
+    }
+    shared.toastAdd("success", shared.tr("settings.saved"))
+    loadProfile()
+}
+
+method deleteThisProfile() {
+    var response = shared.apiDelete("/api/profiles/" + shared.urlEncodeSeg(profileId))
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.deleteFailed")))
+        return
+    }
+    shared.toastAdd("success", shared.tr("profile.deleted"))
+    emit("nav", "profiles")
+}
+
+method goBack() {
+    emit("nav", "profiles")
+}
+
+method openSaves() {
+    emit("opensaves", profileId)
+}
+
+method openProject(string provider, string projectId) {
+    emit("openproject", provider + ":" + projectId)
+}
+
+method isRunning(): bool {
+    return shared.boolOf(gameStatus, "running", false)
+}
+
+method headerLogo(): string {
+    var generation = logoGen
+    return shared.cachedProfileLogoUrl(profileId, shared.strOf(profile, "loader", "vanilla"))
+}
+
+method lastPlayedDisplay(): string {
+    var lastPlayed = shared.strOf(profile, "lastPlayed", "")
+    if (lastPlayed != "") {
+        return shared.formatShortDate(lastPlayed)
+    }
+    return shared.tr("profiles.neverPlayed")
+}
+?>
+<div class="volt-page grid gap-5 p-6">
+    <div class="grid gap-4">
+        <button type="button" @click="goBack" class="inline-flex w-fit items-center gap-1.5 text-[13px] font-medium text-muted hover:text-fg">
+            {@html shared.iconSvg("arrow-left", "size-4")}
+            {shared.tr("profile.back")}
+        </button>
+
+        <?nv var detailCtxSub = shared.ctxProfileSubtitle(profile) ?>
+        <?nv var detailCtxItems = shared.ctxProfileItemsJson(profile, isRunning()) ?>
+        <div
+            class="flex flex-wrap items-center justify-between gap-4"
+            data-volt-ctx="detail-profile"
+            data-volt-ctx-id={profileId}
+            data-volt-ctx-title={shared.strOf(profile, "name", "")}
+            data-volt-ctx-sub={detailCtxSub}
+            data-volt-ctx-items={detailCtxItems}
+        >
+            <div class="flex min-w-0 items-center gap-4">
+                <div class="volt-art grid size-16 shrink-0 place-items-center overflow-hidden rounded-2xl border border-line">
+                    {#if headerLogo() != ""}
+                        <img src={headerLogo()} alt="" class="size-full object-cover" />
+                    {:else}
+                        <span class="text-2xl font-bold text-white/80">{shared.initialOf(shared.strOf(profile, "name", "?"))}</span>
+                    {/if}
+                </div>
+                <div class="min-w-0">
+                    <h2 class="truncate text-[20px] font-bold tracking-[0.06em] uppercase">{shared.strOf(profile, "name", "")}</h2>
+                    <div class="mt-1.5 flex flex-wrap items-center gap-1.5 text-[12px]">
+                        <span class="rounded bg-white/[0.08] px-2 py-0.5 font-semibold">{shared.strOf(profile, "minecraftVersion", "")}</span>
+                        <span class="rounded bg-accent-soft px-2 py-0.5 font-semibold text-accent">{shared.loaderName(shared.strOf(profile, "loader", "vanilla"))}</span>
+                        {#if shared.strOf(profile, "loaderVersion", "") != ""}
+                            <span class="rounded bg-surface-3 px-2 py-0.5 text-muted">{shared.strOf(profile, "loaderVersion", "")}</span>
+                        {/if}
+                    </div>
+                </div>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-2">
+                {#if isRunning()}
+                    <button type="button" class="volt-btn volt-btn-danger volt-btn-md" @click="stopNow">
+                        {@html shared.iconSvg("square", "size-3.5")}
+                        {shared.tr("profile.stop")}
+                    </button>
+                {:else}
+                    <button type="button" class="volt-btn volt-btn-launch volt-btn-md" @click="launchNow">
+                        {@html shared.iconSvg("play", "size-3.5")}
+                        {shared.tr("profile.play")}
+                    </button>
+                {/if}
+                <button type="button" class="volt-btn volt-btn-secondary volt-btn-md" @click="installGameFiles">
+                    {@html shared.iconSvg("download", "size-3.5")}
+                    {shared.tr("profile.installGame")}
+                </button>
+                <button type="button" class="volt-btn volt-btn-secondary volt-btn-md" @click="openGameFolder">
+                    {@html shared.iconSvg("folder", "size-3.5")}
+                    {shared.tr("common.openFolder")}
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <div class="flex flex-wrap items-center gap-1.5 rounded-xl border border-line bg-surface-2 p-1.5">
+        <button type="button" @click='setTab("overview")' class="volt-btn volt-btn-sm" class:volt-btn-primary={tab == "overview"} class:volt-btn-ghost={tab != "overview"}>{shared.tr("profile.tab.overview")}</button>
+        <button type="button" @click='setTab("discover")' class="volt-btn volt-btn-sm" class:volt-btn-primary={tab == "discover"} class:volt-btn-ghost={tab != "discover"}>{shared.tr("profile.tab.discover")}</button>
+        <button type="button" @click='setTab("mods")' class="volt-btn volt-btn-sm" class:volt-btn-primary={tab == "mods"} class:volt-btn-ghost={tab != "mods"}>{shared.tr("profile.tab.mods")}</button>
+        <button type="button" @click='setTab("resourcepacks")' class="volt-btn volt-btn-sm" class:volt-btn-primary={tab == "resourcepacks"} class:volt-btn-ghost={tab != "resourcepacks"}>{shared.tr("profile.tab.resourcepacks")}</button>
+        <button type="button" @click='setTab("shaderpacks")' class="volt-btn volt-btn-sm" class:volt-btn-primary={tab == "shaderpacks"} class:volt-btn-ghost={tab != "shaderpacks"}>{shared.tr("profile.tab.shaderpacks")}</button>
+        <button type="button" @click='setTab("datapacks")' class="volt-btn volt-btn-sm" class:volt-btn-primary={tab == "datapacks"} class:volt-btn-ghost={tab != "datapacks"}>{shared.tr("profile.tab.datapacks")}</button>
+        <button type="button" @click='setTab("modpack")' class="volt-btn volt-btn-sm" class:volt-btn-primary={tab == "modpack"} class:volt-btn-ghost={tab != "modpack"}>{shared.tr("profile.tab.modpack")}</button>
+        <button type="button" @click='setTab("screenshots")' class="volt-btn volt-btn-sm" class:volt-btn-primary={tab == "screenshots"} class:volt-btn-ghost={tab != "screenshots"}>
+            <span>{shared.tr("profile.tab.screenshots")}</span>
+            {#if profileShots.length() > 0}
+                <span class="rounded-full bg-white/15 px-1.5 py-0.5 text-[10.5px] leading-none font-bold">{profileShots.length()}</span>
+            {/if}
+        </button>
+        <button type="button" @click='setTab("settings")' class="volt-btn volt-btn-sm" class:volt-btn-primary={tab == "settings"} class:volt-btn-ghost={tab != "settings"}>{shared.tr("profile.tab.settings")}</button>
+        <button type="button" @click="openSaves" class="volt-btn volt-btn-ghost volt-btn-sm ml-auto">
+            {@html shared.iconSvg("archive", "size-3.5 text-accent")}
+            {shared.tr("profile.tab.saves")} &rarr;
+        </button>
+    </div>
+
+    {#if isSwitching()}
+        <?nv var activeSwitchJob = currentSwitchJob() ?>
+        <?nv var switchPercent = switchProgressPct() ?>
+        <?nv var switchBarStyle = "width: " + switchPercent + "%" ?>
+        <div class="flex min-w-0 flex-col gap-2.5 rounded-2xl border border-[var(--accent-border)] bg-accent-soft px-4 py-3.5">
+            <div class="flex min-w-0 items-center justify-between gap-3">
+                <div class="flex min-w-0 flex-1 items-center gap-2.5">
+                    <span class="shrink-0 text-accent">{@html shared.iconSvg("refresh", "size-4 animate-spin")}</span>
+                    <div class="min-w-0 flex-1">
+                        <div class="text-[13.5px] font-bold">{shared.tr("profile.version.switching")}</div>
+                        <div class="truncate text-[12px] text-muted">{shared.strOf(activeSwitchJob, "message", shared.tr("common.loading"))}</div>
+                    </div>
+                </div>
+                <span class="shrink-0 font-mono text-[12px] font-semibold text-accent">{switchPercent}%</span>
+            </div>
+            <div class="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                <div class="volt-progress-fill h-full rounded-full" style={switchBarStyle}></div>
+            </div>
+        </div>
+    {:else if switchReport.has("toVersion")}
+        <?nv var disabledMods = shared.arrOf(switchReport, "disabled") ?>
+        <?nv var updatedMods = shared.arrOf(switchReport, "updated") ?>
+        <?nv var unchangedMods = shared.arrOf(switchReport, "unchanged") ?>
+        <?nv var hasWarnings = disabledMods.length() > 0 ?>
+        <div
+            class="grid gap-3 rounded-2xl border p-4"
+            class:border-warning/45={hasWarnings}
+            class:bg-warning-soft/35={hasWarnings}
+            class:border-success/35={hasWarnings == false}
+            class:bg-success-soft/25={hasWarnings == false}
+        >
+            <div class="flex flex-wrap items-start justify-between gap-3">
+                <div class="flex min-w-0 items-start gap-2.5">
+                    {#if hasWarnings}
+                        <span class="mt-0.5 shrink-0 text-warning">{@html shared.iconSvg("alert-triangle", "size-5")}</span>
+                    {:else}
+                        <span class="mt-0.5 shrink-0 text-success">{@html shared.iconSvg("check", "size-5")}</span>
+                    {/if}
+                    <div class="min-w-0">
+                        <div class="text-[14.5px] font-bold" class:text-warning={hasWarnings} class:text-success={hasWarnings == false}>
+                            {#if hasWarnings}
+                                {shared.tr("profile.version.warningTitle")} ({disabledMods.length()})
+                            {:else}
+                                {shared.tr("profile.version.reportTitle")}
+                            {/if}
+                        </div>
+                        <div class="mt-0.5 text-[12.5px] text-muted">
+                            {shared.strOf(switchReport, "fromVersion", "")} ({shared.loaderName(shared.strOf(switchReport, "fromLoader", "vanilla"))}) &rarr;
+                            <strong class="text-fg">{shared.strOf(switchReport, "toVersion", "")} ({shared.loaderName(shared.strOf(switchReport, "toLoader", "vanilla"))})</strong>
+                        </div>
+                    </div>
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5">
+                    {#if updatedMods.length() > 0}
+                        <span class="rounded-md bg-success-soft px-2 py-0.5 text-[11.5px] font-semibold text-success">{updatedMods.length()} {shared.tr("profile.version.updatedMods")}</span>
+                    {/if}
+                    {#if unchangedMods.length() > 0}
+                        <span class="rounded-md bg-white/[0.08] px-2 py-0.5 text-[11.5px] font-semibold text-muted">{unchangedMods.length()} {shared.tr("profile.version.unchangedMods")}</span>
+                    {/if}
+                    {#if disabledMods.length() > 0}
+                        <span class="rounded-md bg-warning-soft px-2 py-0.5 text-[11.5px] font-semibold text-warning">{disabledMods.length()} {shared.tr("profile.version.disabledMods")}</span>
+                    {/if}
+                    {#if tab != "mods" && (disabledMods.length() > 0 || updatedMods.length() > 0)}
+                        <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click='setTab("mods")'>{shared.tr("profile.version.openMods")}</button>
+                    {/if}
+                    <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm" @click="dismissSwitchReport" title={shared.tr("profile.version.dismiss")}>
+                        {@html shared.iconSvg("x", "size-3.5")}
+                    </button>
+                </div>
+            </div>
+
+            {#if disabledMods.length() > 0}
+                <div class="grid max-h-52 gap-1.5 overflow-y-auto rounded-xl border border-warning/25 bg-surface-2/90 p-2.5">
+                    {#for disabledMod in disabledMods}
+                        <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-black/20 px-3 py-2 text-[12.5px]">
+                            <div class="min-w-0">
+                                <span class="font-semibold text-fg">{shared.strOf(disabledMod, "name", "")}</span>
+                                <span class="ml-2 font-mono text-[11.5px] text-subtle">{shared.strOf(disabledMod, "fileName", "")}</span>
+                            </div>
+                            <span class="text-[12px] font-medium text-warning">{shared.strOf(disabledMod, "reason", "")}</span>
+                        </div>
+                    {/for}
+                </div>
+            {/if}
+
+            {#if updatedMods.length() > 0}
+                <div class="grid gap-1.5">
+                    <button type="button" class="w-fit text-[12px] font-semibold text-accent hover:underline" @click="toggleShowUpdatedMods">
+                        {shared.pickStr(showUpdatedMods, "Aktualisierte Mods ausblenden", updatedMods.length() + " aktualisierte Mod(s) anzeigen")}
+                    </button>
+                    {#if showUpdatedMods}
+                        <div class="grid max-h-44 gap-1 overflow-y-auto rounded-xl border border-line bg-surface-2/80 p-2.5 text-[12px]">
+                            {#for updatedMod in updatedMods}
+                                <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg px-2.5 py-1.5">
+                                    <span class="font-semibold text-fg">{shared.strOf(updatedMod, "name", "")}</span>
+                                    <span class="font-mono text-muted">
+                                        {shared.strOf(updatedMod, "fromVersion", "")} &rarr; <span class="text-success">{shared.strOf(updatedMod, "toVersion", "")}</span>
+                                    </span>
+                                </div>
+                            {/for}
+                        </div>
+                    {/if}
+                </div>
+            {/if}
+        </div>
+    {/if}
+
+    {#if tab == "overview"}
+        <div class="grid gap-4 lg:grid-cols-2">
+            <div class="volt-card grid gap-3">
+                <h3 class="text-[12.5px] font-bold tracking-[0.12em] text-muted uppercase">{shared.tr("profile.tab.overview")}</h3>
+                <div class="grid grid-cols-2 gap-3 text-[13.5px]">
+                    <div class="rounded-lg border border-line bg-surface-2 p-3">
+                        <div class="text-[11.5px] text-subtle">{shared.tr("profile.playtime")}</div>
+                        <div class="mt-1 font-bold">{shared.formatPlaytime(shared.intOf(profile, "totalPlaytimeMs", 0))}</div>
+                    </div>
+                    <div class="rounded-lg border border-line bg-surface-2 p-3">
+                        <div class="text-[11.5px] text-subtle">{shared.tr("profile.lastPlayed")}</div>
+                        <div class="mt-1 font-bold">{lastPlayedDisplay()}</div>
+                    </div>
+                </div>
+                <div class="rounded-lg border border-line bg-surface-2 p-3 text-[12.5px]">
+                    <div class="text-subtle">{shared.tr("profile.gameDir")}</div>
+                    <div class="mt-1 truncate font-mono text-fg">{shared.strOf(profile, "gameDir", "")}</div>
+                </div>
+                <div class="flex flex-wrap gap-2">
+                    <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="runVerify(false)">{shared.tr("profile.verify")}</button>
+                    <button type="button" class="volt-btn volt-btn-primary volt-btn-sm" @click="runVerify(true)">{shared.tr("profile.repair")}</button>
+                    <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="duplicateProfile">
+                        {@html shared.iconSvg("copy", "size-3.5")}
+                        {shared.tr("profile.duplicate")}
+                    </button>
+                </div>
+                {#if verifyReport.has("checkedAt")}
+                    <?nv var verifyLibraries = shared.mapOf(verifyReport, "libraries") ?>
+                    <div class="rounded-lg border border-line bg-surface-2 p-2.5 text-[12px] text-muted">
+                        {shared.tr("profile.verifyChecked")}: {shared.formatShortDate(shared.strOf(verifyReport, "checkedAt", ""))} &middot; {shared.tr("profile.verifyLibraries")}: {shared.intOf(verifyLibraries, "checked", 0)} &middot; {shared.tr("profile.verifyBroken")}: {shared.intOf(verifyLibraries, "brokenAfter", 0)} &middot; {shared.tr("profile.verifyStatus")}: {shared.pickStr(shared.boolOf(verifyReport, "ok", false), "OK", shared.tr("common.error"))}
+                    </div>
+                {/if}
+            </div>
+
+            <div class="volt-card grid gap-3">
+                <h3 class="text-[12.5px] font-bold tracking-[0.12em] text-muted uppercase">{shared.tr("packs.title")}</h3>
+                {#if linkedPacks.length() == 0}
+                    <p class="text-[13px] text-subtle">{shared.tr("profile.noSyncPacks")}</p>
+                {:else}
+                    <div class="grid gap-2">
+                        {#for linkedPack in linkedPacks}
+                            <div class="flex items-center justify-between rounded-lg border border-line bg-surface-2 px-3 py-2 text-[13px]">
+                                <div>
+                                    <strong>{shared.strOf(linkedPack, "name", "")}</strong>
+                                    <span class="ml-2 text-subtle">{shared.arrOf(linkedPack, "files").length()} {shared.tr("common.files")}</span>
+                                </div>
+                                <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm text-danger-text" @click='unlinkPack(linkedPack["packId"])'>{shared.tr("common.unlink")}</button>
+                            </div>
+                        {/for}
+                    </div>
+                {/if}
+                {#if allSyncPacks.length() > 0}
+                    <div class="mt-auto flex items-center gap-2">
+                        <select class="volt-input flex-1" bind="linkPackId">
+                            <option value="">{shared.tr("profile.chooseSyncPack")}</option>
+                            {#for syncPack in allSyncPacks}
+                                <option value={shared.strOf(syncPack, "id", "")}>{shared.strOf(syncPack, "name", "")}</option>
+                            {/for}
+                        </select>
+                        <button type="button" class="volt-btn volt-btn-primary volt-btn-md" disabled={linkPackId == ""} @click="linkSelectedPack">{shared.tr("common.link")}</button>
+                    </div>
+                {/if}
+            </div>
+        </div>
+
+    {:else if tab == "discover"}
+        <div class="volt-card grid gap-4">
+            <div class="flex flex-wrap items-center gap-2">
+                <button type="button" @click='setDiscKind("mod")' class="volt-btn volt-btn-sm" class:volt-btn-primary={discKind == "mod"} class:volt-btn-secondary={discKind != "mod"}>{shared.tr("discover.kind.mod")}</button>
+                <button type="button" @click='setDiscKind("resourcepack")' class="volt-btn volt-btn-sm" class:volt-btn-primary={discKind == "resourcepack"} class:volt-btn-secondary={discKind != "resourcepack"}>{shared.tr("discover.kind.resourcepack")}</button>
+                <button type="button" @click='setDiscKind("shader")' class="volt-btn volt-btn-sm" class:volt-btn-primary={discKind == "shader"} class:volt-btn-secondary={discKind != "shader"}>{shared.tr("discover.kind.shader")}</button>
+                <form @submit="runProfileDiscover" class="flex flex-1 items-center gap-2">
+                    <input class="volt-input flex-1" bind="discQuery" placeholder={shared.tr("packs.searchModrinth")} />
+                    <button type="submit" class="volt-btn volt-btn-primary volt-btn-md">{@html shared.iconSvg("search", "size-3.5")} {shared.tr("common.searchBtn")}</button>
+                </form>
+                <button type="button" class="volt-btn volt-btn-secondary volt-btn-md" @click="openFullDiscover">{shared.tr("discover.title")} &rarr;</button>
+            </div>
+
+            {#if discBusy}
+                <p class="py-6 text-center text-muted">{shared.tr("common.loading")}</p>
+            {:else if discHits.length() == 0}
+                <p class="py-6 text-center text-muted">{shared.tr("discover.empty")}</p>
+            {:else}
+                <div class="grid gap-2.5 md:grid-cols-2">
+                    {#for hit in discHits}
+                        <?nv var hitId = shared.strOf(hit, "id", "") ?>
+                        <?nv var hitInstalling = isDiscHitInstalling(hitId) ?>
+                        <?nv var hitRemoving = isDiscHitRemoving(hitId) ?>
+                        <?nv var hitInstalled = isDiscHitInstalled(hitId) ?>
+                        <div class="flex items-center gap-3 rounded-xl border border-line bg-surface-2 p-3">
+                            {#if shared.strOf(hit, "iconUrl", "") != ""}
+                                <img src={shared.strOf(hit, "iconUrl", "")} alt="" class="size-11 shrink-0 rounded-lg object-cover" />
+                            {:else}
+                                <div class="grid size-11 shrink-0 place-items-center rounded-lg bg-surface-3 font-bold text-subtle">{shared.initialOf(shared.strOf(hit, "name", "?"))}</div>
+                            {/if}
+                            <div class="min-w-0 flex-1">
+                                <button type="button" @click='openProject("modrinth", hit["id"])' class="block truncate text-left text-[14px] font-semibold hover:text-accent">{shared.strOf(hit, "name", "")}</button>
+                                <p class="truncate text-[12px] text-muted">{shared.strOf(hit, "summary", "")}</p>
+                            </div>
+                            {#if hitInstalling}
+                                <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" disabled={true}>
+                                    {@html shared.iconSvg("loader", "size-3 animate-spin")}
+                                    {shared.tr("common.installing")}
+                                </button>
+                            {:else if hitRemoving}
+                                <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" disabled={true}>
+                                    {@html shared.iconSvg("loader", "size-3 animate-spin")}
+                                    {shared.tr("common.removing")}
+                                </button>
+                            {:else if hitInstalled}
+                                <button type="button" class="volt-btn volt-btn-danger volt-btn-sm" @click='removeDiscHit(hit["id"])'>
+                                    {@html shared.iconSvg("trash", "size-3")}
+                                    {shared.tr("common.remove")}
+                                </button>
+                            {:else}
+                                <button type="button" class="volt-btn volt-btn-primary volt-btn-sm" @click='installDiscHit(hit["id"], hit["name"])'>
+                                    {@html shared.iconSvg("download", "size-3")}
+                                    {shared.tr("common.install")}
+                                </button>
+                            {/if}
+                        </div>
+                    {/for}
+                </div>
+            {/if}
+        </div>
+
+    {:else if tab == "mods" || tab == "resourcepacks" || tab == "shaderpacks" || tab == "datapacks"}
+        <div class="volt-card grid gap-4">
+            <div class="flex flex-wrap items-center gap-2">
+                {#if tab == "datapacks" && dataPackWorlds.length() > 0}
+                    <select class="volt-input w-48" @change="selectDpWorld($value)" value={selectedWorld}>
+                        {#for world in dataPackWorlds}
+                            <option value={shared.strOf(world, "folder", "")} selected={shared.strOf(world, "folder", "") == selectedWorld}>{shared.strOf(world, "folder", "")} ({shared.intOf(world, "datapacks", 0)})</option>
+                        {/for}
+                    </select>
+                {/if}
+                <input class="volt-input w-64" type="search" bind="contentSearch" placeholder={shared.tr("common.search")} />
+                <div class="ml-auto flex flex-wrap gap-1.5">
+                    <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click='contentAction("identify")'>{shared.tr("profile.identify")}</button>
+                    <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click='contentAction("check-updates")'>{shared.tr("profile.checkUpdates")}</button>
+                    <button type="button" class="volt-btn volt-btn-primary volt-btn-sm" @click='contentAction("update-all")'>{shared.tr("profile.updateAll")}</button>
+                    <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm" @click="toggleAllContent(true)">{shared.tr("profile.enableAll")}</button>
+                    <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm" @click="toggleAllContent(false)">{shared.tr("profile.disableAll")}</button>
+                    <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm" @click="loadTabData">{@html shared.iconSvg("refresh", "size-3.5")}</button>
+                </div>
+            </div>
+
+            <?nv var visibleItems = filteredContent() ?>
+            {#if visibleItems.length() == 0}
+                <p class="py-8 text-center text-muted">{shared.tr("profile.noItems")}</p>
+            {:else}
+                <div class="grid gap-1.5">
+                    {#for item in visibleItems}
+                        <?nv var isEnabled = shared.boolOf(item, "enabled", true) ?>
+                        <?nv var displayName = itemDisplayName(item) ?>
+                        <?nv var displayVersion = itemVersion(item) ?>
+                        <?nv var hasUpdate = itemHasUpdate(item) ?>
+                        <?nv var itemFileName = shared.strOf(item, "fileName", "") ?>
+                        <?nv var itemLogo = itemIconUrl(item) ?>
+                        <?nv var itemCtxItems = shared.ctxContentItemsJson(item, hasUpdate, itemUpdateVer(item)) ?>
+                        <div
+                            class="flex flex-wrap items-center gap-3 rounded-lg border border-line bg-surface-2 px-3.5 py-2.5"
+                            data-volt-ctx="content"
+                            data-volt-ctx-id={itemFileName}
+                            data-volt-ctx-title={displayName}
+                            data-volt-ctx-sub={itemFileName}
+                            data-volt-ctx-copy={itemFileName}
+                            data-volt-ctx-items={itemCtxItems}
+                        >
+                            <button
+                                type="button"
+                                @click='toggleContentItem(item["fileName"])'
+                                class="volt-btn volt-btn-sm"
+                                class:volt-btn-primary={isEnabled}
+                                class:volt-btn-secondary={isEnabled == false}
+                            >
+                                {shared.pickStr(isEnabled, shared.tr("common.enabled"), shared.tr("common.disabled"))}
+                            </button>
+                            <div class="grid size-9 shrink-0 place-items-center overflow-hidden rounded-lg border border-line bg-surface-3 text-subtle" class:opacity-50={isEnabled == false}>
+                                {#if itemLogo != ""}
+                                    <img src={itemLogo} alt="" loading="lazy" referrerpolicy="no-referrer" class="size-full object-cover" />
+                                {:else}
+                                    {@html shared.iconSvg(contentFallbackIcon(), "size-4")}
+                                {/if}
+                            </div>
+                            <div class="min-w-0 flex-1">
+                                <div class="truncate text-[14px] font-semibold" class:opacity-50={isEnabled == false}>{displayName}</div>
+                                <div class="truncate text-[12px] text-subtle">
+                                    {shared.strOf(item, "fileName", "")}
+                                    {#if displayVersion != ""}
+                                        &middot; v{displayVersion}
+                                    {/if}
+                                    {#if hasUpdate}
+                                        &middot; <span class="text-accent">&rarr; v{itemUpdateVer(item)}</span>
+                                    {/if}
+                                </div>
+                            </div>
+                            <div class="flex items-center gap-1.5">
+                                {#if hasUpdate}
+                                    <button type="button" class="volt-btn volt-btn-primary volt-btn-sm" @click='updateContentItem(item["fileName"])'>
+                                        {shared.tr("common.update")}
+                                    </button>
+                                {/if}
+                                <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm text-danger-text" @click='deleteContentItem(item["fileName"])' title={shared.tr("common.delete")}>
+                                    {@html shared.iconSvg("trash", "size-3.5")}
+                                </button>
+                            </div>
+                        </div>
+                    {/for}
+                </div>
+            {/if}
+        </div>
+
+    {:else if tab == "modpack"}
+        <div class="grid gap-4 lg:grid-cols-2">
+            <div class="volt-card grid gap-3">
+                <h3 class="text-[12.5px] font-bold tracking-[0.12em] text-muted uppercase">{shared.tr("profile.modpack.connected")}</h3>
+                {#if shared.boolOf(modpackStatus, "linked", false)}
+                    <div class="rounded-xl border border-line bg-surface-2 p-4">
+                        <div class="text-[16px] font-bold">{shared.strOf(modpackStatus, "name", "")}</div>
+                        <div class="mt-1 text-[13px] text-muted">
+                            {shared.providerName(shared.strOf(modpackStatus, "provider", ""))} &middot; {shared.strOf(modpackStatus, "versionNumber", shared.strOf(modpackStatus, "versionId", ""))}
+                            {#if shared.boolOf(modpackStatus, "updateAvailable", false)}
+                                &middot; <span class="font-semibold text-accent">Update: {shared.strOf(modpackStatus, "latestVersionNumber", "")}</span>
+                            {/if}
+                        </div>
+                    </div>
+                    <div class="flex flex-wrap gap-2">
+                        <button type="button" class="volt-btn volt-btn-primary volt-btn-md" @click="updateModpack">{shared.tr("profile.modpack.update")}</button>
+                        <button type="button" class="volt-btn volt-btn-danger volt-btn-md" @click="disconnectModpack">{shared.tr("profile.modpack.disconnect")}</button>
+                    </div>
+                {:else}
+                    <p class="text-[13.5px] text-muted">{shared.tr("profile.modpack.none")}</p>
+                {/if}
+            </div>
+
+            <div class="volt-card grid gap-3">
+                <h3 class="text-[12.5px] font-bold tracking-[0.12em] text-muted uppercase">{shared.tr("profile.modpack.export")}</h3>
+                <div class="flex items-center gap-2">
+                    <input class="volt-input flex-1" bind="exportVersion" placeholder="1.0.0" />
+                    <button type="button" class="volt-btn volt-btn-primary volt-btn-md" @click="exportMrpack">
+                        {@html shared.iconSvg("upload", "size-3.5")}
+                        .mrpack
+                    </button>
+                </div>
+            </div>
+        </div>
+
+    {:else if tab == "screenshots"}
+        <div class="volt-card grid gap-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="text-[12.5px] font-semibold text-muted">{profileShots.length()} {shared.tr("profile.tab.screenshots")}</span>
+                <div class="flex items-center gap-2">
+                    <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm" @click="loadTabData">
+                        {@html shared.iconSvg("refresh", "size-3.5")}
+                        {shared.tr("common.refresh")}
+                    </button>
+                    <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="openProfileShotsFolder">
+                        {@html shared.iconSvg("folder", "size-3.5")}
+                        {shared.tr("common.openFolder")}
+                    </button>
+                </div>
+            </div>
+            {#if profileShots.length() == 0}
+                <p class="py-10 text-center text-muted">{shared.tr("saves.screenshots.empty")}</p>
+            {:else}
+                <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+                    {#for shot in profileShots}
+                        <?nv var shotFile = shared.strOf(shot, "fileName", "") ?>
+                        <div class="group overflow-hidden rounded-xl border border-line bg-surface-2 transition-colors hover:border-[var(--accent-border)]">
+                            <button type="button" @click="openProfileShot(shotFile)" class="block w-full text-left">
+                                <div
+                                    class="volt-shot-frame relative aspect-video w-full bg-surface-3"
+                                    data-shot-profile={profileId}
+                                    data-shot-file={shotFile}
+                                    data-shot-mode="thumb"
+                                    data-shot-state="loading"
+                                >
+                                    <img class="volt-shot-img h-full w-full object-cover group-hover:scale-105" alt={shotFile} />
+                                    <div class="volt-shot-spinner absolute inset-0 flex items-center justify-center text-accent">
+                                        {@html shared.iconSvg("loader", "size-5 animate-spin")}
+                                    </div>
+                                    <div class="volt-shot-err absolute inset-0 flex-col items-center justify-center gap-1 text-[11.5px] text-subtle">
+                                        {@html shared.iconSvg("image", "size-5")}
+                                        <span>{shared.tr("common.error")}</span>
+                                    </div>
+                                </div>
+                            </button>
+                            <div class="flex items-center justify-between gap-2 px-3 py-2">
+                                <div class="min-w-0">
+                                    <div class="truncate text-[12px] font-semibold" title={shotFile}>{shotFile}</div>
+                                    <div class="text-[11px] text-subtle">{shared.formatShortDate(shared.strOf(shot, "takenAt", ""))} &middot; {shared.formatBytes(shared.intOf(shot, "sizeBytes", 0))}</div>
+                                </div>
+                                <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm shrink-0 text-danger-text" @click="deleteProfileShot(shotFile)" title={shared.tr("common.delete")}>
+                                    {@html shared.iconSvg("trash", "size-3.5")}
+                                </button>
+                            </div>
+                        </div>
+                    {/for}
+                </div>
+            {/if}
+        </div>
+
+    {:else if tab == "settings"}
+        <div class="grid max-w-[740px] gap-4">
+            <div class="volt-card grid gap-4">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <h3 class="flex items-center gap-2 text-[12.5px] font-bold tracking-[0.12em] text-muted uppercase">
+                        {@html shared.iconSvg("switch", "size-3.5 text-accent")}
+                        {shared.tr("profile.version.title")}
+                    </h3>
+                    <div class="flex items-center gap-1.5 text-[11.5px]">
+                        <span class="rounded bg-white/[0.08] px-2 py-0.5 font-semibold">{shared.strOf(profile, "minecraftVersion", "")}</span>
+                        <span class="rounded bg-accent-soft px-2 py-0.5 font-semibold text-accent">{shared.loaderName(shared.strOf(profile, "loader", "vanilla"))}</span>
+                    </div>
+                </div>
+
+                <div class="grid gap-1.5">
+                    <label class="text-[12px] font-semibold text-muted">{shared.tr("profiles.create.loader")}</label>
+                    <div class="grid grid-cols-5 gap-1.5">
+                        <button type="button" disabled={isVersionLocked()} @click='setEditLoader("vanilla")' class="volt-btn volt-btn-sm" class:volt-btn-primary={editLoader == "vanilla"} class:volt-btn-secondary={editLoader != "vanilla"}>Vanilla</button>
+                        <button type="button" disabled={isVersionLocked()} @click='setEditLoader("fabric")' class="volt-btn volt-btn-sm" class:volt-btn-primary={editLoader == "fabric"} class:volt-btn-secondary={editLoader != "fabric"}>Fabric</button>
+                        <button type="button" disabled={isVersionLocked()} @click='setEditLoader("forge")' class="volt-btn volt-btn-sm" class:volt-btn-primary={editLoader == "forge"} class:volt-btn-secondary={editLoader != "forge"}>Forge</button>
+                        <button type="button" disabled={isVersionLocked()} @click='setEditLoader("neoforge")' class="volt-btn volt-btn-sm" class:volt-btn-primary={editLoader == "neoforge"} class:volt-btn-secondary={editLoader != "neoforge"}>NeoForge</button>
+                        <button type="button" disabled={isVersionLocked()} @click='setEditLoader("quilt")' class="volt-btn volt-btn-sm" class:volt-btn-primary={editLoader == "quilt"} class:volt-btn-secondary={editLoader != "quilt"}>Quilt</button>
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-2 gap-3">
+                    <div class="grid gap-1">
+                        <div class="flex items-center justify-between">
+                            <label class="text-[12px] font-semibold text-muted">{shared.tr("profiles.create.version")}</label>
+                            <button type="button" class="text-[11px] text-accent hover:underline" disabled={isVersionLocked()} @click="toggleSnapshots">
+                                {shared.pickStr(includeSnapshots, "Releases only", shared.tr("profiles.create.snapshots"))}
+                            </button>
+                        </div>
+                        <select class="volt-input" disabled={isVersionLocked()} @change="onEditMcVersionChange($value)" value={editMcVersion}>
+                            {#if editMcVersion != "" && mcListContains(editMcVersion) == false}
+                                <option value={editMcVersion} selected={true}>{editMcVersion}</option>
+                            {/if}
+                            {#for version in mcVersions}
+                                <option value={shared.strOf(version, "id", "")} selected={shared.strOf(version, "id", "") == editMcVersion}>{shared.strOf(version, "id", "")}</option>
+                            {/for}
+                        </select>
+                    </div>
+
+                    <div class="grid gap-1">
+                        <label class="text-[12px] font-semibold text-muted">{shared.tr("profiles.create.loaderVersion")}</label>
+                        {#if editLoader == "vanilla"}
+                            <input class="volt-input opacity-50" value="Vanilla" disabled />
+                        {:else if loadingLoaderVersions}
+                            <input class="volt-input opacity-60" value={shared.tr("profile.version.loadingLoaders")} disabled />
+                        {:else}
+                            <select class="volt-input" disabled={isVersionLocked()} @change="onEditLoaderVersionChange($value)" value={editLoaderVersion}>
+                                <option value="" selected={editLoaderVersion == ""}>{shared.tr("profile.version.autoLoader")}</option>
+                                {#if editLoaderVersion != "" && loaderListContains(editLoaderVersion) == false}
+                                    <option value={editLoaderVersion} selected={true}>{editLoaderVersion}</option>
+                                {/if}
+                                {#for loaderVersion in loaderVersions}
+                                    <option value={shared.strOf(loaderVersion, "id", "")} selected={shared.strOf(loaderVersion, "id", "") == editLoaderVersion}>{shared.strOf(loaderVersion, "id", "")}</option>
+                                {/for}
+                            </select>
+                        {/if}
+                    </div>
+                </div>
+
+                {#if isRunning()}
+                    <div class="flex items-center gap-2 rounded-xl border border-warning/35 bg-warning-soft/30 px-3 py-2 text-[12.5px] text-warning">
+                        {@html shared.iconSvg("alert-triangle", "size-4 shrink-0")}
+                        <span>{shared.tr("profile.version.runningLock")}</span>
+                    </div>
+                {:else if loaderMissingForMc()}
+                    <div class="flex items-center gap-2 rounded-xl border border-danger/40 bg-danger-soft px-3 py-2 text-[12.5px] text-danger-text">
+                        {@html shared.iconSvg("alert-triangle", "size-4 shrink-0")}
+                        <span>{shared.tr("profile.version.noLoaderBuilds")}</span>
+                    </div>
+                {:else if editLoader == "vanilla" && shared.strOf(profile, "loader", "vanilla") != "vanilla"}
+                    <div class="flex items-center gap-2 rounded-xl border border-warning/35 bg-warning-soft/30 px-3 py-2 text-[12.5px] text-warning">
+                        {@html shared.iconSvg("alert-triangle", "size-4 shrink-0")}
+                        <span>{shared.tr("profile.version.vanillaWarn")}</span>
+                    </div>
+                {/if}
+
+                <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+                    <p class="min-w-0 flex-1 text-[12px] text-subtle">{shared.tr("profile.version.hint")}</p>
+                    <button
+                        type="button"
+                        class="volt-btn volt-btn-primary volt-btn-md shrink-0"
+                        disabled={canApplyVersionSwitch() == false}
+                        @click="applyVersionSwitch"
+                    >
+                        {@html shared.iconSvg("switch", "size-3.5")}
+                        {shared.pickStr(isSwitching(), shared.tr("profile.version.switching"), shared.tr("profile.version.apply"))}
+                    </button>
+                </div>
+            </div>
+
+            <div class="volt-card grid gap-4">
+                <h3 class="text-[12.5px] font-bold tracking-[0.12em] text-muted uppercase">{shared.tr("profile.tab.settings")}</h3>
+                <form @submit="saveProfileSettings" class="grid gap-3.5">
+                    <div class="grid grid-cols-2 gap-3">
+                        <div class="grid gap-1">
+                            <label class="text-[12px] font-semibold text-muted">{shared.tr("profiles.create.name")}</label>
+                            <input class="volt-input" bind="editName" />
+                        </div>
+                        <div class="grid gap-1">
+                            <label class="text-[12px] font-semibold text-muted">{shared.tr("profiles.create.group")}</label>
+                            <input class="volt-input" bind="editGroup" />
+                        </div>
+                    </div>
+                    <div class="grid grid-cols-2 gap-3">
+                        <div class="grid gap-1">
+                            <label class="text-[12px] font-semibold text-muted">{shared.tr("profiles.create.memory")}</label>
+                            <input class="volt-input" type="number" bind="editMemoryMb" min="512" max="65536" step="256" />
+                        </div>
+                        <div class="grid gap-1">
+                            <label class="text-[12px] font-semibold text-muted">{shared.tr("profile.settings.javaPath")}</label>
+                            <input class="volt-input" bind="editJavaPath" placeholder={shared.tr("common.default")} />
+                        </div>
+                    </div>
+                    <div class="grid gap-1">
+                        <label class="text-[12px] font-semibold text-muted">{shared.tr("profile.settings.jvmArgs")}</label>
+                        <input class="volt-input font-mono text-[12.5px]" bind="editJvmArgs" placeholder="-XX:+UseG1GC" />
+                    </div>
+                    <div class="flex items-center justify-between pt-2">
+                        <button type="button" class="volt-btn volt-btn-danger volt-btn-md" @click={confirmDelete = true}>
+                            {@html shared.iconSvg("trash", "size-3.5")}
+                            {shared.tr("profile.delete")}
+                        </button>
+                        <button type="submit" class="volt-btn volt-btn-launch volt-btn-md">
+                            {@html shared.iconSvg("check", "size-3.5")}
+                            {shared.tr("common.save")}
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    {/if}
+
+    {#if shotLightboxName != ""}
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-6 backdrop-blur-md">
+            <div class="volt-modal-box grid max-h-[92vh] w-full max-w-[1100px] gap-3 rounded-2xl border border-line-strong bg-surface-strong p-4 shadow-pop">
+                <div class="flex items-center justify-between gap-3">
+                    <div class="min-w-0">
+                        <div class="truncate text-[14px] font-bold">{shotLightboxName}</div>
+                        <div class="text-[11.5px] text-subtle">{profileLightboxMeta()}</div>
+                    </div>
+                    <div class="flex items-center gap-1.5">
+                        {#if profileShots.length() > 1}
+                            <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="prevProfileShot">&larr;</button>
+                            <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="nextProfileShot">&rarr;</button>
+                        {/if}
+                        <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm text-danger-text" @click="deleteProfileShot(shotLightboxName)" title={shared.tr("common.delete")}>{@html shared.iconSvg("trash", "size-4")}</button>
+                        <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm" @click="closeProfileLightbox" title={shared.tr("common.close")}>{@html shared.iconSvg("x", "size-4")}</button>
+                    </div>
+                </div>
+                <div
+                    class="volt-shot-frame relative flex min-h-[280px] max-h-[76vh] w-full items-center justify-center rounded-xl bg-black/40"
+                    data-shot-profile={profileId}
+                    data-shot-file={shotLightboxName}
+                    data-shot-mode="full"
+                    data-shot-state="loading"
+                >
+                    <img class="volt-shot-img max-h-[76vh] max-w-full rounded-lg object-contain" alt={shotLightboxName} />
+                    <div class="volt-shot-spinner absolute inset-0 flex items-center justify-center text-accent">
+                        {@html shared.iconSvg("loader", "size-7 animate-spin")}
+                    </div>
+                    <div class="volt-shot-err absolute inset-0 flex-col items-center justify-center gap-2 text-[13px] text-danger-text">
+                        {@html shared.iconSvg("alert-triangle", "size-6")}
+                        <span>{shared.tr("common.screenshotLoadFailed")}</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+    {/if}
+
+    {#if confirmDelete}
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-md">
+            <div class="volt-modal-box grid w-full max-w-[420px] gap-4 rounded-2xl border border-line-strong bg-surface-strong p-6 shadow-pop">
+                <h3 class="text-[16px] font-bold">{shared.tr("profile.delete")}</h3>
+                <p class="text-[13.5px] text-muted">{shared.tr("profile.deleteConfirm")}</p>
+                <div class="flex justify-end gap-2">
+                    <button type="button" class="volt-btn volt-btn-ghost volt-btn-md" @click={confirmDelete = false}>{shared.tr("common.cancel")}</button>
+                    <button type="button" class="volt-btn volt-btn-danger volt-btn-md" @click="deleteThisProfile">{shared.tr("common.delete")}</button>
+                </div>
+            </div>
+        </div>
+    {/if}
+</div>

@@ -1,0 +1,82 @@
+# Continuous integration: typecheck, Pureline 2.0 audit, native build, CSS build, and smoke tests
+# on every pull request and manual dispatch.
+
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - master
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NOVUS_VERSION: v0.1.0-pre.alpha.11
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check-and-smoke:
+    name: Check, Pureline & Smoke (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Novus toolchain
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/novus-bin
+          key: novus-lsp-${{ env.NOVUS_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install novusc and novus-lsp
+        env:
+          NOVUS_BIN_DIR: ${{ runner.temp }}/novus-bin
+        run: |
+          bash scripts/install-novus.sh --with-lsp
+          echo "$NOVUS_BIN_DIR" >> "$GITHUB_PATH"
+
+      - name: Cache Novus dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.novus/deps
+          key: novus-deps-${{ hashFiles('project.nv') }}
+
+      - name: Fetch Novus dependencies
+        run: novusc deps
+
+      - name: Typecheck
+        run: novusc check --offline
+
+      - name: Pureline 2.0 audit
+        run: python3 scripts/pureline-check.py
+
+      - name: Build native executable
+        run: novusc build --offline -o volt-launcher
+
+      - name: Build Tailwind CSS
+        run: ./volt-launcher --build-css
+
+      - name: Run selftest and API smoke checks
+        run: |
+          VERSION="$(python3 scripts/set-version.py --get)"
+          python3 scripts/smoke.py --binary ./volt-launcher --expect-version "$VERSION"
+
+      - name: Run unit and integration test suites
+        run: |
+          bash tests/system/run.sh
+          bash tests/logo/run.sh
+          bash tests/providers/run.sh
+          bash tests/launch/quickplay-test.sh ./volt-launcher
+          bash tests/profilemgmt/profile-test.sh ./volt-launcher
+          bash tests/synced/run.sh ./volt-launcher
+          bash tests/syncpacks/run.sh
+          bash tests/imports/run.sh

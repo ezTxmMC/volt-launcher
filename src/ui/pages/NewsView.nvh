@@ -1,0 +1,788 @@
+<?nv
+import src/ui/shared
+// News view: VoltLauncher release announcements (`news/*.md`), ALL official
+// Minecraft: Java Edition releases, and ALL Java Edition snapshots with
+// bidirectional sliding-window lazy loading & unloading (max 54 cards in DOM)
+// plus version search and scroll-to-top reset.
+
+var NEWS_PAGE_SIZE = 18
+var NEWS_WINDOW_MAX = 54
+
+ref string tab = "volt"
+ref array voltItems = []
+ref bool voltLoading = false
+
+// Releases sliding-window state
+ref array mcItems = []
+ref integer mcOffset = 0
+ref integer mcTotal = 0
+ref bool mcHasMore = false
+ref bool mcLoading = false
+ref string mcError = ""
+ref string mcSearch = ""
+
+// Snapshots sliding-window state
+ref array snapItems = []
+ref integer snapOffset = 0
+ref integer snapTotal = 0
+ref bool snapHasMore = false
+ref bool snapLoading = false
+ref string snapError = ""
+ref string snapSearch = ""
+
+ref integer windowSeq = 0
+var pendingMeta = {}
+
+// Detail article reader state
+ref string openKind = ""
+ref map<string, object> activeArticle = {}
+ref bool detailLoading = false
+ref string detailError = ""
+
+method mount() {
+    loadVolt(false)
+    fetchMcPage("minecraft", "reset", 0, NEWS_PAGE_SIZE, false)
+    fetchMcPage("snapshots", "reset", 0, NEWS_PAGE_SIZE, false)
+}
+
+method onBridge(string event, object data) {
+    if (event == "volt:newsWindow") {
+        handleWindowEvent(data)
+        return
+    }
+    if (event != "volt:async") {
+        return
+    }
+    var tag = shared.strOf(data, "tag", "")
+    handleAsyncResult(tag, shared.asyncTakeResult(tag))
+}
+
+method handleWindowEvent(object data) {
+    if (openKind != "" || (tab != "minecraft" && tab != "snapshots")) {
+        return
+    }
+    var action = shared.strOf(data, "action", "")
+    var evtTab = shared.strOf(data, "tab", tab)
+    if (evtTab != "" && evtTab != tab) {
+        return
+    }
+    if (action == "down") {
+        loadNextPage()
+        return
+    }
+    if (action == "up") {
+        loadPrevPage()
+        return
+    }
+    if (action == "top") {
+        resetWindowToTop()
+    }
+}
+
+method handleAsyncResult(string tag, map<string, object> response) {
+    if (tag == "news:volt") {
+        handleVoltResult(response)
+        return
+    }
+    if (tag == "news:mc") {
+        handleFeedPageResult("minecraft", response)
+        return
+    }
+    if (tag == "news:snaps") {
+        handleFeedPageResult("snapshots", response)
+        return
+    }
+    if (tag == "news:mcDetail") {
+        handleDetailResult(response)
+    }
+}
+
+method handleVoltResult(map<string, object> response) {
+    voltLoading = false
+    if (shared.boolOf(response, "ok", false) && typeOf(response["body"]) == "map") {
+        voltItems = shared.arrOf(response["body"], "items")
+    }
+}
+
+method sliceItems(array source, integer startIdx, integer endIdx): array {
+    var out = []
+    var idx = startIdx
+    while (idx < endIdx && idx < source.length()) {
+        out.append(source[idx])
+        idx = idx + 1
+    }
+    return out
+}
+
+method concatItems(array first, array second): array {
+    var out = []
+    for (entry in first) {
+        out.append(entry)
+    }
+    for (entry in second) {
+        out.append(entry)
+    }
+    return out
+}
+
+method feedTagFor(string kind): string {
+    if (kind == "snapshots") {
+        return "news:snaps"
+    }
+    return "news:mc"
+}
+
+method feedSearchFor(string kind): string {
+    if (kind == "snapshots") {
+        return snapSearch.trim()
+    }
+    return mcSearch.trim()
+}
+
+method setFeedLoading(string kind, bool busy, string errText) {
+    if (kind == "snapshots") {
+        snapLoading = busy
+        snapError = errText
+        return
+    }
+    mcLoading = busy
+    mcError = errText
+}
+
+method applyFeedWindow(string kind, array items, integer offset, integer total) {
+    var hasMore = (offset + items.length()) < total
+    if (kind == "snapshots") {
+        snapItems = items
+        snapOffset = offset
+        snapTotal = total
+        snapHasMore = hasMore
+        snapLoading = false
+        snapError = ""
+        windowSeq = windowSeq + 1
+        return
+    }
+    mcItems = items
+    mcOffset = offset
+    mcTotal = total
+    mcHasMore = hasMore
+    mcLoading = false
+    mcError = ""
+    windowSeq = windowSeq + 1
+}
+
+method mergeWindowDown(array existing, integer curOffset, array incoming): map<string, object> {
+    var combined = concatItems(existing, incoming)
+    var nextOffset = curOffset
+    if (combined.length() > NEWS_WINDOW_MAX) {
+        var dropCount = combined.length() - NEWS_WINDOW_MAX
+        combined = sliceItems(combined, dropCount, combined.length())
+        nextOffset = curOffset + dropCount
+    }
+    return {"items": combined, "offset": nextOffset}
+}
+
+method mergeWindowUp(array existing, integer reqOffset, array incoming): map<string, object> {
+    var combined = concatItems(incoming, existing)
+    if (combined.length() > NEWS_WINDOW_MAX) {
+        combined = sliceItems(combined, 0, NEWS_WINDOW_MAX)
+    }
+    return {"items": combined, "offset": reqOffset}
+}
+
+method handleFeedPageResult(string kind, map<string, object> response) {
+    var tag = feedTagFor(kind)
+    var meta = shared.mapOf(pendingMeta, tag)
+    var mode = shared.strOf(meta, "mode", "reset")
+    var reqOffset = shared.intOf(meta, "reqOffset", 0)
+    if (shared.boolOf(response, "ok", false) == false || typeOf(response["body"]) != "map") {
+        setFeedLoading(kind, false, shared.strOf(response, "error", shared.tr("news.loadDetailFailed")))
+        return
+    }
+    var body = response["body"]
+    var pageItems = shared.arrOf(body, "items")
+    var total = shared.intOf(body, "total", pageItems.length())
+    var curItems = mcItems
+    var curOffset = mcOffset
+    if (kind == "snapshots") {
+        curItems = snapItems
+        curOffset = snapOffset
+    }
+    if (mode == "down") {
+        var merged = mergeWindowDown(curItems, curOffset, pageItems)
+        applyFeedWindow(kind, merged["items"], merged["offset"], total)
+        return
+    }
+    if (mode == "up") {
+        var mergedUp = mergeWindowUp(curItems, reqOffset, pageItems)
+        applyFeedWindow(kind, mergedUp["items"], mergedUp["offset"], total)
+        return
+    }
+    applyFeedWindow(kind, pageItems, 0, total)
+}
+
+method handleDetailResult(map<string, object> response) {
+    detailLoading = false
+    if (shared.boolOf(response, "ok", false) && typeOf(response["body"]) == "map") {
+        activeArticle = response["body"]
+        detailError = ""
+        return
+    }
+    detailError = shared.strOf(response, "error", shared.tr("news.loadDetailFailed"))
+}
+
+method loadVolt(bool force) {
+    voltLoading = true
+    var query = {}
+    if (force) {
+        query["force"] = "1"
+    }
+    shared.asyncGetQ("news:volt", "/api/news/volt", query)
+}
+
+method fetchMcPage(string kind, string mode, integer offset, integer limit, bool force) {
+    var tag = feedTagFor(kind)
+    pendingMeta[tag] = {"mode": mode, "reqOffset": offset}
+    setFeedLoading(kind, true, "")
+    var apiType = "release"
+    if (kind == "snapshots") {
+        apiType = "snapshot"
+    }
+    var query = {
+        "type": apiType,
+        "offset": "" + offset,
+        "limit": "" + limit
+    }
+    var needle = feedSearchFor(kind)
+    if (needle != "") {
+        query["q"] = needle
+    }
+    if (force) {
+        query["force"] = "1"
+    }
+    shared.asyncGetQ(tag, "/api/news/minecraft", query)
+}
+
+method loadNextPage() {
+    if (activeMcLoading() || activeHasMore() == false) {
+        return
+    }
+    var nextOffset = activeOffset() + activeMcList().length()
+    fetchMcPage(tab, "down", nextOffset, NEWS_PAGE_SIZE, false)
+}
+
+method loadPrevPage() {
+    if (activeMcLoading() || activeOffset() <= 0) {
+        return
+    }
+    var curOffset = activeOffset()
+    var prevOffset = curOffset - NEWS_PAGE_SIZE
+    if (prevOffset < 0) {
+        prevOffset = 0
+    }
+    var reqLimit = curOffset - prevOffset
+    fetchMcPage(tab, "up", prevOffset, reqLimit, false)
+}
+
+method resetWindowToTop() {
+    if (tab != "minecraft" && tab != "snapshots") {
+        return
+    }
+    fetchMcPage(tab, "reset", 0, NEWS_PAGE_SIZE, false)
+}
+
+method unloadInactiveFeed(string prevTab) {
+    if (prevTab == "minecraft" && (mcOffset > 0 || mcItems.length() > NEWS_PAGE_SIZE)) {
+        mcItems = []
+        mcOffset = 0
+        mcHasMore = mcTotal > 0
+        return
+    }
+    if (prevTab == "snapshots" && (snapOffset > 0 || snapItems.length() > NEWS_PAGE_SIZE)) {
+        snapItems = []
+        snapOffset = 0
+        snapHasMore = snapTotal > 0
+    }
+}
+
+method setTab(string nextTab) {
+    var prevTab = tab
+    tab = nextTab
+    closeArticle()
+    if (prevTab != nextTab) {
+        unloadInactiveFeed(prevTab)
+    }
+    if (nextTab == "minecraft" && mcItems.length() == 0 && mcLoading == false) {
+        fetchMcPage("minecraft", "reset", 0, NEWS_PAGE_SIZE, false)
+        return
+    }
+    if (nextTab == "snapshots" && snapItems.length() == 0 && snapLoading == false) {
+        fetchMcPage("snapshots", "reset", 0, NEWS_PAGE_SIZE, false)
+    }
+}
+
+method applySearch() {
+    if (tab != "minecraft" && tab != "snapshots") {
+        return
+    }
+    fetchMcPage(tab, "reset", 0, NEWS_PAGE_SIZE, false)
+}
+
+method clearSearch() {
+    if (tab == "snapshots") {
+        snapSearch = ""
+    }
+    if (tab == "minecraft") {
+        mcSearch = ""
+    }
+    applySearch()
+}
+
+method refreshCurrent() {
+    if (tab == "volt") {
+        loadVolt(true)
+        return
+    }
+    fetchMcPage(tab, "reset", 0, NEWS_PAGE_SIZE, true)
+}
+
+method openVoltArticle(string articleId) {
+    for (item in voltItems) {
+        if (shared.strOf(item, "id", "") == articleId) {
+            openKind = "volt"
+            activeArticle = item
+            detailLoading = false
+            detailError = ""
+            return
+        }
+    }
+}
+
+method openMcArticle(string kindLabel, string contentPath, string title, string version, string date, string imageUrl) {
+    openKind = kindLabel
+    detailLoading = true
+    detailError = ""
+    activeArticle = {
+        "title": title,
+        "version": version,
+        "date": date,
+        "imageUrl": imageUrl,
+        "bodyHtml": ""
+    }
+    shared.asyncGetQ("news:mcDetail", "/api/news/minecraft/detail", {"path": contentPath})
+}
+
+method closeArticle() {
+    openKind = ""
+    activeArticle = {}
+    detailLoading = false
+    detailError = ""
+}
+
+method activeMcList(): array {
+    if (tab == "snapshots") {
+        return snapItems
+    }
+    return mcItems
+}
+
+method activeOffset(): integer {
+    if (tab == "snapshots") {
+        return snapOffset
+    }
+    return mcOffset
+}
+
+method activeTotal(): integer {
+    if (tab == "snapshots") {
+        return snapTotal
+    }
+    return mcTotal
+}
+
+method activeHasMore(): bool {
+    if (tab == "snapshots") {
+        return snapHasMore
+    }
+    return mcHasMore
+}
+
+method activeMcLoading(): bool {
+    if (tab == "snapshots") {
+        return snapLoading
+    }
+    return mcLoading
+}
+
+method activeMcError(): string {
+    if (tab == "snapshots") {
+        return snapError
+    }
+    return mcError
+}
+
+method activeSearchText(): string {
+    if (tab == "snapshots") {
+        return snapSearch
+    }
+    return mcSearch
+}
+
+method rangeStartNum(): integer {
+    if (activeMcList().length() == 0) {
+        return 0
+    }
+    return activeOffset() + 1
+}
+
+method rangeEndNum(): integer {
+    return activeOffset() + activeMcList().length()
+}
+
+method articleField(string key): string {
+    return shared.strOf(activeArticle, key, "")
+}
+
+method formattedArticleDate(): string {
+    return shared.formatShortDate(shared.strOf(activeArticle, "date", ""))
+}
+
+method boolAttr(bool flag): string {
+    return shared.pickStr(flag, "true", "false")
+}
+?>
+<div class="volt-page grid gap-5 p-6">
+    {#if openKind != ""}
+        <div id="volt-news-article" class="grid gap-5">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+                <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="closeArticle">
+                    {@html shared.iconSvg("arrow-left", "size-3.5")}
+                    {shared.tr("news.back")}
+                </button>
+                <div class="flex items-center gap-2 text-[12px] text-subtle">
+                    {#if openKind == "volt"}
+                        <span class="rounded-md border border-accent-line bg-accent-soft px-2 py-0.5 font-semibold text-accent">VoltLauncher</span>
+                    {:else if openKind == "snapshots"}
+                        <span class="rounded-md border border-warning/30 bg-warning-soft px-2 py-0.5 font-semibold text-warning">Java Edition Snapshot</span>
+                    {:else}
+                        <span class="rounded-md border border-success/30 bg-success-soft px-2 py-0.5 font-semibold text-success">Minecraft: Java Edition</span>
+                    {/if}
+                    {#if articleField("version") != ""}
+                        <span class="rounded-md border border-line bg-surface-3 px-2 py-0.5 font-semibold text-fg">{articleField("version")}</span>
+                    {/if}
+                    {#if articleField("date") != ""}
+                        <span>{formattedArticleDate()}</span>
+                    {/if}
+                </div>
+            </div>
+
+            <article class="volt-card grid gap-5 overflow-hidden">
+                <?nv var heroImage = articleField("imageUrl") ?>
+                {#if heroImage != ""}
+                    <div class="relative -mx-[18px] -mt-[18px] h-[240px] overflow-hidden border-b border-line bg-black/40">
+                        <img src={heroImage} alt={articleField("title")} class="h-full w-full object-cover" />
+                        <div class="absolute inset-0 bg-gradient-to-t from-bg via-bg/40 to-transparent"></div>
+                        <div class="absolute right-6 bottom-5 left-6 flex flex-wrap items-end justify-between gap-3">
+                            <div class="grid gap-1">
+                                {#if articleField("version") != ""}
+                                    {#if openKind == "snapshots"}
+                                        <span class="w-fit rounded-md border border-warning/40 bg-surface-strong/90 px-2.5 py-0.5 text-[12px] font-bold text-warning backdrop-blur-sm">
+                                            Snapshot {articleField("version")}
+                                        </span>
+                                    {:else}
+                                        <span class="w-fit rounded-md border border-accent-line bg-surface-strong/90 px-2.5 py-0.5 text-[12px] font-bold text-accent backdrop-blur-sm">
+                                            Java Edition {articleField("version")}
+                                        </span>
+                                    {/if}
+                                {/if}
+                                <h1 class="text-[24px] leading-tight font-bold text-white drop-shadow">{articleField("title")}</h1>
+                            </div>
+                        </div>
+                    </div>
+                {:else}
+                    <div class="grid gap-2 border-b border-line pb-4">
+                        <div class="flex flex-wrap items-center gap-2">
+                            {#if articleField("version") != ""}
+                                <span class="rounded-md border border-accent-line bg-accent-soft px-2.5 py-0.5 text-[12px] font-bold text-accent">v{articleField("version")}</span>
+                            {/if}
+                            {#if articleField("tag") != ""}
+                                <span class="rounded-md bg-surface-3 px-2 py-0.5 text-[11.5px] font-semibold text-muted">{articleField("tag")}</span>
+                            {/if}
+                            {#if articleField("date") != ""}
+                                <span class="text-[12.5px] text-subtle">{formattedArticleDate()}</span>
+                            {/if}
+                        </div>
+                        <h1 class="text-[22px] leading-tight font-bold">{articleField("title")}</h1>
+                        {#if articleField("summary") != ""}
+                            <p class="text-[14px] text-muted">{articleField("summary")}</p>
+                        {/if}
+                    </div>
+                {/if}
+
+                {#if detailLoading}
+                    <div class="flex items-center justify-center gap-2.5 py-14 text-[13.5px] text-muted">
+                        {@html shared.iconSvg("loader", "size-5 animate-spin text-accent")}
+                        <span>{shared.tr("news.loadingDetail")}</span>
+                    </div>
+                {:else if detailError != ""}
+                    <div class="rounded-xl border border-danger/30 bg-danger-soft px-4 py-3 text-[13.5px] text-danger-text">
+                        {detailError}
+                    </div>
+                {:else}
+                    <div class="markdown max-w-[820px]">
+                        {@html shared.strOf(activeArticle, "bodyHtml", "")}
+                    </div>
+                {/if}
+            </article>
+        </div>
+    {:else}
+        <div class="flex flex-wrap items-center justify-between gap-4">
+            <div>
+                <h1 class="text-[20px] font-bold">{shared.tr("news.title")}</h1>
+                <p class="mt-0.5 text-[13.5px] text-muted">{shared.tr("news.subtitle")}</p>
+            </div>
+            <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="refreshCurrent">
+                {@html shared.iconSvg("refresh", "size-3.5")}
+                {shared.tr("news.refresh")}
+            </button>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="flex w-fit flex-wrap items-center gap-1.5 rounded-xl border border-line bg-surface-2 p-1.5">
+                <button
+                    type="button"
+                    @click='setTab("volt")'
+                    class="volt-btn volt-btn-sm"
+                    class:volt-btn-primary={tab == "volt"}
+                    class:volt-btn-ghost={tab != "volt"}
+                >
+                    {@html shared.iconSvg("sparkles", "size-3.5")}
+                    <span>{shared.tr("news.tab.volt")}</span>
+                    {#if voltItems.length() > 0}
+                        <span class="rounded-full bg-white/15 px-1.5 py-0.5 text-[10.5px] leading-none font-bold">{voltItems.length()}</span>
+                    {/if}
+                </button>
+                <button
+                    type="button"
+                    @click='setTab("minecraft")'
+                    class="volt-btn volt-btn-sm"
+                    class:volt-btn-primary={tab == "minecraft"}
+                    class:volt-btn-ghost={tab != "minecraft"}
+                >
+                    {@html shared.iconSvg("boxes", "size-3.5")}
+                    <span>{shared.tr("news.tab.minecraft")}</span>
+                    {#if mcTotal > 0}
+                        <span class="rounded-full bg-white/15 px-1.5 py-0.5 text-[10.5px] leading-none font-bold">{mcTotal}</span>
+                    {/if}
+                </button>
+                <button
+                    type="button"
+                    @click='setTab("snapshots")'
+                    class="volt-btn volt-btn-sm"
+                    class:volt-btn-primary={tab == "snapshots"}
+                    class:volt-btn-ghost={tab != "snapshots"}
+                >
+                    {@html shared.iconSvg("activity", "size-3.5")}
+                    <span>{shared.tr("news.tab.snapshots")}</span>
+                    {#if snapTotal > 0}
+                        <span class="rounded-full bg-white/15 px-1.5 py-0.5 text-[10.5px] leading-none font-bold">{snapTotal}</span>
+                    {/if}
+                </button>
+            </div>
+
+            {#if tab == "minecraft" || tab == "snapshots"}
+                <form @submit="applySearch" class="flex min-w-[240px] flex-1 items-center justify-end gap-2 sm:max-w-[380px]">
+                    <div class="relative min-w-0 flex-1">
+                        <span class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-subtle">{@html shared.iconSvg("search", "size-3.5")}</span>
+                        {#if tab == "snapshots"}
+                            <input class="volt-input pl-8 text-[12.5px]" bind="snapSearch" placeholder={shared.tr("news.searchPlaceholder")} />
+                        {:else}
+                            <input class="volt-input pl-8 text-[12.5px]" bind="mcSearch" placeholder={shared.tr("news.searchPlaceholder")} />
+                        {/if}
+                    </div>
+                    {#if activeSearchText().trim() != ""}
+                        <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm shrink-0" @click="clearSearch" aria-label={shared.tr("common.close")}>
+                            {@html shared.iconSvg("x", "size-3.5")}
+                        </button>
+                    {/if}
+                    <button type="submit" class="volt-btn volt-btn-secondary volt-btn-sm shrink-0">{shared.tr("common.search")}</button>
+                </form>
+            {/if}
+        </div>
+
+        {#if tab == "volt"}
+            {#if voltLoading && voltItems.length() == 0}
+                <div class="volt-card flex items-center justify-center gap-2.5 py-16 text-[13.5px] text-muted">
+                    {@html shared.iconSvg("loader", "size-5 animate-spin text-accent")}
+                    <span>{shared.tr("news.loading")}</span>
+                </div>
+            {:else if voltItems.length() == 0}
+                <div class="volt-card flex flex-col items-center gap-3 py-16 text-center">
+                    <div class="grid size-12 place-items-center rounded-xl bg-accent-soft text-accent">
+                        {@html shared.iconSvg("newspaper", "size-6")}
+                    </div>
+                    <h3 class="text-[16px] font-bold">{shared.tr("news.voltEmpty")}</h3>
+                    <p class="max-w-md text-[13.5px] text-muted">{shared.tr("news.voltEmptyHint")}</p>
+                </div>
+            {:else}
+                <div class="volt-stagger grid gap-4">
+                    {#for item in voltItems}
+                        <?nv var voltVersion = shared.strOf(item, "version", "") ?>
+                        <?nv var voltTag = shared.strOf(item, "tag", "") ?>
+                        <?nv var voltDate = shared.formatShortDate(shared.strOf(item, "date", "")) ?>
+                        <button
+                            type="button"
+                            @click='openVoltArticle(item["id"])'
+                            class="volt-card volt-card-lift group grid gap-3 text-left"
+                        >
+                            <div class="flex flex-wrap items-center justify-between gap-2">
+                                <div class="flex flex-wrap items-center gap-2">
+                                    {#if voltVersion != ""}
+                                        <span class="rounded-md border border-accent-line bg-accent-soft px-2.5 py-0.5 text-[12px] font-bold text-accent">v{voltVersion}</span>
+                                    {/if}
+                                    {#if voltTag != ""}
+                                        <span class="rounded-md bg-surface-3 px-2 py-0.5 text-[11.5px] font-semibold text-muted">{voltTag}</span>
+                                    {/if}
+                                </div>
+                                {#if voltDate != ""}
+                                    <span class="text-[12px] text-subtle">{voltDate}</span>
+                                {/if}
+                            </div>
+                            <div class="grid gap-1.5">
+                                <h2 class="text-[17px] font-bold text-fg transition-colors group-hover:text-accent">{shared.strOf(item, "title", "")}</h2>
+                                {#if shared.strOf(item, "summary", "") != ""}
+                                    <p class="text-[13.5px] leading-relaxed text-muted">{shared.strOf(item, "summary", "")}</p>
+                                {/if}
+                            </div>
+                            <div class="flex items-center justify-between pt-1 text-[12.5px] font-semibold text-accent">
+                                <span>{shared.tr("news.readMore")} &rarr;</span>
+                                <span class="font-mono text-[11px] font-normal text-subtle">news/{shared.strOf(item, "fileName", "")}</span>
+                            </div>
+                        </button>
+                    {/for}
+                </div>
+            {/if}
+        {:else}
+            <?nv
+            var articles = activeMcList()
+            var isBusy = activeMcLoading()
+            var errorText = activeMcError()
+            var curOffset = activeOffset()
+            var curTotal = activeTotal()
+            var hasMore = activeHasMore()
+            ?>
+            <div
+                id="volt-news-feed"
+                class="grid gap-4"
+                data-news-tab={tab}
+                data-news-offset={curOffset}
+                data-news-has-more={boolAttr(hasMore)}
+                data-news-busy={boolAttr(isBusy)}
+                data-news-seq={windowSeq}
+            >
+                {#if curTotal > 0}
+                    <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-surface-2 px-3.5 py-2 text-[12px] text-muted">
+                        <span>
+                            {shared.tr("news.showingRange")} <strong class="text-fg">{rangeStartNum()}&ndash;{rangeEndNum()}</strong> {shared.tr("news.ofTotal")} <strong class="text-fg">{curTotal}</strong>
+                            {#if curOffset > 0}
+                                &middot; <span class="text-accent">{curOffset} {shared.tr("news.unloadedAbove")}</span>
+                            {/if}
+                        </span>
+                        {#if curOffset > 0}
+                            <div class="flex items-center gap-2">
+                                <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" data-news-capture="true" disabled={isBusy} @click="loadPrevPage">
+                                    {@html shared.iconSvg("arrow-up", "size-3.5")}
+                                    <span>{shared.tr("news.loadPrev")}</span>
+                                </button>
+                                <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm" disabled={isBusy} @click="resetWindowToTop">
+                                    {shared.tr("news.unloadOlder")}
+                                </button>
+                            </div>
+                        {/if}
+                    </div>
+                {/if}
+
+                {#if isBusy && articles.length() == 0}
+                    <div class="volt-card flex items-center justify-center gap-2.5 py-16 text-[13.5px] text-muted">
+                        {@html shared.iconSvg("loader", "size-5 animate-spin text-accent")}
+                        <span>{shared.tr("news.loading")}</span>
+                    </div>
+                {:else if errorText != "" && articles.length() == 0}
+                    <div class="volt-card flex flex-col items-center gap-3 py-14 text-center">
+                        <p class="text-[13.5px] text-danger-text">{errorText}</p>
+                        <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="refreshCurrent">{shared.tr("news.refresh")}</button>
+                    </div>
+                {:else if articles.length() == 0}
+                    <div class="volt-card flex flex-col items-center gap-3 py-14 text-center text-[13.5px] text-muted">
+                        <p>{shared.tr("news.noMatches")}</p>
+                        {#if activeSearchText().trim() != ""}
+                            <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="clearSearch">{shared.tr("common.close")}</button>
+                        {/if}
+                    </div>
+                {:else}
+                    <div class="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+                        {#for item in articles}
+                            <?nv
+                            var cardId = shared.strOf(item, "id", shared.strOf(item, "version", ""))
+                            var cardImage = shared.strOf(item, "imageUrl", "")
+                            var cardVersion = shared.strOf(item, "version", "")
+                            var cardDate = shared.formatShortDate(shared.strOf(item, "date", ""))
+                            ?>
+                            <button
+                                type="button"
+                                data-news-id={cardId}
+                                @click='openMcArticle(tab, item["contentPath"], item["title"], item["version"], item["date"], item["imageUrl"])'
+                                class="volt-card volt-card-lift group flex flex-col overflow-hidden p-0 text-left"
+                            >
+                                <div class="relative h-[160px] w-full shrink-0 overflow-hidden border-b border-line bg-surface-2">
+                                    {#if cardImage != ""}
+                                        <img src={cardImage} alt={shared.strOf(item, "title", "")} loading="lazy" class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105" />
+                                    {:else}
+                                        <div class="grid h-full w-full place-items-center text-subtle">{@html shared.iconSvg("boxes", "size-10")}</div>
+                                    {/if}
+                                    <div class="absolute inset-0 bg-gradient-to-t from-black/75 via-black/15 to-transparent"></div>
+                                    <div class="absolute right-3 bottom-2.5 left-3 flex items-center justify-between gap-2">
+                                        {#if tab == "snapshots"}
+                                            <span class="rounded-md border border-warning/40 bg-surface-strong/90 px-2 py-0.5 text-[11.5px] font-bold text-warning backdrop-blur-sm">
+                                                {cardVersion}
+                                            </span>
+                                        {:else}
+                                            <span class="rounded-md border border-accent-line bg-surface-strong/90 px-2 py-0.5 text-[11.5px] font-bold text-accent backdrop-blur-sm">
+                                                {cardVersion}
+                                            </span>
+                                        {/if}
+                                        {#if cardDate != ""}
+                                            <span class="text-[11.5px] font-medium text-white/85">{cardDate}</span>
+                                        {/if}
+                                    </div>
+                                </div>
+                                <div class="flex flex-1 flex-col gap-2 p-4">
+                                    <h3 class="line-clamp-1 text-[15px] font-bold text-fg transition-colors group-hover:text-accent">{shared.strOf(item, "title", "")}</h3>
+                                    {#if shared.strOf(item, "summary", "") != ""}
+                                        <p class="line-clamp-3 text-[12.5px] leading-relaxed text-muted">{shared.strOf(item, "summary", "")}</p>
+                                    {/if}
+                                    <span class="mt-auto pt-2 text-[12px] font-semibold text-accent">{shared.tr("news.readPatchNotes")} &rarr;</span>
+                                </div>
+                            </button>
+                        {/for}
+                    </div>
+
+                    <div class="flex items-center justify-center py-3">
+                        {#if isBusy}
+                            <div class="flex items-center gap-2 text-[13px] text-muted">
+                                {@html shared.iconSvg("loader", "size-4 animate-spin text-accent")}
+                                <span>{shared.tr("news.loadingMore")}</span>
+                            </div>
+                        {:else if hasMore}
+                            <button type="button" class="volt-btn volt-btn-secondary volt-btn-md" data-news-capture="true" @click="loadNextPage">
+                                {@html shared.iconSvg("chevron-down", "size-4")}
+                                <span>{shared.tr("news.loadMore")}</span>
+                            </button>
+                        {:else}
+                            <span class="text-[12px] text-subtle">{shared.tr("news.allLoaded")} ({curTotal})</span>
+                        {/if}
+                    </div>
+                {/if}
+            </div>
+        {/if}
+    {/if}
+</div>

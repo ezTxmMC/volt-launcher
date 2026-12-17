@@ -1,0 +1,1005 @@
+<?nv
+import src/ui/shared
+// SyncPacks view: manage named synced content packs, copy or collapse packs,
+// create Standard or Latest-Mode packs (auto-updated on every launch),
+// add entries from Modrinth, and link/sync profiles.
+
+ref array packs = []
+ref map<string, object> autoInfo = {}
+ref array profiles = []
+ref string selectedPackId = ""
+ref string tab = "content"
+ref map<string, bool> collapsedPacks = {}
+ref integer collapseGen = 0
+ref bool autoCardCollapsed = false
+ref string activeSyncJobId = ""
+
+// New Pack modal refs
+ref bool showNewModal = false
+ref string newPackName = ""
+ref string newPackMode = "standard"
+ref string newPackLoader = "fabric"
+ref string newPackVersions = "release"
+ref string newPackProfileName = ""
+
+// From Profile modal refs
+ref bool showFromProfile = false
+ref string fromProfileId = ""
+ref string fromPackName = ""
+ref string fromPackMode = "standard"
+ref string fromPackLoader = "fabric"
+ref string fromPackVersions = "release"
+
+// Active Pack settings tab refs
+ref string editPackName = ""
+ref string editMode = "standard"
+ref string editLatestLoader = "fabric"
+ref string editLatestVersions = "release"
+ref string editLatestProfileName = ""
+
+// Rename Pack modal refs
+ref bool showRenameModal = false
+ref string renamePackName = ""
+
+// Discover inside pack
+ref string discQuery = ""
+ref string discKind = "mod"
+ref array discHits = []
+ref map<string, bool> busyPackHits = {}
+ref integer packActionGen = 0
+ref integer packIconGen = 0
+
+method mount() {
+    reload()
+}
+
+method onBridge(string event, object data) {
+    if (event == "volt:contentIconsReady") {
+        packIconGen = packIconGen + 1
+        return
+    }
+    if (event == "volt:live") {
+        checkSyncJobFinished()
+        return
+    }
+    if (event != "volt:async") {
+        return
+    }
+    var tag = shared.strOf(data, "tag", "")
+    handleAsyncResult(tag, shared.asyncTakeResult(tag))
+}
+
+method checkSyncJobFinished() {
+    if (activeSyncJobId == "") {
+        return
+    }
+    var job = shared.liveJobById(activeSyncJobId)
+    var state = shared.strOf(job, "state", "")
+    if (state != "done" && state != "failed" && state != "cancelled") {
+        return
+    }
+    activeSyncJobId = ""
+    reload()
+}
+
+method handleAsyncResult(string tag, map<string, object> response) {
+    if (tag == "packs:search") {
+        if (shared.boolOf(response, "ok", false) && typeOf(response["body"]) == "map") {
+            discHits = shared.arrOf(response["body"], "items")
+        }
+        return
+    }
+    if (tag == "packs:fromProfile") {
+        handleFromProfileResult(response)
+        return
+    }
+    if (tag == "packs:autoCheck") {
+        handleAutoCheckResult(response)
+        return
+    }
+    if (tag.startsWith("packs:patch:")) {
+        handlePackHitPatchResult(tag.substring(12, tag.length()), response)
+    }
+}
+
+method handlePackHitPatchResult(string projectId, map<string, object> response) {
+    if (busyPackHits.has(projectId)) {
+        busyPackHits.remove(projectId)
+    }
+    packActionGen = packActionGen + 1
+    if (shared.boolOf(response, "ok", false) == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.error")))
+        return
+    }
+    reload()
+}
+
+method handleFromProfileResult(map<string, object> response) {
+    if (shared.boolOf(response, "ok", false) == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.error")))
+        return
+    }
+    var createdMode = fromPackMode
+    showFromProfile = false
+    fromPackName = ""
+    fromPackMode = "standard"
+    if (typeOf(response["body"]) == "map") {
+        selectedPackId = shared.strOf(response["body"], "id", "")
+    }
+    shared.toastAdd("success", shared.tr("packs.createdFromProfile"))
+    reload()
+    if (createdMode == "latest" && selectedPackId != "") {
+        syncCurrentPack()
+    }
+}
+
+method handleAutoCheckResult(map<string, object> response) {
+    if (shared.boolOf(response, "ok", false) == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.checkFailed")))
+        return
+    }
+    shared.toastAdd("info", shared.tr("packs.checkingVersions"))
+}
+
+method syncEditFieldsFromPack(map<string, object> pack) {
+    if (pack.has("id") == false) {
+        return
+    }
+    editPackName = shared.strOf(pack, "name", "")
+    editMode = shared.strOf(pack, "mode", "standard")
+    editLatestLoader = shared.strOf(pack, "latestLoader", "fabric")
+    editLatestVersions = shared.strOf(pack, "latestVersions", "release")
+    editLatestProfileName = shared.strOf(pack, "latestProfileName", "")
+}
+
+method reload() {
+    var packsResponse = shared.apiGet("/api/syncpacks")
+    if (packsResponse["ok"] && typeOf(packsResponse["body"]) == "map") {
+        packs = shared.arrOf(packsResponse["body"], "packs")
+        autoInfo = shared.mapOf(packsResponse["body"], "auto")
+    }
+    var profilesResponse = shared.apiGet("/api/profiles")
+    if (profilesResponse["ok"] && typeOf(profilesResponse["body"]) == "array") {
+        profiles = profilesResponse["body"]
+    }
+    if (selectedPackId == "" && packs.length() > 0) {
+        selectedPackId = shared.strOf(packs[0], "id", "")
+    }
+    var active = currentPack()
+    syncEditFieldsFromPack(active)
+    if (active.has("entries")) {
+        shared.prefetchPackEntryIcons(shared.arrOf(active, "entries"))
+    }
+}
+
+method currentPack(): map<string, object> {
+    for (pack in packs) {
+        if (shared.strOf(pack, "id", "") == selectedPackId) {
+            return pack
+        }
+    }
+    if (packs.length() > 0) {
+        selectedPackId = shared.strOf(packs[0], "id", "")
+        return packs[0]
+    }
+    return {}
+}
+
+method selectPack(string packId) {
+    selectedPackId = packId
+    var active = currentPack()
+    syncEditFieldsFromPack(active)
+    if (active.has("entries")) {
+        shared.prefetchPackEntryIcons(shared.arrOf(active, "entries"))
+    }
+}
+
+method isPackCollapsed(string packId): bool {
+    var unusedGen = collapseGen
+    return collapsedPacks.has(packId) && collapsedPacks[packId] == true
+}
+
+method togglePackCollapsed(string packId) {
+    if (isPackCollapsed(packId)) {
+        collapsedPacks.remove(packId)
+        collapseGen = collapseGen + 1
+        return
+    }
+    collapsedPacks[packId] = true
+    collapseGen = collapseGen + 1
+}
+
+method toggleAutoCardCollapsed() {
+    autoCardCollapsed = autoCardCollapsed == false
+}
+
+method packEntryIconUrl(map<string, object> entry): string {
+    var unusedIconGen = packIconGen
+    var direct = shared.strOf(entry, "iconUrl", "")
+    if (direct != "") {
+        return direct
+    }
+    return shared.cachedProjectIconUrl(shared.strOf(entry, "provider", "modrinth"), shared.strOf(entry, "projectId", ""))
+}
+
+method setTab(string nextTab) {
+    tab = nextTab
+    if (tab == "discover" && discHits.length() == 0) {
+        searchForPack()
+    }
+}
+
+method setNewPackMode(string mode) {
+    newPackMode = mode
+}
+
+method setNewPackLoader(string loader) {
+    newPackLoader = loader
+}
+
+method setNewPackVersions(string channel) {
+    newPackVersions = channel
+}
+
+method onFromProfileChange(string profileId) {
+    fromProfileId = profileId
+    for (profile in profiles) {
+        if (shared.strOf(profile, "id", "") == profileId) {
+            fromPackLoader = shared.strOf(profile, "loader", "fabric")
+        }
+    }
+}
+
+method setFromPackMode(string mode) {
+    fromPackMode = mode
+}
+
+method setFromPackLoader(string loader) {
+    fromPackLoader = loader
+}
+
+method setFromPackVersions(string channel) {
+    fromPackVersions = channel
+}
+
+method setEditMode(string mode) {
+    editMode = mode
+}
+
+method setEditLatestLoader(string loader) {
+    editLatestLoader = loader
+}
+
+method setEditLatestVersions(string channel) {
+    editLatestVersions = channel
+}
+
+method createPack() {
+    var packName = newPackName.trim()
+    if (packName == "") {
+        return
+    }
+    var payload = {
+        "name": packName,
+        "mode": newPackMode,
+        "latestLoader": newPackLoader,
+        "latestVersions": newPackVersions,
+        "latestProfileName": newPackProfileName.trim()
+    }
+    var response = shared.apiPost("/api/syncpacks", payload)
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.error")))
+        return
+    }
+    var createdMode = newPackMode
+    showNewModal = false
+    newPackName = ""
+    newPackMode = "standard"
+    newPackProfileName = ""
+    if (typeOf(response["body"]) == "map") {
+        selectedPackId = shared.strOf(response["body"], "id", "")
+    }
+    shared.toastAdd("success", "Sync-Pack \"" + packName + "\" " + shared.tr("common.created"))
+    reload()
+    if (createdMode == "latest" && selectedPackId != "") {
+        syncCurrentPack()
+    }
+}
+
+method createFromProfile() {
+    var packName = fromPackName.trim()
+    if (packName == "" || fromProfileId == "") {
+        return
+    }
+    var payload = {
+        "profileId": fromProfileId,
+        "name": packName,
+        "mode": fromPackMode,
+        "latestLoader": fromPackLoader,
+        "latestVersions": fromPackVersions
+    }
+    shared.asyncPost("packs:fromProfile", "/api/syncpacks/from-profile", payload)
+}
+
+method duplicateCurrentPack() {
+    if (selectedPackId == "") {
+        return
+    }
+    var response = shared.apiPost("/api/syncpacks/" + shared.urlEncodeSeg(selectedPackId) + "/duplicate", {})
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.copyFailed")))
+        return
+    }
+    if (typeOf(response["body"]) == "map") {
+        selectedPackId = shared.strOf(response["body"], "id", "")
+    }
+    shared.toastAdd("success", shared.tr("packs.copied"))
+    reload()
+}
+
+method openRenameModal() {
+    var active = currentPack()
+    if (active.has("id") == false) {
+        return
+    }
+    renamePackName = shared.strOf(active, "name", "")
+    showRenameModal = true
+}
+
+method closeRenameModal() {
+    showRenameModal = false
+}
+
+method submitRenamePack() {
+    var trimmedName = renamePackName.trim()
+    if (selectedPackId == "" || trimmedName == "") {
+        return
+    }
+    var response = shared.apiPatch("/api/syncpacks/" + shared.urlEncodeSeg(selectedPackId), {"name": trimmedName})
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.renameFailed")))
+        return
+    }
+    showRenameModal = false
+    shared.toastAdd("success", shared.tr("packs.renamed"))
+    reload()
+}
+
+method savePackSettings() {
+    if (selectedPackId == "") {
+        return
+    }
+    var trimmedName = editPackName.trim()
+    var payload = {
+        "mode": editMode,
+        "latestLoader": editLatestLoader,
+        "latestVersions": editLatestVersions,
+        "latestProfileName": editLatestProfileName.trim()
+    }
+    if (trimmedName != "") {
+        payload["name"] = trimmedName
+    }
+    var response = shared.apiPatch("/api/syncpacks/" + shared.urlEncodeSeg(selectedPackId), payload)
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.saveFailed")))
+        return
+    }
+    shared.toastAdd("success", shared.tr("settings.saved"))
+    reload()
+    if (editMode == "latest") {
+        syncCurrentPack()
+    }
+}
+
+method syncCurrentPack() {
+    if (selectedPackId == "") {
+        return
+    }
+    var response = shared.apiPost("/api/syncpacks/" + shared.urlEncodeSeg(selectedPackId) + "/sync", {})
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("packs.syncFailed")))
+        return
+    }
+    if (typeOf(response["body"]) == "map") {
+        activeSyncJobId = shared.strOf(response["body"], "id", "")
+    }
+    shared.toastAdd("info", shared.tr("packs.syncStarted"))
+}
+
+method deleteCurrentPack() {
+    if (selectedPackId == "") {
+        return
+    }
+    var response = shared.apiDelete("/api/syncpacks/" + shared.urlEncodeSeg(selectedPackId))
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.deleteFailed")))
+        return
+    }
+    selectedPackId = ""
+    shared.toastAdd("success", shared.tr("packs.deletedToast"))
+    reload()
+}
+
+method openManagedProfile(string profileId) {
+    if (profileId != "") {
+        emit("openprofile", profileId)
+    }
+}
+
+method isInCurrentPack(string projectId): bool {
+    var pack = currentPack()
+    for (entry in shared.arrOf(pack, "entries")) {
+        if (shared.strOf(entry, "projectId", "") == projectId) {
+            return true
+        }
+    }
+    return false
+}
+
+method isPackHitBusy(string projectId): bool {
+    var unusedGen = packActionGen
+    return busyPackHits.has(projectId)
+}
+
+method removeEntry(string projectId) {
+    var pack = currentPack()
+    if (pack.has("id") == false || busyPackHits.has(projectId)) {
+        return
+    }
+    var kept = []
+    for (entry in shared.arrOf(pack, "entries")) {
+        if (shared.strOf(entry, "projectId", "") != projectId) {
+            kept.append(entry)
+        }
+    }
+    busyPackHits[projectId] = true
+    packActionGen = packActionGen + 1
+    shared.asyncPatch("packs:patch:" + projectId, "/api/syncpacks/" + shared.urlEncodeSeg(selectedPackId), {"entries": kept})
+}
+
+method searchForPack() {
+    shared.asyncGetQ("packs:search", "/api/providers/modrinth/search", {
+        "q": discQuery,
+        "kind": discKind,
+        "offset": "0",
+        "limit": "15"
+    })
+}
+
+method addHitToPack(string projectId, string title, string iconUrl) {
+    var pack = currentPack()
+    if (pack.has("id") == false || busyPackHits.has(projectId)) {
+        return
+    }
+    var entries = []
+    for (entry in shared.arrOf(pack, "entries")) {
+        if (shared.strOf(entry, "projectId", "") == projectId) {
+            shared.toastAdd("info", shared.tr("packs.alreadyInPack"))
+            return
+        }
+        entries.append(entry)
+    }
+    entries.append({
+        "provider": "modrinth",
+        "projectId": projectId,
+        "kind": discKind,
+        "name": title,
+        "iconUrl": iconUrl
+    })
+    busyPackHits[projectId] = true
+    packActionGen = packActionGen + 1
+    shared.asyncPatch("packs:patch:" + projectId, "/api/syncpacks/" + shared.urlEncodeSeg(selectedPackId), {"entries": entries})
+}
+
+method isLinkedToCurrent(string profileId): bool {
+    var pack = currentPack()
+    for (linkedId in shared.arrOf(pack, "profiles")) {
+        if ("" + linkedId == profileId) {
+            return true
+        }
+    }
+    return false
+}
+
+method linkProfile(string profileId) {
+    var response = shared.apiPost("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/syncpacks", {"packId": selectedPackId})
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.linkFailed")))
+        return
+    }
+    shared.toastAdd("info", shared.tr("packs.linkingAndSyncing"))
+    reload()
+}
+
+method unlinkProfile(string profileId) {
+    var response = shared.apiDeleteQ("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/syncpacks/" + shared.urlEncodeSeg(selectedPackId), {"removeFiles": "false"})
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.unlinkFailed")))
+        return
+    }
+    shared.toastAdd("success", shared.tr("packs.unlinked"))
+    reload()
+}
+
+method isAutoEnabled(): bool {
+    return shared.boolOf(autoInfo, "enabled", false)
+}
+
+method toggleAutoEnabled() {
+    var nextEnabled = isAutoEnabled() == false
+    shared.apiPatch("/api/settings", {"syncPackAutoEnabled": nextEnabled})
+    reload()
+}
+
+method runAutoCheck() {
+    shared.asyncPost("packs:autoCheck", "/api/syncpacks/auto/check", {})
+}
+
+method channelLabel(string channel): string {
+    if (channel == "snapshots") {
+        return shared.tr("packs.latest.withSnapshots")
+    }
+    return shared.tr("packs.latest.releasesOnly")
+}
+?>
+<div class="volt-page grid gap-5 p-6">
+    <div class="flex flex-wrap items-center justify-between gap-4">
+        <div>
+            <h1 class="text-[20px] font-bold">{shared.tr("packs.title")}</h1>
+            <p class="mt-0.5 text-[13.5px] text-muted">{shared.tr("packs.subtitle")}</p>
+        </div>
+        <div class="flex gap-2">
+            <button type="button" class="volt-btn volt-btn-secondary volt-btn-md" @click={showFromProfile = true}>
+                {@html shared.iconSvg("copy", "size-3.5")}
+                {shared.tr("packs.fromProfile")}
+            </button>
+            <button type="button" class="volt-btn volt-btn-launch volt-btn-md" @click={showNewModal = true}>
+                {@html shared.iconSvg("plus", "size-4")}
+                {shared.tr("packs.new")}
+            </button>
+        </div>
+    </div>
+
+    {#if packs.length() == 0}
+        <div class="volt-card flex flex-col items-center gap-3 py-14 text-center">
+            <div class="grid size-12 place-items-center rounded-xl bg-accent-soft text-accent">{@html shared.iconSvg("package-plus", "size-6")}</div>
+            <h3 class="text-[16px] font-bold">{shared.tr("packs.empty.title")}</h3>
+            <p class="max-w-md text-[13.5px] text-muted">{shared.tr("packs.empty.desc")}</p>
+        </div>
+    {:else}
+        <div class="flex flex-wrap gap-2">
+            {#for pack in packs}
+                <?nv var chipPackId = shared.strOf(pack, "id", "") ?>
+                <?nv var isSelectedPack = chipPackId == selectedPackId ?>
+                <?nv var isChipLatest = shared.strOf(pack, "mode", "standard") == "latest" ?>
+                <button
+                    type="button"
+                    @click='selectPack(pack["id"])'
+                    class="inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-[13.5px] font-semibold transition-colors"
+                    class:border-[var(--accent-border)]={isSelectedPack}
+                    class:bg-accent-soft={isSelectedPack}
+                    class:text-fg={isSelectedPack}
+                    class:border-line={isSelectedPack == false}
+                    class:bg-surface={isSelectedPack == false}
+                    class:text-muted={isSelectedPack == false}
+                >
+                    <span>{shared.strOf(pack, "name", "")}</span>
+                    {#if isChipLatest}
+                        <span class="rounded bg-accent-soft-strong px-1.5 py-0.5 text-[10px] font-bold tracking-[0.08em] text-accent uppercase">{shared.tr("packs.latest.badge")}</span>
+                    {/if}
+                    <span class="text-[12px] text-subtle">{shared.arrOf(pack, "entries").length()}</span>
+                </button>
+            {/for}
+        </div>
+
+        <?nv var activePack = currentPack() ?>
+        <?nv var activePackId = shared.strOf(activePack, "id", "") ?>
+        <?nv var activeCollapsed = isPackCollapsed(activePackId) ?>
+        <?nv var activeIsLatest = shared.strOf(activePack, "mode", "standard") == "latest" ?>
+        <?nv var activeLatestProf = shared.mapOf(activePack, "latestProfile") ?>
+        <div class="volt-card grid gap-4">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+                <button
+                    type="button"
+                    @click="togglePackCollapsed(activePackId)"
+                    class="flex min-w-0 items-center gap-2.5 text-left"
+                    title={shared.pickStr(activeCollapsed, shared.tr("packs.expand"), shared.tr("packs.collapse"))}
+                >
+                    <span class="grid size-7 shrink-0 place-items-center rounded-lg border border-line bg-surface-2 text-muted transition-transform duration-200" class:-rotate-90={activeCollapsed}>
+                        {@html shared.iconSvg("chevron-down", "size-4")}
+                    </span>
+                    <div class="min-w-0">
+                        <div class="flex flex-wrap items-center gap-2">
+                            <h2 class="truncate text-[17px] font-bold">{shared.strOf(activePack, "name", "")}</h2>
+                            {#if activeIsLatest}
+                                <span class="rounded-md bg-accent-soft-strong px-2 py-0.5 text-[11px] font-bold tracking-[0.08em] text-accent uppercase">
+                                    {shared.tr("packs.mode.latest")}
+                                </span>
+                            {/if}
+                        </div>
+                        {#if activeCollapsed}
+                            <div class="text-[12px] text-subtle">
+                                {shared.arrOf(activePack, "entries").length()} {shared.tr("packs.tab.content")} &middot; {shared.arrOf(activePack, "profiles").length()} {shared.tr("packs.tab.profiles")}
+                                {#if activeIsLatest}
+                                    &middot; {shared.loaderName(shared.strOf(activePack, "latestLoader", "fabric"))}
+                                    {#if activeLatestProf.has("minecraftVersion")}
+                                        &middot; MC {shared.strOf(activeLatestProf, "minecraftVersion", "")}
+                                    {/if}
+                                {/if}
+                            </div>
+                        {/if}
+                    </div>
+                </button>
+                <div class="flex flex-wrap gap-2">
+                    <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm" @click="togglePackCollapsed(activePackId)">
+                        {shared.pickStr(activeCollapsed, shared.tr("packs.expand"), shared.tr("packs.collapse"))}
+                    </button>
+                    <button type="button" class="volt-btn volt-btn-primary volt-btn-sm" @click="syncCurrentPack">
+                        {@html shared.iconSvg("refresh", "size-3.5")}
+                        {shared.tr("packs.syncNow")}
+                    </button>
+                    <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="openRenameModal">
+                        {@html shared.iconSvg("pencil", "size-3.5")}
+                        {shared.tr("common.rename")}
+                    </button>
+                    <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="duplicateCurrentPack">
+                        {@html shared.iconSvg("copy", "size-3.5")}
+                        {shared.tr("packs.copy")}
+                    </button>
+                    <button type="button" class="volt-btn volt-btn-danger volt-btn-sm" @click="deleteCurrentPack">
+                        {@html shared.iconSvg("trash", "size-3.5")}
+                        {shared.tr("common.delete")}
+                    </button>
+                </div>
+            </div>
+
+            {#if activeCollapsed == false}
+                {#if activeIsLatest}
+                    <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--accent-border)] bg-accent-soft px-4 py-3">
+                        <div class="min-w-0 flex-1">
+                            <div class="flex flex-wrap items-center gap-2 text-[13px] font-bold text-fg">
+                                <span class="text-accent">{@html shared.iconSvg("sparkles", "size-4")}</span>
+                                <span>{shared.tr("packs.latest.profile")}</span>
+                                <span class="rounded bg-white/10 px-2 py-0.5 text-[11.5px] font-semibold text-fg">
+                                    {shared.loaderName(shared.strOf(activePack, "latestLoader", "fabric"))} &middot; {channelLabel(shared.strOf(activePack, "latestVersions", "release"))}
+                                </span>
+                                {#if activeLatestProf.has("id")}
+                                    <span class="rounded bg-success-soft px-2 py-0.5 text-[11.5px] font-semibold text-success">
+                                        {shared.strOf(activeLatestProf, "name", "")} ({shared.strOf(activeLatestProf, "minecraftVersion", "")})
+                                    </span>
+                                {/if}
+                            </div>
+                            <p class="mt-1 text-[12px] text-muted">{shared.tr("packs.latest.launchHint")}</p>
+                        </div>
+                        {#if activeLatestProf.has("id")}
+                            <button type="button" class="volt-btn volt-btn-primary volt-btn-sm" @click='openManagedProfile(activeLatestProf["id"])'>
+                                {shared.tr("packs.latest.openProfile")} &rarr;
+                            </button>
+                        {:else}
+                            <button type="button" class="volt-btn volt-btn-launch volt-btn-sm" @click="syncCurrentPack">
+                                {@html shared.iconSvg("plus", "size-3.5")}
+                                {shared.tr("packs.latest.createProfile")}
+                            </button>
+                        {/if}
+                    </div>
+                {/if}
+
+                <div class="flex flex-wrap gap-1.5 rounded-xl border border-line bg-surface-2 p-1">
+                    <button type="button" @click='setTab("content")' class="volt-btn volt-btn-sm" class:volt-btn-primary={tab == "content"} class:volt-btn-ghost={tab != "content"}>{shared.tr("packs.tab.content")} ({shared.arrOf(activePack, "entries").length()})</button>
+                    <button type="button" @click='setTab("discover")' class="volt-btn volt-btn-sm" class:volt-btn-primary={tab == "discover"} class:volt-btn-ghost={tab != "discover"}>{shared.tr("packs.tab.discover")}</button>
+                    <button type="button" @click='setTab("profiles")' class="volt-btn volt-btn-sm" class:volt-btn-primary={tab == "profiles"} class:volt-btn-ghost={tab != "profiles"}>{shared.tr("packs.tab.profiles")} ({shared.arrOf(activePack, "profiles").length()})</button>
+                    <button type="button" @click='setTab("settings")' class="volt-btn volt-btn-sm" class:volt-btn-primary={tab == "settings"} class:volt-btn-ghost={tab != "settings"}>{shared.tr("packs.tab.settings")}</button>
+                </div>
+
+                {#if tab == "content"}
+                    {#if shared.arrOf(activePack, "entries").length() == 0}
+                        <p class="py-6 text-center text-muted">{shared.tr("packs.noEntries")}</p>
+                    {:else}
+                        <div class="grid gap-1.5">
+                            {#for entry in shared.arrOf(activePack, "entries")}
+                                <?nv var entryName = shared.strOf(entry, "name", shared.strOf(entry, "projectId", "")) ?>
+                                <?nv var entryIcon = packEntryIconUrl(entry) ?>
+                                <div class="flex items-center justify-between gap-3 rounded-lg border border-line bg-surface-2 px-3.5 py-2">
+                                    <div class="flex min-w-0 items-center gap-3">
+                                        <div class="grid size-8 shrink-0 place-items-center overflow-hidden rounded-lg border border-line bg-surface-3 text-subtle">
+                                            {#if entryIcon != ""}
+                                                <img src={entryIcon} alt="" loading="lazy" referrerpolicy="no-referrer" class="size-full object-cover" />
+                                            {:else}
+                                                {@html shared.iconSvg("puzzle", "size-4")}
+                                            {/if}
+                                        </div>
+                                        <div class="min-w-0">
+                                            <div class="truncate text-[14px] font-semibold">{entryName}</div>
+                                            <div class="text-[11.5px] text-subtle">{shared.strOf(entry, "kind", "")} &middot; {shared.providerName(shared.strOf(entry, "provider", "modrinth"))}</div>
+                                        </div>
+                                    </div>
+                                    <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm text-danger-text" @click='removeEntry(entry["projectId"])'>{@html shared.iconSvg("trash", "size-3.5")}</button>
+                                </div>
+                            {/for}
+                        </div>
+                    {/if}
+                {:else if tab == "discover"}
+                    <form @submit="searchForPack" class="flex flex-wrap items-center gap-2">
+                        <select class="volt-input w-40" bind="discKind">
+                            <option value="mod">{shared.tr("discover.kind.mod")}</option>
+                            <option value="resourcepack">{shared.tr("discover.kind.resourcepack")}</option>
+                            <option value="shader">{shared.tr("discover.kind.shader")}</option>
+                        </select>
+                        <input class="volt-input flex-1" bind="discQuery" placeholder={shared.tr("packs.searchModrinth")} />
+                        <button type="submit" class="volt-btn volt-btn-primary volt-btn-md">{shared.tr("common.searchBtn")}</button>
+                    </form>
+                    <div class="grid gap-2 md:grid-cols-2">
+                        {#for hit in discHits}
+                            <?nv var packHitId = shared.strOf(hit, "id", "") ?>
+                            <?nv var packHitBusy = isPackHitBusy(packHitId) ?>
+                            <?nv var packHitAdded = isInCurrentPack(packHitId) ?>
+                            <div class="flex items-center justify-between gap-3 rounded-lg border border-line bg-surface-2 px-3 py-2">
+                                <div class="min-w-0 flex-1">
+                                    <div class="truncate text-[13.5px] font-semibold">{shared.strOf(hit, "name", "")}</div>
+                                    <div class="truncate text-[11.5px] text-subtle">{shared.strOf(hit, "summary", "")}</div>
+                                </div>
+                                {#if packHitBusy}
+                                    <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" disabled={true}>
+                                        {@html shared.iconSvg("loader", "size-3 animate-spin")}
+                                        {shared.pickStr(packHitAdded, shared.tr("common.removing"), shared.tr("common.installing"))}
+                                    </button>
+                                {:else if packHitAdded}
+                                    <button type="button" class="volt-btn volt-btn-danger volt-btn-sm" @click='removeEntry(hit["id"])'>
+                                        {@html shared.iconSvg("trash", "size-3")}
+                                        {shared.tr("common.remove")}
+                                    </button>
+                                {:else}
+                                    <button type="button" class="volt-btn volt-btn-primary volt-btn-sm" @click='addHitToPack(hit["id"], hit["name"], hit["iconUrl"])'>
+                                        {@html shared.iconSvg("plus", "size-3.5")}
+                                        {shared.tr("common.add")}
+                                    </button>
+                                {/if}
+                            </div>
+                        {/for}
+                    </div>
+                {:else if tab == "profiles"}
+                    <div class="grid gap-2">
+                        {#for profile in profiles}
+                            <?nv var linked = isLinkedToCurrent(shared.strOf(profile, "id", "")) ?>
+                            <div class="flex items-center justify-between gap-3 rounded-lg border border-line bg-surface-2 px-3.5 py-2.5">
+                                <div>
+                                    <div class="text-[14px] font-semibold">{shared.strOf(profile, "name", "")}</div>
+                                    <div class="text-[12px] text-subtle">{shared.strOf(profile, "minecraftVersion", "")} {shared.loaderName(shared.strOf(profile, "loader", "vanilla"))}</div>
+                                </div>
+                                {#if linked}
+                                    <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click='unlinkProfile(profile["id"])'>{shared.tr("common.unlink")}</button>
+                                {:else}
+                                    <button type="button" class="volt-btn volt-btn-primary volt-btn-sm" @click='linkProfile(profile["id"])'>{shared.tr("common.link")}</button>
+                                {/if}
+                            </div>
+                        {/for}
+                    </div>
+                {:else}
+                    <div class="grid max-w-[640px] gap-4">
+                        <div class="grid gap-1.5">
+                            <label class="text-[12px] font-semibold text-muted">{shared.tr("packs.nameLabel")}</label>
+                            <input class="volt-input" bind="editPackName" placeholder={shared.strOf(activePack, "name", "")} maxlength="64" />
+                        </div>
+
+                        <div class="grid gap-2">
+                            <label class="text-[12px] font-semibold text-muted">{shared.tr("packs.mode.label")}</label>
+                            <div class="grid gap-2 sm:grid-cols-2">
+                                <button
+                                    type="button"
+                                    @click='setEditMode("standard")'
+                                    class="grid gap-1 rounded-xl border p-3 text-left transition-colors"
+                                    class:border-[var(--accent-border)]={editMode == "standard"}
+                                    class:bg-accent-soft={editMode == "standard"}
+                                    class:border-line={editMode != "standard"}
+                                    class:bg-surface-2={editMode != "standard"}
+                                >
+                                    <span class="text-[13.5px] font-bold text-fg">{shared.tr("packs.mode.standard")}</span>
+                                    <span class="text-[12px] text-muted">{shared.tr("packs.mode.standardDesc")}</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    @click='setEditMode("latest")'
+                                    class="grid gap-1 rounded-xl border p-3 text-left transition-colors"
+                                    class:border-[var(--accent-border)]={editMode == "latest"}
+                                    class:bg-accent-soft={editMode == "latest"}
+                                    class:border-line={editMode != "latest"}
+                                    class:bg-surface-2={editMode != "latest"}
+                                >
+                                    <span class="text-[13.5px] font-bold text-accent">{shared.tr("packs.mode.latest")}</span>
+                                    <span class="text-[12px] text-muted">{shared.tr("packs.mode.latestDesc")}</span>
+                                </button>
+                            </div>
+                        </div>
+
+                        {#if editMode == "latest"}
+                            <div class="grid gap-3 rounded-xl border border-line bg-surface-2 p-4">
+                                <div class="grid gap-1.5">
+                                    <label class="text-[12px] font-semibold text-muted">{shared.tr("profiles.create.loader")}</label>
+                                    <div class="grid grid-cols-5 gap-1.5">
+                                        <button type="button" @click='setEditLatestLoader("vanilla")' class="volt-btn volt-btn-sm" class:volt-btn-primary={editLatestLoader == "vanilla"} class:volt-btn-secondary={editLatestLoader != "vanilla"}>Vanilla</button>
+                                        <button type="button" @click='setEditLatestLoader("fabric")' class="volt-btn volt-btn-sm" class:volt-btn-primary={editLatestLoader == "fabric"} class:volt-btn-secondary={editLatestLoader != "fabric"}>Fabric</button>
+                                        <button type="button" @click='setEditLatestLoader("forge")' class="volt-btn volt-btn-sm" class:volt-btn-primary={editLatestLoader == "forge"} class:volt-btn-secondary={editLatestLoader != "forge"}>Forge</button>
+                                        <button type="button" @click='setEditLatestLoader("neoforge")' class="volt-btn volt-btn-sm" class:volt-btn-primary={editLatestLoader == "neoforge"} class:volt-btn-secondary={editLatestLoader != "neoforge"}>NeoForge</button>
+                                        <button type="button" @click='setEditLatestLoader("quilt")' class="volt-btn volt-btn-sm" class:volt-btn-primary={editLatestLoader == "quilt"} class:volt-btn-secondary={editLatestLoader != "quilt"}>Quilt</button>
+                                    </div>
+                                </div>
+                                <div class="grid gap-3 sm:grid-cols-2">
+                                    <div class="grid gap-1.5">
+                                        <label class="text-[12px] font-semibold text-muted">{shared.tr("packs.latest.channel")}</label>
+                                        <div class="grid grid-cols-2 gap-1.5">
+                                            <button type="button" @click='setEditLatestVersions("release")' class="volt-btn volt-btn-sm" class:volt-btn-primary={editLatestVersions == "release"} class:volt-btn-secondary={editLatestVersions != "release"}>{shared.tr("packs.latest.releasesOnly")}</button>
+                                            <button type="button" @click='setEditLatestVersions("snapshots")' class="volt-btn volt-btn-sm" class:volt-btn-primary={editLatestVersions == "snapshots"} class:volt-btn-secondary={editLatestVersions != "snapshots"}>{shared.tr("packs.latest.withSnapshots")}</button>
+                                        </div>
+                                    </div>
+                                    <div class="grid gap-1.5">
+                                        <label class="text-[12px] font-semibold text-muted">{shared.tr("packs.latest.profileName")}</label>
+                                        <input class="volt-input" bind="editLatestProfileName" placeholder={shared.strOf(activePack, "name", "")} />
+                                    </div>
+                                </div>
+                            </div>
+                        {/if}
+
+                        <div class="flex justify-end">
+                            <button type="button" class="volt-btn volt-btn-launch volt-btn-md" @click="savePackSettings">
+                                {shared.tr("common.save")}
+                            </button>
+                        </div>
+                    </div>
+                {/if}
+            {/if}
+        </div>
+
+        <div class="volt-card grid gap-3">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+                <button type="button" @click="toggleAutoCardCollapsed" class="flex min-w-0 items-center gap-2.5 text-left">
+                    <span class="grid size-7 shrink-0 place-items-center rounded-lg border border-line bg-surface-2 text-muted transition-transform duration-200" class:-rotate-90={autoCardCollapsed}>
+                        {@html shared.iconSvg("chevron-down", "size-4")}
+                    </span>
+                    <div class="min-w-0">
+                        <h3 class="text-[14px] font-bold">{shared.tr("packs.auto.title")}</h3>
+                        <p class="text-[12.5px] text-muted">Loader: {shared.loaderName(shared.strOf(autoInfo, "loader", "fabric"))} &middot; Versionen: {shared.strOf(autoInfo, "versions", "release")}</p>
+                    </div>
+                </button>
+                <div class="flex items-center gap-2">
+                    <button type="button" @click="toggleAutoEnabled" class="volt-btn volt-btn-sm" class:volt-btn-primary={isAutoEnabled()} class:volt-btn-secondary={isAutoEnabled() == false}>
+                        {shared.pickStr(isAutoEnabled(), shared.tr("common.enabled"), shared.tr("common.disabled"))}
+                    </button>
+                    <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="runAutoCheck">{shared.tr("packs.auto.checkNow")}</button>
+                </div>
+            </div>
+            {#if autoCardCollapsed == false}
+                <p class="text-[12px] text-subtle">{shared.tr("packs.latest.launchHint")}</p>
+            {/if}
+        </div>
+    {/if}
+
+    {#if showRenameModal}
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-md">
+            <form @submit="submitRenamePack" class="volt-modal-box grid w-full max-w-[440px] gap-4 rounded-2xl border border-line-strong bg-surface-strong p-6 shadow-pop">
+                <h3 class="text-[16px] font-bold">{shared.tr("packs.renameTitle")}</h3>
+                <div class="grid gap-1.5">
+                    <label class="text-[12px] font-semibold text-muted">{shared.tr("packs.nameLabel")}</label>
+                    <input class="volt-input" bind="renamePackName" maxlength="64" autofocus />
+                </div>
+                <div class="flex justify-end gap-2">
+                    <button type="button" class="volt-btn volt-btn-ghost volt-btn-md" @click="closeRenameModal">{shared.tr("common.cancel")}</button>
+                    <button type="submit" class="volt-btn volt-btn-launch volt-btn-md" disabled={renamePackName.trim() == ""}>{shared.tr("common.save")}</button>
+                </div>
+            </form>
+        </div>
+    {/if}
+
+    {#if showNewModal}
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-md">
+            <form @submit="createPack" class="volt-modal-box grid w-full max-w-[500px] gap-4 rounded-2xl border border-line-strong bg-surface-strong p-6 shadow-pop">
+                <h3 class="text-[16px] font-bold">{shared.tr("packs.new")}</h3>
+                <input class="volt-input" bind="newPackName" placeholder={shared.tr("packs.namePlaceholder")} autofocus />
+
+                <div class="grid gap-1.5">
+                    <label class="text-[12px] font-semibold text-muted">{shared.tr("packs.mode.label")}</label>
+                    <div class="grid gap-2 sm:grid-cols-2">
+                        <button
+                            type="button"
+                            @click='setNewPackMode("standard")'
+                            class="grid gap-1 rounded-xl border p-3 text-left transition-colors"
+                            class:border-[var(--accent-border)]={newPackMode == "standard"}
+                            class:bg-accent-soft={newPackMode == "standard"}
+                            class:border-line={newPackMode != "standard"}
+                            class:bg-surface-2={newPackMode != "standard"}
+                        >
+                            <span class="text-[13px] font-bold text-fg">{shared.tr("packs.mode.standard")}</span>
+                            <span class="text-[11.5px] text-muted">{shared.tr("packs.mode.standardDesc")}</span>
+                        </button>
+                        <button
+                            type="button"
+                            @click='setNewPackMode("latest")'
+                            class="grid gap-1 rounded-xl border p-3 text-left transition-colors"
+                            class:border-[var(--accent-border)]={newPackMode == "latest"}
+                            class:bg-accent-soft={newPackMode == "latest"}
+                            class:border-line={newPackMode != "latest"}
+                            class:bg-surface-2={newPackMode != "latest"}
+                        >
+                            <span class="text-[13px] font-bold text-accent">{shared.tr("packs.mode.latest")}</span>
+                            <span class="text-[11.5px] text-muted">{shared.tr("packs.mode.latestDesc")}</span>
+                        </button>
+                    </div>
+                </div>
+
+                {#if newPackMode == "latest"}
+                    <div class="grid gap-3 rounded-xl border border-line bg-surface-2 p-3.5">
+                        <div class="grid gap-1.5">
+                            <label class="text-[12px] font-semibold text-muted">{shared.tr("profiles.create.loader")}</label>
+                            <div class="grid grid-cols-5 gap-1">
+                                <button type="button" @click='setNewPackLoader("vanilla")' class="volt-btn volt-btn-sm" class:volt-btn-primary={newPackLoader == "vanilla"} class:volt-btn-secondary={newPackLoader != "vanilla"}>Vanilla</button>
+                                <button type="button" @click='setNewPackLoader("fabric")' class="volt-btn volt-btn-sm" class:volt-btn-primary={newPackLoader == "fabric"} class:volt-btn-secondary={newPackLoader != "fabric"}>Fabric</button>
+                                <button type="button" @click='setNewPackLoader("forge")' class="volt-btn volt-btn-sm" class:volt-btn-primary={newPackLoader == "forge"} class:volt-btn-secondary={newPackLoader != "forge"}>Forge</button>
+                                <button type="button" @click='setNewPackLoader("neoforge")' class="volt-btn volt-btn-sm" class:volt-btn-primary={newPackLoader == "neoforge"} class:volt-btn-secondary={newPackLoader != "neoforge"}>NeoForge</button>
+                                <button type="button" @click='setNewPackLoader("quilt")' class="volt-btn volt-btn-sm" class:volt-btn-primary={newPackLoader == "quilt"} class:volt-btn-secondary={newPackLoader != "quilt"}>Quilt</button>
+                            </div>
+                        </div>
+                        <div class="grid gap-1.5">
+                            <label class="text-[12px] font-semibold text-muted">{shared.tr("packs.latest.channel")}</label>
+                            <div class="grid grid-cols-2 gap-1.5">
+                                <button type="button" @click='setNewPackVersions("release")' class="volt-btn volt-btn-sm" class:volt-btn-primary={newPackVersions == "release"} class:volt-btn-secondary={newPackVersions != "release"}>{shared.tr("packs.latest.releasesOnly")}</button>
+                                <button type="button" @click='setNewPackVersions("snapshots")' class="volt-btn volt-btn-sm" class:volt-btn-primary={newPackVersions == "snapshots"} class:volt-btn-secondary={newPackVersions != "snapshots"}>{shared.tr("packs.latest.withSnapshots")}</button>
+                            </div>
+                        </div>
+                        <div class="grid gap-1">
+                            <label class="text-[12px] font-semibold text-muted">{shared.tr("packs.latest.profileName")}</label>
+                            <input class="volt-input" bind="newPackProfileName" placeholder={newPackName} />
+                        </div>
+                    </div>
+                {/if}
+
+                <div class="flex justify-end gap-2">
+                    <button type="button" class="volt-btn volt-btn-ghost volt-btn-md" @click={showNewModal = false}>{shared.tr("common.cancel")}</button>
+                    <button type="submit" class="volt-btn volt-btn-launch volt-btn-md" disabled={newPackName.trim() == ""}>{shared.tr("common.create")}</button>
+                </div>
+            </form>
+        </div>
+    {/if}
+
+    {#if showFromProfile}
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-md">
+            <form @submit="createFromProfile" class="volt-modal-box grid w-full max-w-[500px] gap-4 rounded-2xl border border-line-strong bg-surface-strong p-6 shadow-pop">
+                <h3 class="text-[16px] font-bold">{shared.tr("packs.fromProfile")}</h3>
+                <select class="volt-input" @change="onFromProfileChange($value)" value={fromProfileId}>
+                    <option value="">{shared.tr("packs.chooseProfile")}</option>
+                    {#for profile in profiles}
+                        <option value={shared.strOf(profile, "id", "")} selected={shared.strOf(profile, "id", "") == fromProfileId}>{shared.strOf(profile, "name", "")}</option>
+                    {/for}
+                </select>
+                <input class="volt-input" bind="fromPackName" placeholder={shared.tr("packs.renamePlaceholder")} />
+
+                <div class="grid gap-1.5">
+                    <label class="text-[12px] font-semibold text-muted">{shared.tr("packs.mode.label")}</label>
+                    <div class="grid grid-cols-2 gap-1.5">
+                        <button type="button" @click='setFromPackMode("standard")' class="volt-btn volt-btn-sm" class:volt-btn-primary={fromPackMode == "standard"} class:volt-btn-secondary={fromPackMode != "standard"}>{shared.tr("packs.mode.standard")}</button>
+                        <button type="button" @click='setFromPackMode("latest")' class="volt-btn volt-btn-sm" class:volt-btn-primary={fromPackMode == "latest"} class:volt-btn-secondary={fromPackMode != "latest"}>{shared.tr("packs.mode.latest")}</button>
+                    </div>
+                </div>
+
+                {#if fromPackMode == "latest"}
+                    <div class="grid gap-2.5 rounded-xl border border-line bg-surface-2 p-3">
+                        <div class="grid grid-cols-5 gap-1">
+                            <button type="button" @click='setFromPackLoader("vanilla")' class="volt-btn volt-btn-sm" class:volt-btn-primary={fromPackLoader == "vanilla"} class:volt-btn-secondary={fromPackLoader != "vanilla"}>Vanilla</button>
+                            <button type="button" @click='setFromPackLoader("fabric")' class="volt-btn volt-btn-sm" class:volt-btn-primary={fromPackLoader == "fabric"} class:volt-btn-secondary={fromPackLoader != "fabric"}>Fabric</button>
+                            <button type="button" @click='setFromPackLoader("forge")' class="volt-btn volt-btn-sm" class:volt-btn-primary={fromPackLoader == "forge"} class:volt-btn-secondary={fromPackLoader != "forge"}>Forge</button>
+                            <button type="button" @click='setFromPackLoader("neoforge")' class="volt-btn volt-btn-sm" class:volt-btn-primary={fromPackLoader == "neoforge"} class:volt-btn-secondary={fromPackLoader != "neoforge"}>NeoForge</button>
+                            <button type="button" @click='setFromPackLoader("quilt")' class="volt-btn volt-btn-sm" class:volt-btn-primary={fromPackLoader == "quilt"} class:volt-btn-secondary={fromPackLoader != "quilt"}>Quilt</button>
+                        </div>
+                        <div class="grid grid-cols-2 gap-1.5">
+                            <button type="button" @click='setFromPackVersions("release")' class="volt-btn volt-btn-sm" class:volt-btn-primary={fromPackVersions == "release"} class:volt-btn-secondary={fromPackVersions != "release"}>{shared.tr("packs.latest.releasesOnly")}</button>
+                            <button type="button" @click='setFromPackVersions("snapshots")' class="volt-btn volt-btn-sm" class:volt-btn-primary={fromPackVersions == "snapshots"} class:volt-btn-secondary={fromPackVersions != "snapshots"}>{shared.tr("packs.latest.withSnapshots")}</button>
+                        </div>
+                    </div>
+                {/if}
+
+                <div class="flex justify-end gap-2">
+                    <button type="button" class="volt-btn volt-btn-ghost volt-btn-md" @click={showFromProfile = false}>{shared.tr("common.cancel")}</button>
+                    <button type="submit" class="volt-btn volt-btn-launch volt-btn-md" disabled={fromProfileId == "" || fromPackName.trim() == ""}>{shared.tr("common.create")}</button>
+                </div>
+            </form>
+        </div>
+    {/if}
+</div>

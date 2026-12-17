@@ -1,0 +1,379 @@
+package shared
+
+import math
+import os
+import strings
+import web
+import src/core
+import src/server
+
+// In-process API client: calls the VoltLauncher backend router directly without HTTP sockets.
+
+method apiCall(string verb, string pathname, map<string, string> query, object body): map<string, object> {
+    return server.invoke(verb, pathname, query, body)
+}
+
+method apiGet(string pathname): map<string, object> {
+    return server.invoke("GET", pathname, {}, core.none())
+}
+
+method apiGetQ(string pathname, map<string, string> query): map<string, object> {
+    return server.invoke("GET", pathname, query, core.none())
+}
+
+method apiPost(string pathname, object body): map<string, object> {
+    return server.invoke("POST", pathname, {}, body)
+}
+
+method apiPostQ(string pathname, map<string, string> query, object body): map<string, object> {
+    return server.invoke("POST", pathname, query, body)
+}
+
+method apiPatch(string pathname, object body): map<string, object> {
+    return server.invoke("PATCH", pathname, {}, body)
+}
+
+method apiDelete(string pathname): map<string, object> {
+    return server.invoke("DELETE", pathname, {}, core.none())
+}
+
+method apiDeleteQ(string pathname, map<string, string> query): map<string, object> {
+    return server.invoke("DELETE", pathname, query, core.none())
+}
+
+// --- Safe dynamic value helpers ----------------------------------------------
+
+method strOf(object data, string key, string fallback): string {
+    if (core.isMap(data) == false || data.has(key) == false) {
+        return fallback
+    }
+    var val = data[key]
+    if (core.isNull(val)) {
+        return fallback
+    }
+    if (typeOf(val) == "string") {
+        return val
+    }
+    return "" + val
+}
+
+method intOf(object data, string key, integer fallback): integer {
+    if (core.isMap(data) == false || data.has(key) == false) {
+        return fallback
+    }
+    var val = data[key]
+    if (core.isNull(val)) {
+        return fallback
+    }
+    var valType = typeOf(val)
+    if (valType == "integer") {
+        return val
+    }
+    if (valType == "float") {
+        return math.floor(val)
+    }
+    if (valType == "string" && strings.isNumeric(val)) {
+        return math.toInt(val)
+    }
+    return fallback
+}
+
+method floatOf(object data, string key, float fallback): float {
+    if (core.isMap(data) == false || data.has(key) == false) {
+        return fallback
+    }
+    var val = data[key]
+    if (core.isNull(val)) {
+        return fallback
+    }
+    var valType = typeOf(val)
+    if (valType == "float") {
+        return val
+    }
+    if (valType == "integer") {
+        return math.toFloat(val)
+    }
+    return fallback
+}
+
+method boolOf(object data, string key, bool fallback): bool {
+    if (core.isMap(data) == false || data.has(key) == false) {
+        return fallback
+    }
+    var val = data[key]
+    if (core.isNull(val)) {
+        return fallback
+    }
+    if (typeOf(val) == "bool") {
+        return val
+    }
+    return fallback
+}
+
+method arrOf(object data, string key): array {
+    if (core.isMap(data) == false || data.has(key) == false) {
+        return []
+    }
+    var val = data[key]
+    if (typeOf(val) == "array") {
+        return val
+    }
+    return []
+}
+
+method mapOf(object data, string key): map<string, object> {
+    if (core.isMap(data) == false || data.has(key) == false) {
+        return {}
+    }
+    var val = data[key]
+    if (typeOf(val) == "map") {
+        return val
+    }
+    return {}
+}
+
+method pickStr(bool cond, string whenTrue, string whenFalse): string {
+    if (cond) {
+        return whenTrue
+    }
+    return whenFalse
+}
+
+// --- Formatting helpers ------------------------------------------------------
+
+method formatPlaytime(integer ms): string {
+    var minutes = math.floor(ms / 60000)
+    var hours = math.floor(minutes / 60)
+    if (hours > 0) {
+        return "" + hours + " h " + (minutes % 60) + " min"
+    }
+    return "" + minutes + " min"
+}
+
+method formatScaledTenths(integer value, integer unit, string suffix): string {
+    var tenths = math.floor((value * 10 + math.floor(unit / 2)) / unit)
+    var whole = math.floor(tenths / 10)
+    var frac = tenths % 10
+    if (frac == 0) {
+        return "" + whole + suffix
+    }
+    return "" + whole + "." + frac + suffix
+}
+
+method formatBytes(integer byteCount): string {
+    if (byteCount <= 0) {
+        return "0 B"
+    }
+    if (byteCount < 1024) {
+        return "" + byteCount + " B"
+    }
+    if (byteCount < 1048576) {
+        return formatScaledTenths(byteCount, 1024, " KB")
+    }
+    if (byteCount < 1073741824) {
+        return formatScaledTenths(byteCount, 1048576, " MB")
+    }
+    return formatScaledTenths(byteCount, 1073741824, " GB")
+}
+
+method formatNumber(integer count): string {
+    if (count <= 0) {
+        return "0"
+    }
+    if (count >= 999950000) {
+        return formatScaledTenths(count, 1000000000, "B")
+    }
+    if (count >= 999950) {
+        return formatScaledTenths(count, 1000000, "M")
+    }
+    if (count >= 1000) {
+        return formatScaledTenths(count, 1000, "K")
+    }
+    return "" + count
+}
+
+method formatShortDate(string iso): string {
+    if (iso.length() >= 10) {
+        return iso.substring(0, 10)
+    }
+    return iso
+}
+
+method percentInt(float ratio): integer {
+    var pct = math.floor(ratio * 100.0)
+    if (pct < 0) {
+        return 0
+    }
+    if (pct > 100) {
+        return 100
+    }
+    return pct
+}
+
+method initialOf(string name): string {
+    var trimmed = name.trim()
+    if (trimmed == "") {
+        return "?"
+    }
+    return trimmed.charAt(0).toUpper()
+}
+
+method loaderName(string loader): string {
+    var normalized = loader.toLower()
+    if (normalized == "fabric") { return "Fabric" }
+    if (normalized == "forge") { return "Forge" }
+    if (normalized == "neoforge") { return "NeoForge" }
+    if (normalized == "quilt") { return "Quilt" }
+    if (normalized == "vanilla") { return "Vanilla" }
+    return loader
+}
+
+method loaderColor(string loader): string {
+    var normalized = loader.toLower()
+    if (normalized == "fabric") { return "#dbd0b4" }
+    if (normalized == "forge") { return "#e08e45" }
+    if (normalized == "neoforge") { return "#f26b3a" }
+    if (normalized == "quilt") { return "#a87ffb" }
+    return "#38bdf8"
+}
+
+method providerName(string provider): string {
+    var normalized = provider.toLower()
+    if (normalized == "modrinth") { return "Modrinth" }
+    if (normalized == "curseforge") { return "CurseForge" }
+    if (normalized == "technic") { return "Technic" }
+    if (normalized == "ftb") { return "FTB" }
+    return provider
+}
+
+method providerColor(string provider): string {
+    var normalized = provider.toLower()
+    if (normalized == "modrinth") { return "#1bd96a" }
+    if (normalized == "curseforge") { return "#f16436" }
+    if (normalized == "technic") { return "#3b9eff" }
+    if (normalized == "ftb") { return "#26b3ff" }
+    return "#94a3b8"
+}
+
+// --- OS / URL helpers --------------------------------------------------------
+
+method shellQuote(string text): string {
+    return "'" + text.replace("'", "'\\''") + "'"
+}
+
+method winQuote(string text): string {
+    return os.shellQuoteFor("windows", text)
+}
+
+method openExternalUrl(string url): bool {
+    if (url.startsWith("https://") == false && url.startsWith("http://") == false) {
+        return false
+    }
+    var plat = os.platform()
+    if (plat == "macos") {
+        os.exec("open " + shellQuote(url) + " >/dev/null 2>&1 &")
+        return true
+    }
+    if (plat == "windows") {
+        // rundll32 invokes the OS URL handler directly without cmd.exe interpreting &, |, ^ or %.
+        var safeUrl = url.replace("\"", "").replace("\r", "").replace("\n", "")
+        os.exec("rundll32 url.dll,FileProtocolHandler " + winQuote(safeUrl))
+        return true
+    }
+    os.exec("xdg-open " + shellQuote(url) + " >/dev/null 2>&1 &")
+    return true
+}
+
+method openFolderPath(string dirPath): bool {
+    if (dirPath == "") {
+        return false
+    }
+    var plat = os.platform()
+    if (plat == "macos") {
+        os.exec("open " + shellQuote(dirPath) + " >/dev/null 2>&1 &")
+        return true
+    }
+    if (plat == "windows") {
+        os.exec("explorer " + winQuote(dirPath))
+        return true
+    }
+    os.exec("xdg-open " + shellQuote(dirPath) + " >/dev/null 2>&1 &")
+    return true
+}
+
+method copyTextToClipboard(string text): bool {
+    var tempFile = os.temp() + "/volt-clip-" + core.newId() + ".txt"
+    os.writeFile(tempFile, text)
+    var plat = os.platform()
+    if (plat == "macos") {
+        os.run("pbcopy < " + shellQuote(tempFile) + " 2>/dev/null")
+        os.remove(tempFile)
+        return true
+    }
+    if (plat == "windows") {
+        os.run("clip < " + winQuote(tempFile) + " 2>NUL")
+        os.remove(tempFile)
+        return true
+    }
+    var quoted = shellQuote(tempFile)
+    var res = os.run("(wl-copy < " + quoted + " || xclip -selection clipboard < " + quoted + " || xsel --clipboard --input < " + quoted + ") >/dev/null 2>&1")
+    os.remove(tempFile)
+    return res["code"] == 0
+}
+
+// Parses a pasted Microsoft OAuth redirect URL (https://login.live.com/oauth20_desktop.srf?code=...&state=...)
+// or a raw authorization code.
+method parseOAuthInput(string raw, string expectedState): map<string, string> {
+    var trimmed = raw.trim()
+    if (trimmed == "") {
+        return {}
+    }
+    var queryIdx = trimmed.indexOf("?")
+    if (queryIdx < 0) {
+        return {"state": expectedState, "code": trimmed}
+    }
+    var queryPart = trimmed.substring(queryIdx + 1, trimmed.length())
+    var hashIdx = queryPart.indexOf("#")
+    if (hashIdx >= 0) {
+        queryPart = queryPart.substring(0, hashIdx)
+    }
+    var params = web.parseQuery(queryPart)
+    var out = {"state": expectedState}
+    if (params.has("state")) {
+        out["state"] = params["state"]
+    }
+    if (params.has("code")) {
+        out["code"] = params["code"]
+    }
+    if (params.has("error")) {
+        out["error"] = params["error"]
+    }
+    if (params.has("error_description")) {
+        out["error_description"] = params["error_description"]
+    }
+    return out
+}
+
+private final URL_SEG_ESCAPES = {
+    " ": "%20",
+    "%": "%25",
+    "#": "%23",
+    "?": "%3F",
+    "&": "%26",
+    "+": "%2B"
+}
+
+method urlEncodeSeg(string segment): string {
+    var out = ""
+    var i = 0
+    while (i < segment.length()) {
+        var ch = segment.charAt(i)
+        var piece = ch
+        if (URL_SEG_ESCAPES.has(ch)) {
+            piece = URL_SEG_ESCAPES[ch]
+        }
+        out = out + piece
+        i = i + 1
+    }
+    return out
+}

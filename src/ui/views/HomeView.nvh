@@ -1,0 +1,566 @@
+<?nv
+import src/ui/shared
+// Home view: PlayStage with account badge, interactive skin canvas, split LaunchDock,
+// running game info + stop control, and QuickPlay multiplayer server strip.
+
+prop string accountName = ""
+prop string accountSkinUrl = ""
+prop string quickJoinLabel = "address"
+
+ref array profiles = []
+ref map<string, object> gameStatus = {}
+ref array servers = []
+ref map<string, object> skinData = {}
+ref bool pickerOpen = false
+ref bool starting = false
+ref string launchJobId = ""
+ref string lastProfileId = ""
+
+method mount() {
+    skinData = shared.cachedCurrentSkin()
+    refreshAll()
+    shared.triggerAsyncSkinRefresh()
+}
+
+method onBridge(string event, object data) {
+    if (event == "volt:skinReady") {
+        skinData = shared.cachedCurrentSkin()
+        return
+    }
+    if (event == "volt:live") {
+        handleLiveUpdate()
+        return
+    }
+    if (event == "volt:ctx") {
+        handleContextEvent(data)
+        return
+    }
+    if (event == "volt:async") {
+        var tag = shared.strOf(data, "tag", "")
+        var response = shared.asyncTakeResult(tag)
+        handleAsyncResult(tag, response)
+        return
+    }
+}
+
+method findHomeProfile(string profileId): map<string, object> {
+    for (profile in profiles) {
+        if (shared.strOf(profile, "id", "") == profileId) {
+            return profile
+        }
+    }
+    return {}
+}
+
+method isHomeProfileRunning(string profileId): bool {
+    for (game in shared.liveGames()) {
+        if (shared.strOf(game, "profileId", "") == profileId) {
+            return true
+        }
+    }
+    return false
+}
+
+method handleContextEvent(object data) {
+    var kind = shared.strOf(data, "kind", "")
+    var targetId = shared.strOf(data, "id", "")
+    var action = shared.strOf(data, "action", "")
+    if (kind == "server") {
+        handleServerContext(targetId, shared.strOf(data, "title", ""), action)
+        return
+    }
+    if (kind == "home-profile") {
+        handleHomeProfileContext(targetId, action)
+    }
+}
+
+method handleServerContext(string address, string serverName, string action) {
+    if (action == "join" && address != "") {
+        startServer(address, serverName)
+        return
+    }
+    if (action == "copy") {
+        shared.toastAdd("success", shared.tr("ctx.copied") + ": " + address)
+    }
+}
+
+method handleHomeProfileContext(string targetId, string action) {
+    var profile = findHomeProfile(targetId)
+    if (profile.has("id") == false) {
+        return
+    }
+    var name = shared.strOf(profile, "name", "")
+    if (action == "play") {
+        launchWith(targetId, name, "")
+        return
+    }
+    if (action == "stop") {
+        shared.apiPost("/api/profiles/" + shared.urlEncodeSeg(targetId) + "/game/stop", {})
+        shared.toastAdd("info", shared.tr("common.stopSent"))
+        return
+    }
+    if (action == "open") {
+        pickerOpen = false
+        emit("openprofile", targetId)
+        return
+    }
+    if (action == "saves") {
+        pickerOpen = false
+        emit("opensaves", targetId)
+        return
+    }
+    handleHomeProfileToolAction(profile, action)
+}
+
+method handleHomeProfileToolAction(map<string, object> profile, string action) {
+    var targetId = shared.strOf(profile, "id", "")
+    if (action == "favourite") {
+        var nextFav = shared.boolOf(profile, "favourite", false) == false
+        shared.apiPatch("/api/profiles/" + shared.urlEncodeSeg(targetId), {"favourite": nextFav})
+        shared.asyncGet("home:profiles", "/api/profiles")
+        return
+    }
+    if (action == "folder") {
+        var gameDir = shared.strOf(profile, "gameDir", "")
+        if (gameDir != "") {
+            shared.openFolderPath(gameDir)
+        }
+        return
+    }
+    if (action == "logs") {
+        shared.openProfileLogsWindow(targetId)
+        return
+    }
+    if (action == "duplicate") {
+        shared.apiPost("/api/profiles/" + shared.urlEncodeSeg(targetId) + "/duplicate", {})
+        shared.toastAdd("info", shared.tr("common.duplicatingProfile"))
+        return
+    }
+    if (action == "install") {
+        shared.apiPost("/api/profiles/" + shared.urlEncodeSeg(targetId) + "/install-game", {})
+        shared.toastAdd("info", shared.tr("common.installingGame"))
+        return
+    }
+    if (action == "delete") {
+        pickerOpen = false
+        emit("openprofile", targetId)
+    }
+}
+
+method handleLiveUpdate() {
+    syncRunningStatus()
+    checkLaunchJobCompletion()
+}
+
+method syncRunningStatus() {
+    var current = selectedProfile()
+    if (current.has("id") == false) {
+        return
+    }
+    var profileId = shared.strOf(current, "id", "")
+    var runningNow = false
+    for (game in shared.liveGames()) {
+        if (shared.strOf(game, "profileId", "") == profileId) {
+            runningNow = true
+        }
+    }
+    if (runningNow != shared.boolOf(gameStatus, "running", false)) {
+        shared.asyncGet("home:status", "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/game")
+    }
+}
+
+method checkLaunchJobCompletion() {
+    if (launchJobId == "") {
+        return
+    }
+    var job = currentLaunchJob()
+    var state = shared.strOf(job, "state", "")
+    if (state != "done" && state != "failed" && state != "cancelled") {
+        return
+    }
+    if (state == "failed") {
+        shared.toastAdd("error", shared.strOf(job, "error", shared.tr("common.startFailed")))
+    }
+    launchJobId = ""
+    shared.asyncGet("home:profiles", "/api/profiles")
+}
+
+method handleAsyncResult(string tag, map<string, object> response) {
+    if (tag == "home:profiles") {
+        if (shared.boolOf(response, "ok", false) && typeOf(response["body"]) == "array") {
+            profiles = response["body"]
+        }
+        return
+    }
+    if (tag == "home:servers") {
+        servers = []
+        if (shared.boolOf(response, "ok", false) && typeOf(response["body"]) == "map") {
+            servers = shared.arrOf(response["body"], "servers")
+        }
+        return
+    }
+    if (tag == "home:status") {
+        if (shared.boolOf(response, "ok", false) && typeOf(response["body"]) == "map") {
+            gameStatus = response["body"]
+        }
+        return
+    }
+    if (tag == "home:launch") {
+        handleLaunchResponse(response)
+        return
+    }
+}
+
+method handleLaunchResponse(map<string, object> response) {
+    starting = false
+    if (shared.boolOf(response, "ok", false) == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("common.startFailed")))
+        return
+    }
+    var job = shared.mapOf(response, "body")
+    launchJobId = shared.strOf(job, "id", "")
+    var current = selectedProfile()
+    if (current.has("id")) {
+        var profileId = shared.strOf(current, "id", "")
+        shared.asyncGet("home:status", "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/game")
+    }
+}
+
+method refreshAll() {
+    var response = shared.apiGet("/api/profiles")
+    if (response["ok"] && typeOf(response["body"]) == "array") {
+        profiles = response["body"]
+    }
+    var current = selectedProfile()
+    if (current.has("id")) {
+        var profileId = shared.strOf(current, "id", "")
+        if (profileId != lastProfileId) {
+            lastProfileId = profileId
+            shared.asyncGet("home:servers", "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/servers")
+        }
+        shared.asyncGet("home:status", "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/game")
+    }
+}
+
+method tick() {
+}
+
+method selectedProfile(): map<string, object> {
+    if (profiles.length() == 0) {
+        return {}
+    }
+    var wantedId = shared.selectedProfileId()
+    if (wantedId != "") {
+        for (profile in profiles) {
+            if (shared.strOf(profile, "id", "") == wantedId) {
+                return profile
+            }
+        }
+    }
+    // Prefer most recently played profile, otherwise first profile
+    var best = profiles[0]
+    var bestTime = shared.strOf(best, "lastPlayed", "")
+    for (profile in profiles) {
+        var lastPlayed = shared.strOf(profile, "lastPlayed", "")
+        if (lastPlayed != "" && (bestTime == "" || lastPlayed > bestTime)) {
+            best = profile
+            bestTime = lastPlayed
+        }
+    }
+    shared.setSelectedProfileId(shared.strOf(best, "id", ""))
+    return best
+}
+
+method chooseProfile(string profileId) {
+    shared.setSelectedProfileId(profileId)
+    pickerOpen = false
+    lastProfileId = profileId
+    shared.asyncGet("home:servers", "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/servers")
+    shared.asyncGet("home:status", "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/game")
+}
+
+method togglePicker() {
+    pickerOpen = pickerOpen == false
+}
+
+method startProfile() {
+    var profile = selectedProfile()
+    if (profile.has("id") == false) {
+        return
+    }
+    launchWith(shared.strOf(profile, "id", ""), shared.strOf(profile, "name", ""), "")
+}
+
+method startServer(string address, string serverName) {
+    var profile = selectedProfile()
+    if (profile.has("id") == false) {
+        return
+    }
+    launchWith(shared.strOf(profile, "id", ""), shared.strOf(profile, "name", ""), address)
+}
+
+method launchWith(string profileId, string profileName, string serverAddress) {
+    starting = true
+    var body = {}
+    var message = profileName + " " + shared.tr("common.launching")
+    if (serverAddress != "") {
+        body = {"quickPlay": {"mode": "multiplayer", "server": serverAddress}}
+        message = profileName + " -> " + serverAddress
+    }
+    shared.toastAdd("info", message)
+    shared.asyncPost("home:launch", "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/launch", body)
+}
+
+method currentLaunchJob(): map<string, object> {
+    if (launchJobId == "") {
+        return {}
+    }
+    for (job in shared.liveJobs()) {
+        if (shared.strOf(job, "id", "") == launchJobId) {
+            return job
+        }
+    }
+    return {}
+}
+
+method isRunning(): bool {
+    return shared.boolOf(gameStatus, "running", false)
+}
+
+method isLaunching(): bool {
+    var phase = shared.strOf(gameStatus, "phase", "idle")
+    return starting || launchJobId != "" || phase == "install-game" || phase == "launch"
+}
+
+method isBusy(): bool {
+    var phase = shared.strOf(gameStatus, "phase", "idle")
+    return isRunning() || isLaunching() || (phase != "" && phase != "idle")
+}
+
+method isSameProfile(map<string, object> first, map<string, object> second): bool {
+    return shared.strOf(first, "id", "") == shared.strOf(second, "id", "")
+}
+
+method skinSourceUrl(): string {
+    var dataUrl = shared.strOf(skinData, "dataUrl", "")
+    if (dataUrl != "") {
+        return dataUrl
+    }
+    if (accountSkinUrl != "") {
+        return accountSkinUrl
+    }
+    return shared.DEFAULT_SKIN_DATA_URL
+}
+
+method skinIsSlim(): string {
+    if (shared.strOf(skinData, "model", "classic") == "slim") {
+        return "true"
+    }
+    return "false"
+}
+
+method skinCapeUrl(): string {
+    return shared.strOf(skinData, "capeDataUrl", "")
+}
+
+method quickPlayServers(): array {
+    var visibleServers = []
+    var i = 0
+    while (i < servers.length() && i < 5) {
+        visibleServers.append(servers[i])
+        i = i + 1
+    }
+    return visibleServers
+}
+
+method serverPillLabel(map<string, object> server): string {
+    if (quickJoinLabel == "address") {
+        return shared.strOf(server, "address", "")
+    }
+    var serverName = shared.strOf(server, "name", "")
+    if (serverName != "") {
+        return serverName
+    }
+    return shared.strOf(server, "address", "")
+}
+
+method goProfiles() {
+    emit("nav", "profiles")
+}
+?>
+<div class="volt-page flex min-h-full flex-1 flex-col gap-3 p-4">
+    {#if profiles.length() == 0}
+        <div class="volt-card flex flex-wrap items-center justify-between gap-4">
+            <div>
+                <h3 class="text-[16px] font-bold">{shared.tr("home.firstProfile.title")}</h3>
+                <p class="mt-1 text-[13.5px] text-muted">{shared.tr("home.firstProfile.desc")}</p>
+            </div>
+            <button type="button" class="volt-btn volt-btn-launch volt-btn-md" @click="goProfiles">
+                {@html shared.iconSvg("plus", "size-4")}
+                {shared.tr("profiles.new")}
+            </button>
+        </div>
+    {:else}
+        <?nv var currentProfile = selectedProfile() ?>
+        <?nv var launchJob = currentLaunchJob() ?>
+        <section class="volt-art relative flex min-h-[460px] flex-1 flex-col items-center justify-between gap-3 rounded-2xl border border-line px-4 pt-6 pb-7">
+            <div class="flex items-center gap-2 rounded-md border border-accent-line bg-surface-strong px-3.5 py-1 text-[15px] font-bold shadow-[var(--shadow-accent-md)]">
+                <span>{accountName}</span>
+            </div>
+
+            <div class="relative flex min-h-0 flex-1 w-full flex-col items-center justify-center">
+                <div class="relative min-h-[280px] w-full max-w-[360px] flex-1" style="filter: drop-shadow(0 16px 18px rgb(0 0 0 / 0.48))">
+                    <canvas
+                        data-skin-src={skinSourceUrl()}
+                        data-skin-cape={skinCapeUrl()}
+                        data-skin-mode="full"
+                        data-skin-slim={skinIsSlim()}
+                        data-skin-back="false"
+                        data-skin-pose="true"
+                        data-skin-drag="true"
+                        class="absolute inset-0 h-full w-full cursor-grab active:cursor-grabbing"
+                    ></canvas>
+                </div>
+                <span aria-hidden="true" class="mt-1 h-4 w-40 rounded-[50%] bg-black/45 blur-md"></span>
+            </div>
+
+            <div class="flex w-full max-w-[440px] flex-col items-center">
+                <span class="inline-flex max-w-full items-center gap-1.5 rounded-t-md border border-b-0 border-accent-line bg-surface-strong px-3 py-1 text-[12px] font-semibold">
+                    {@html shared.iconSvg("boxes", "size-3.5 text-accent")}
+                    <span class="truncate">{shared.strOf(currentProfile, "minecraftVersion", "")} {shared.loaderName(shared.strOf(currentProfile, "loader", "vanilla"))}</span>
+                </span>
+
+                <?nv var currentId = shared.strOf(currentProfile, "id", "") ?>
+                <?nv var currentName = shared.strOf(currentProfile, "name", "") ?>
+                <?nv var currentCtxSub = shared.ctxProfileSubtitle(currentProfile) ?>
+                <?nv var currentCtxItems = shared.ctxProfileItemsJson(currentProfile, isRunning()) ?>
+                <div
+                    class="relative flex h-[74px] w-full rounded-xl bg-accent text-white shadow-[var(--shadow-accent-lg)]"
+                    data-volt-ctx="home-profile"
+                    data-volt-ctx-id={currentId}
+                    data-volt-ctx-title={currentName}
+                    data-volt-ctx-sub={currentCtxSub}
+                    data-volt-ctx-items={currentCtxItems}
+                >
+                    <button
+                        type="button"
+                        @click="startProfile"
+                        disabled={isBusy()}
+                        class="flex min-w-0 flex-1 items-center gap-4 rounded-l-xl px-5 text-left transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-80"
+                    >
+                        {#if isLaunching()}
+                            {@html shared.iconSvg("loader", "size-8 shrink-0 animate-spin")}
+                        {:else}
+                            {@html shared.iconSvg("play", "size-8 shrink-0")}
+                        {/if}
+                        <span class="min-w-0 flex-1">
+                            <span class="block truncate text-[19px] leading-6 font-bold">
+                                {#if isRunning()}
+                                    {shared.tr("home.running")}
+                                {:else if isLaunching()}
+                                    {shared.tr("home.starting")}
+                                {:else}
+                                    {shared.tr("home.launchVersion")} {shared.strOf(currentProfile, "minecraftVersion", "")}
+                                {/if}
+                            </span>
+                            <span class="block truncate text-[13px] leading-5 text-white/80">{shared.strOf(currentProfile, "name", "")}</span>
+                        </span>
+                    </button>
+
+                    <span aria-hidden="true" class="my-3 w-px bg-white/30"></span>
+
+                    <button
+                        type="button"
+                        @click="togglePicker"
+                        title={shared.tr("home.chooseProfile")}
+                        disabled={profiles.length() <= 1 || isLaunching()}
+                        class="grid w-[72px] shrink-0 place-items-center rounded-r-xl transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                        {@html shared.iconSvg("switch", "size-5")}
+                    </button>
+
+                    {#if pickerOpen}
+                        <div class="volt-menu-up absolute right-0 bottom-full z-30 mb-2 grid max-h-[320px] w-[290px] gap-1 overflow-y-auto rounded-xl border border-line-strong bg-surface-strong p-1.5 text-fg shadow-pop">
+                            {#for profile in profiles}
+                                <?nv var pickId = shared.strOf(profile, "id", "") ?>
+                                <?nv var pickName = shared.strOf(profile, "name", "") ?>
+                                <?nv var pickSub = shared.ctxProfileSubtitle(profile) ?>
+                                <?nv var pickCtxItems = shared.ctxProfileItemsJson(profile, isHomeProfileRunning(pickId)) ?>
+                                <button
+                                    type="button"
+                                    @click='chooseProfile(profile["id"])'
+                                    data-volt-ctx="home-profile"
+                                    data-volt-ctx-id={pickId}
+                                    data-volt-ctx-title={pickName}
+                                    data-volt-ctx-sub={pickSub}
+                                    data-volt-ctx-items={pickCtxItems}
+                                    class="flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-surface-3"
+                                    class:bg-accent-soft-strong={isSameProfile(profile, currentProfile)}
+                                    class:text-accent={isSameProfile(profile, currentProfile)}
+                                >
+                                    <span class="min-w-0 flex-1">
+                                        <span class="block truncate text-[14px] font-semibold">{shared.strOf(profile, "name", "")}</span>
+                                        <span class="block truncate text-[12px] text-subtle">{shared.strOf(profile, "minecraftVersion", "")} {shared.loaderName(shared.strOf(profile, "loader", "vanilla"))}</span>
+                                    </span>
+                                    {#if isSameProfile(profile, currentProfile)}
+                                        {@html shared.iconSvg("check", "size-4 shrink-0")}
+                                    {/if}
+                                </button>
+                            {/for}
+                        </div>
+                    {/if}
+                </div>
+
+                {#if launchJob.has("id")}
+                    <?nv var launchProgress = shared.percentInt(shared.floatOf(launchJob, "progress", 0.0)) ?>
+                    <div class="mt-2.5 w-full rounded-lg border border-line bg-surface-strong px-3 py-2">
+                        <div class="flex items-center justify-between text-[12px]">
+                            <span class="truncate font-medium text-fg">{shared.strOf(launchJob, "message", shared.strOf(launchJob, "title", ""))}</span>
+                            <span class="ml-2 text-accent tabular-nums">{launchProgress}%</span>
+                        </div>
+                        <div class="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-surface-3">
+                            <div class="volt-progress-fill h-full rounded-full" style="width: {launchProgress}%"></div>
+                        </div>
+                    </div>
+                {/if}
+            </div>
+        </section>
+
+        <?nv var quickServers = quickPlayServers() ?>
+        <section class="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-line bg-surface px-4 py-2.5">
+            <h3 class="shrink-0 text-[12px] font-bold tracking-[0.16em] text-accent uppercase">Quick Play</h3>
+            {#if quickServers.length() == 0}
+                <span class="text-[13px] text-subtle">{shared.tr("home.noServers")}</span>
+            {:else}
+                <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                    {#for server in quickServers}
+                        <?nv var serverIcon = shared.strOf(server, "icon", "") ?>
+                        <?nv var serverAddr = shared.strOf(server, "address", "") ?>
+                        <?nv var serverTitle = shared.strOf(server, "name", serverAddr) ?>
+                        <?nv var serverCtxItems = shared.ctxServerItemsJson(isBusy()) ?>
+                        <button
+                            type="button"
+                            disabled={isBusy()}
+                            title={serverAddr}
+                            @click='startServer(server["address"], server["name"])'
+                            data-volt-ctx="server"
+                            data-volt-ctx-id={serverAddr}
+                            data-volt-ctx-title={serverTitle}
+                            data-volt-ctx-sub={serverAddr}
+                            data-volt-ctx-copy={serverAddr}
+                            data-volt-ctx-items={serverCtxItems}
+                            class="flex max-w-[240px] items-center gap-2 rounded-lg border border-line bg-surface-3 px-2.5 py-1.5 text-[13.5px] font-semibold text-muted transition-colors hover:bg-line hover:text-fg disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                            {#if serverIcon != ""}
+                                <img src={serverIcon} alt="" class="volt-pixelated size-4 shrink-0 rounded-sm" />
+                            {:else}
+                                <span class="text-subtle">{@html shared.iconSvg("server", "size-4 shrink-0")}</span>
+                            {/if}
+                            <span class="truncate">{serverPillLabel(server)}</span>
+                        </button>
+                    {/for}
+                </div>
+            {/if}
+        </section>
+    {/if}
+</div>

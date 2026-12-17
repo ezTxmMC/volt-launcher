@@ -1,73 +1,51 @@
 # VoltLauncher
 
-A modern Minecraft launcher: multiple accounts, all common mod loaders, and content from Modrinth,
-CurseForge, Technic and FTB.
+A modern, native Minecraft launcher written completely in [Novus](https://github.com/ezTxmMC/novus) —
+combining backend and `.nvh` + [nvh-tailwindcss](https://github.com/ezTxmMC/nvh-tailwindcss) frontend
+into a single standalone desktop application with direct start.
 
-The launcher consists of two parts that talk to each other over a local HTTP service. The architecture
-and the API contract are described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and the state of the
-feature set in [docs/FEATURE-PORT.md](docs/FEATURE-PORT.md).
+Supports multiple Microsoft accounts, skins, all common mod loaders (Vanilla, Fabric, Forge, NeoForge, Quilt),
+Synced Packs, game data management (worlds, servers, screenshots, logs, backups), launcher imports, and content
+from Modrinth, CurseForge, Technic and FTB.
 
-| Part | Contents |
+## Project Structure
+
+| Path | Contents |
 | --- | --- |
-| `app/` | Electron app with React, TypeScript, react-router, Tailwind and Iconify. Starts the backend as a subprocess. |
-| `backend/` | Backend written in [Novus](https://github.com/ezTxmMC/novus): profiles, mods, content, launch, accounts, game data, system. |
-| `bridge/` | Node service that holds the CurseForge API key (see below). |
-| `docs/` | Architecture, API contract, feature state. |
+| `project.nv` | Novus project manifest (`main "src/main.nv"`, `mode "window"`, `nvh-tailwindcss` dependency). |
+| `src/` | Unified Novus source tree: `main.nv` entry point, all backend packages (`core`, `accounts`, `launch`, `mods`, `providers`, `gamedata`, `syncpacks`, `profilemgmt`, `imports`, `logo`, `migration`, `system`, `server`), and the `.nvh` UI (`src/ui/`). |
+| `styles/app.css` | Tailwind CSS 4.3 theme & design tokens compiled via `nvh-tailwindcss`. |
+| `public/` | Static assets (`assets/`) and compiled Tailwind stylesheet (`app.css`). |
+| `bridge/` | Optional Node service that holds the CurseForge developer API key. |
+| `docs/` | Architecture, API contract, import formats. |
 
-## Development
+## Quick Start (Direktstart)
 
-Requirements: Node with pnpm, and the Novus compiler `novusc` on the `PATH`.
-
-```bash
-# 1. Build the backend (creates backend/dist/volt-backend)
-cd backend && scripts/build.sh && scripts/smoke.sh && cd ..
-
-# 2. Start the app (it starts the backend itself)
-cd app && pnpm install && pnpm dev
-
-# UI in the browser with mock data, without a backend
-cd app && pnpm dev:web
-```
-
-Tests for the individual modules are in `backend/tests/` (some need network access, see the script header).
-
-## Packaging
-
-One run builds all targets. The backend binaries are built beforehand for each target:
+Requirement: the Novus compiler `novusc` on your `PATH`.
 
 ```bash
-cd backend && scripts/build-release.sh     # all targets into backend/dist/<os>-<arch>/
-cd app && pnpm package                     # all Linux, Windows and macOS targets into app/release/
-cd app && node scripts/package.mjs win-x64 # a single target only
+# Run directly as a native desktop app
+novusc run
+
+# Or build a standalone native executable and start it
+novusc build
+./volt-launcher
 ```
 
-| Target | Formats | Built on |
-| --- | --- | --- |
-| `linux-x64`, `linux-arm64` | AppImage, deb, rpm, zip, tar.gz, flatpak | Linux (deb/rpm via Docker, see below) |
-| `win-x64`, `win-arm64` | exe (NSIS), msi, zip | Linux with Wine, or Windows |
-| `mac-arm64` | dmg, zip | macOS for the DMG (`app/scripts/package-mac.sh`); ZIP also on Linux |
+### CLI Options
 
-Notes:
-- **deb and rpm** need `dpkg-deb` and `rpmbuild`. On systems without these tools, the build runs in the
-  container `electronuserland/builder` (start it with `docker run`, mounting the project and the Electron cache).
-- **flatpak** needs `flatpak-builder` and the runtimes `org.freedesktop.Platform//24.08`,
-  `org.freedesktop.Sdk//24.08` and `org.electronjs.Electron2.BaseApp//24.08` (per architecture).
-- **macOS DMG** can only be created on macOS (`hdiutil`, `sips`). The builds are neither signed nor notarized.
-- Checksums of all artifacts are in `app/release/SHA256SUMS.txt`.
+```bash
+./volt-launcher                  # Native desktop window (WebKitGTK / WebView2 / WKWebView)
+./volt-launcher --devtools       # Native window with WebView DevTools enabled
+./volt-launcher --serve          # Serve UI in browser on http://localhost:8080 (--port <n>)
+./volt-launcher --build-css      # Rebuild public/app.css via nvh-tailwindcss
+./volt-launcher --selftest       # Headless UI & backend verification
+./volt-launcher --data-dir <dir> # Custom launcher data directory (default ~/.voltlauncher)
+./volt-launcher --api-only --port <n> --token <hex> # Headless JSON API mode
+```
 
-## CurseForge
+## CurseForge Bridge
 
-CurseForge requires a developer key, which does not belong in a client. The `bridge/` service
-holds the key and forwards requests. Put the key in `bridge/.env` and start the service with `npm start`
-in the `bridge/` folder. Default address: `http://localhost:8787` (can be changed in the settings).
-Without the bridge, Modrinth, Technic and FTB remain fully usable, and CurseForge is shown as unavailable.
-
-## Discord presence
-
-This requires a Discord application ID, which is entered in the settings. Without it,
-the launcher reports the status "not configured".
-
-## Notes on the current state
-
-The Java version (`volt-*`, `ui/`) has been replaced by this project. It is preserved in the Git history
-at commit `03a34ad`.
+CurseForge requires a developer key that does not belong in a client. Put the key in `bridge/.env` and start
+the bridge with `npm start` inside `bridge/`. Default address: `http://localhost:8787`. Without the bridge,
+Modrinth, Technic and FTB remain fully usable.

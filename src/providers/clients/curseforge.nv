@@ -1,0 +1,590 @@
+package clients
+
+import src/core
+import json
+import os
+import thread
+import src/providers/common
+
+// CurseForge, through the launcher's bridge (bridge/, setting "bridgeUrl").
+// The bridge holds the API key and mirrors CurseForge's own routes, plus
+// GET /health and GET /v1/files/:fileId.
+
+private final CF_GAME = 432
+private final CF_CLASS_MOD = 6
+private final CF_CLASS_MODPACK = 4471
+private final CF_CLASS_RESOURCEPACK = 12
+private final CF_CLASS_SHADER = 6552
+private final CF_CLASS_DATAPACK = 6945
+private final CF_HEALTH_SECONDS = 60
+
+var cfHealthLock = thread.mutex()
+var cfHealth = {"at": 0, "url": "", "ok": false, "message": ""}
+
+method cfBridgeUrl(): string {
+    var url = "" + core.setting("bridgeUrl")
+    url = url.trim()
+    while (url.endsWith("/")) {
+        url = url.substring(0, url.length() - 1)
+    }
+    return url
+}
+
+method cfHeaders(): map<string, string> {
+    return {"Accept": "application/json"}
+}
+
+method cfHealthStatus(string url, integer statusCode, string body): map<string, object> {
+    if (statusCode != 200) {
+        return {"ok": false, "message": "The CurseForge bridge is not reachable at " + url + ". Start it with 'npm start' in bridge/."}
+    }
+    var parsed = json.tryParse(body)
+    if (common.jbool(parsed, "ok") && common.jbool(parsed, "curseforge")) {
+        return {"ok": true, "message": ""}
+    }
+    var reason = common.jstr(parsed, "reason")
+    var message = "The CurseForge bridge at " + url + " is running but has no working API key"
+    if (reason != "") {
+        message = message + " (" + reason + ")"
+    }
+    return {"ok": false, "message": message}
+}
+
+// {ok, message}: whether the bridge answers and has a working key. Asked at
+// most every 60 seconds (per bridge URL); the request itself runs without
+// the lock.
+method cfStatus(): map<string, object> {
+    var url = cfBridgeUrl()
+    var now = os.time()
+    var cached = {}
+    sync (cfHealthLock) {
+        if (cfHealth["url"] == url && now - cfHealth["at"] < CF_HEALTH_SECONDS) {
+            cached = {"ok": cfHealth["ok"], "message": cfHealth["message"]}
+        }
+    }
+    if (cached.has("ok")) {
+        return cached
+    }
+    var file = common.pvTempFile(".health")
+    var response = common.curlFetch("GET", url + "/health", cfHeaders(), "", file, 5)
+    var text = ""
+    if (os.isFile(file)) {
+        text = os.readFile(file)
+        os.remove(file)
+    }
+    var status = cfHealthStatus(url, common.jint(response, "status", 0), text)
+    sync (cfHealthLock) {
+        cfHealth = {"at": now, "url": url, "ok": status["ok"], "message": status["message"]}
+    }
+    return status
+}
+
+method requireBridge() {
+    var status = cfStatus()
+    if (status["ok"] == false) {
+        core.upstream("" + status["message"])
+    }
+}
+
+method cfGet(string apiPath): object {
+    requireBridge()
+    return common.getJson(cfBridgeUrl() + apiPath, cfHeaders())
+}
+
+method cfPost(string apiPath, object body): object {
+    requireBridge()
+    return common.postJson(cfBridgeUrl() + apiPath, cfHeaders(), body)
+}
+
+method cfClassFor(string kind): integer {
+    if (kind == "modpack") {
+        return CF_CLASS_MODPACK
+    }
+    if (kind == "resourcepack") {
+        return CF_CLASS_RESOURCEPACK
+    }
+    if (kind == "shader") {
+        return CF_CLASS_SHADER
+    }
+    if (kind == "datapack") {
+        return CF_CLASS_DATAPACK
+    }
+    return CF_CLASS_MOD
+}
+
+method cfKindOf(integer classId): string {
+    if (classId == CF_CLASS_MODPACK) {
+        return "modpack"
+    }
+    if (classId == CF_CLASS_RESOURCEPACK) {
+        return "resourcepack"
+    }
+    if (classId == CF_CLASS_SHADER) {
+        return "shader"
+    }
+    if (classId == CF_CLASS_DATAPACK) {
+        return "datapack"
+    }
+    return "mod"
+}
+
+// The game folder files of a CurseForge class land in.
+method cfFolderOf(integer classId): string {
+    if (classId == CF_CLASS_RESOURCEPACK) {
+        return "resourcepacks"
+    }
+    if (classId == CF_CLASS_SHADER) {
+        return "shaderpacks"
+    }
+    if (classId == CF_CLASS_DATAPACK) {
+        return "datapacks"
+    }
+    return "mods"
+}
+
+// CurseForge sortField of a normalised sort id (filters.nv): 1 Featured (relevance),
+// 2 Popularity, 3 Last updated, 4 Name, 6 Total downloads, 11 Release date.
+method cfSortField(string sort): integer {
+    var normalized = sort.toLower()
+    if (normalized == "downloads") {
+        return 6
+    }
+    if (normalized == "newest") {
+        return 11
+    }
+    if (normalized == "updated") {
+        return 3
+    }
+    if (normalized == "name") {
+        return 4
+    }
+    if (normalized == "follows") {
+        return 2
+    }
+    return 1
+}
+
+// Names are sorted A to Z, everything else largest (or newest) first.
+method cfSortOrder(string sort): string {
+    if (sort.toLower() == "name") {
+        return "asc"
+    }
+    return "desc"
+}
+
+// The category part of a search URL. One id is sent as categoryId; several as
+// categoryIds (a JSON array). Only numeric ids apply: Modrinth names do not.
+method cfCategoryParam(string tags): string {
+    var ids = []
+    for (part in tags.split(",")) {
+        var id = part.trim()
+        if (common.isDigits(id) && ids.contains(id) == false) {
+            ids.append(id)
+        }
+    }
+    if (ids.length() == 0) {
+        return ""
+    }
+    if (ids.length() == 1) {
+        return "&categoryId=" + ids[0]
+    }
+    return "&categoryIds=" + common.urlEncode("[" + ids.join(",") + "]")
+}
+
+// The categories of a kind as the bridge lists them: [{id, label}] with CurseForge's
+// numeric category ids. Only the categories of the kind's class (not the class itself).
+method cfCategoryList(string kind): array {
+    var classId = cfClassFor(kind)
+    var response = cfGet("/v1/categories?gameId=" + CF_GAME + "&classId=" + classId)
+    var out = []
+    for (category in common.jarr(response, "data")) {
+        var id = common.jint(category, "id", 0)
+        if (id > 0 && common.jbool(category, "isClass") == false && common.jint(category, "classId", classId) == classId && common.jstr(category, "name") != "") {
+            out.append({"id": "" + id, "label": common.jstr(category, "name")})
+        }
+    }
+    return out
+}
+
+// The lists the Discover filters offer for a CurseForge kind. Game versions are not
+// listed: the bridge does not forward CurseForge's version list (a free text filter stays).
+// Loaders apply to mods and modpacks only.
+method cfFilterLists(string kind): map<string, object> {
+    var loaders = []
+    if (kind == "mod" || kind == "modpack") {
+        loaders = ["fabric", "forge", "neoforge", "quilt"]
+    }
+    return {"categories": cfCategoryList(kind), "gameVersions": [], "loaders": loaders}
+}
+
+method cfLoaderType(string loader): integer {
+    var normalized = loader.toLower()
+    if (normalized == "forge") {
+        return 1
+    }
+    if (normalized == "fabric") {
+        return 4
+    }
+    if (normalized == "quilt") {
+        return 5
+    }
+    if (normalized == "neoforge") {
+        return 6
+    }
+    return 0
+}
+
+method cfLoaderName(integer type): string {
+    if (type == 1) {
+        return "forge"
+    }
+    if (type == 4) {
+        return "fabric"
+    }
+    if (type == 5) {
+        return "quilt"
+    }
+    if (type == 6) {
+        return "neoforge"
+    }
+    return ""
+}
+
+method cfIndexMetadata(object mod): map<string, object> {
+    var gameVersions = []
+    var loaders = []
+    for (index in common.jarr(mod, "latestFilesIndexes")) {
+        var gameVersion = common.jstr(index, "gameVersion")
+        if (gameVersion != "" && gameVersions.contains(gameVersion) == false) {
+            gameVersions.append(gameVersion)
+        }
+        var loaderName = cfLoaderName(common.jint(index, "modLoader", 0))
+        if (loaderName != "" && loaders.contains(loaderName) == false) {
+            loaders.append(loaderName)
+        }
+    }
+    return {"gameVersions": gameVersions, "loaders": loaders}
+}
+
+method cfSummary(object mod, string fallbackKind): map<string, object> {
+    var authors = common.jarr(mod, "authors")
+    var author = ""
+    if (authors.length() > 0) {
+        author = common.jstr(authors[0], "name")
+    }
+    var categories = []
+    for (category in common.jarr(mod, "categories")) {
+        var categoryName = common.jstr(category, "name")
+        if (categoryName != "") {
+            categories.append(categoryName)
+        }
+    }
+    var indexed = cfIndexMetadata(mod)
+    var logo = common.jobj(mod, "logo")
+    var icon = common.jstr(logo, "thumbnailUrl")
+    if (icon == "") {
+        icon = common.jstr(logo, "url")
+    }
+    var kind = fallbackKind
+    if (common.jint(mod, "classId", 0) > 0) {
+        kind = cfKindOf(common.jint(mod, "classId", 0))
+    }
+    return {
+        "provider": "curseforge",
+        "id": common.jstr(mod, "id"),
+        "slug": common.jstr(mod, "slug"),
+        "name": common.jstr(mod, "name"),
+        "summary": common.jstr(mod, "summary"),
+        "iconUrl": icon,
+        "author": author,
+        "downloads": common.jint(mod, "downloadCount", 0),
+        "follows": common.jint(mod, "thumbsUpCount", 0),
+        "kind": kind,
+        "categories": categories,
+        "loaders": indexed["loaders"],
+        "gameVersions": indexed["gameVersions"],
+        "updated": common.jstr(mod, "dateModified")
+    }
+}
+
+// tags: comma separated category ids (cfCategoryParam). sort: a normalised sort id.
+method cfSearch(string query, string kind, string gameVersion, string loader, integer offset, integer limit, string sort, string tags): map<string, object> {
+    var pageSize = limit
+    if (pageSize > 50) {
+        pageSize = 50
+    }
+    var url = "/v1/mods/search?gameId=" + CF_GAME + "&classId=" + cfClassFor(kind)
+    url = url + "&sortField=" + cfSortField(sort) + "&sortOrder=" + cfSortOrder(sort) + "&index=" + offset + "&pageSize=" + pageSize
+    if (query != "") {
+        url = url + "&searchFilter=" + common.urlEncode(query)
+    }
+    if (gameVersion != "") {
+        url = url + "&gameVersion=" + common.urlEncode(gameVersion)
+    }
+    if (loader != "" && cfLoaderType(loader) > 0) {
+        url = url + "&modLoaderType=" + cfLoaderType(loader)
+    }
+    url = url + cfCategoryParam(tags)
+    var response = cfGet(url)
+    var items = []
+    for (mod in common.jarr(response, "data")) {
+        items.append(cfSummary(mod, kind))
+    }
+    return {"total": common.jint(common.jobj(response, "pagination"), "totalCount", items.length()), "items": items}
+}
+
+method cfProject(string id): map<string, object> {
+    var mod = common.jobj(cfGet("/v1/mods/" + common.urlEncode(id)), "data")
+    if (mod.length() == 0) {
+        core.notFound("CurseForge project '" + id + "' not found")
+    }
+    var summary = cfSummary(mod, "mod")
+    var gallery = []
+    for (screenshot in common.jarr(mod, "screenshots")) {
+        var screenshotUrl = common.jstr(screenshot, "url")
+        if (screenshotUrl != "") {
+            gallery.append(screenshotUrl)
+        }
+    }
+    var links = {}
+    var rawLinks = common.jobj(mod, "links")
+    for (pair in [["website", "websiteUrl"], ["issues", "issuesUrl"], ["source", "sourceUrl"], ["wiki", "wikiUrl"]]) {
+        if (common.jstr(rawLinks, pair[1]) != "") {
+            links[pair[0]] = common.jstr(rawLinks, pair[1])
+        }
+    }
+    // The description is HTML; the launcher shows Markdown (htmltext.nv). The summary is plain text.
+    var descriptionHtml = common.jstr(mod, "descriptionHtml")
+    var description = common.jstr(mod, "summary")
+    if (descriptionHtml != "") {
+        description = common.htmlToMarkdown(descriptionHtml)
+    }
+    summary["description"] = description
+    summary["gallery"] = gallery
+    summary["links"] = links
+    return summary
+}
+
+// The CDN path every launcher falls back to when downloadUrl is null.
+method cfDownloadUrl(object file): string {
+    var url = common.jstr(file, "downloadUrl")
+    if (url != "") {
+        return url
+    }
+    var id = common.jstr(file, "id")
+    var name = common.jstr(file, "fileName")
+    if (id == "" || name == "" || id.length() < 4) {
+        return ""
+    }
+    var head = id.substring(0, id.length() - 3)
+    var tail = "" + parseInt(id.substring(id.length() - 3, id.length()))
+    return "https://edge.forgecdn.net/files/" + head + "/" + tail + "/" + common.urlEncode(name)
+}
+
+method cfRelation(integer type): string {
+    if (type == 3) {
+        return "required"
+    }
+    if (type == 4) {
+        return "embedded"
+    }
+    if (type == 5) {
+        return "incompatible"
+    }
+    return "optional"
+}
+
+method cfVersionTags(object file): map<string, object> {
+    var gameVersions = []
+    var loaders = []
+    for (value in common.stringList(common.jarr(file, "gameVersions"))) {
+        var lower = value.toLower()
+        if (cfLoaderType(lower) > 0 || lower == "liteloader" || lower == "cauldron") {
+            loaders.append(lower)
+            continue
+        }
+        gameVersions.append(value)
+    }
+    return {"gameVersions": gameVersions, "loaders": loaders}
+}
+
+method cfFileHashes(object file): map<string, string> {
+    var sha1 = ""
+    var md5 = ""
+    for (entry in common.jarr(file, "hashes")) {
+        // algo 1 = SHA-1, 2 = MD5
+        var algo = common.jint(entry, "algo", 0)
+        if (algo == 1 && sha1 == "") {
+            sha1 = common.jstr(entry, "value")
+        }
+        if (algo == 2 && md5 == "") {
+            md5 = common.jstr(entry, "value")
+        }
+    }
+    return {"sha1": sha1, "md5": md5}
+}
+
+method cfDependencies(object file): array {
+    var deps = []
+    for (dep in common.jarr(file, "dependencies")) {
+        deps.append({
+            "projectId": common.jstr(dep, "modId"),
+            "versionId": "",
+            "fileName": "",
+            "dependencyType": cfRelation(common.jint(dep, "relationType", 0))
+        })
+    }
+    return deps
+}
+
+method cfVersion(object file): map<string, object> {
+    var tags = cfVersionTags(file)
+    var hashes = cfFileHashes(file)
+    var releaseCode = common.jint(file, "releaseType", 1)
+    var releaseType = "release"
+    if (releaseCode == 2) {
+        releaseType = "beta"
+    }
+    if (releaseCode == 3) {
+        releaseType = "alpha"
+    }
+    var display = common.jstr(file, "displayName")
+    if (display == "") {
+        display = common.jstr(file, "fileName")
+    }
+    return {
+        "id": common.jstr(file, "id"),
+        "projectId": common.jstr(file, "modId"),
+        "name": display,
+        "versionNumber": display,
+        "gameVersions": tags["gameVersions"],
+        "loaders": tags["loaders"],
+        "releaseType": releaseType,
+        "fileName": common.jstr(file, "fileName"),
+        "downloadUrl": cfDownloadUrl(file),
+        "sha1": hashes["sha1"],
+        "md5": hashes["md5"],
+        "size": common.jint(file, "fileLength", 0),
+        "datePublished": common.jstr(file, "fileDate"),
+        "dependencies": cfDependencies(file)
+    }
+}
+
+method cfVersions(string projectId, string gameVersion, string loader): array {
+    var url = "/v1/mods/" + common.urlEncode(projectId) + "/files?pageSize=50"
+    if (gameVersion != "") {
+        url = url + "&gameVersion=" + common.urlEncode(gameVersion)
+    }
+    if (loader != "" && cfLoaderType(loader) > 0) {
+        url = url + "&modLoaderType=" + cfLoaderType(loader)
+    }
+    var out = []
+    for (file in common.jarr(cfGet(url), "data")) {
+        out.append(cfVersion(file))
+    }
+    return out
+}
+
+method cfVersionById(string fileId): map<string, object> {
+    if (common.isDigits(fileId) == false) {
+        core.badRequest("a CurseForge version id is a number")
+    }
+    var file = common.jobj(cfGet("/v1/files/" + fileId), "data")
+    if (file.length() == 0) {
+        core.notFound("CurseForge file '" + fileId + "' not found")
+    }
+    return cfVersion(file)
+}
+
+// Bulk lookup of file objects by id, in batches of 200.
+method cfFilesById(array fileIds): map<string, object> {
+    var out = {}
+    var i = 0
+    while (i < fileIds.length()) {
+        var batch = common.pageOf(fileIds, i, 200)
+        for (file in common.jarr(cfPost("/v1/mods/files", {"fileIds": batch}), "data")) {
+            out[common.jstr(file, "id")] = file
+        }
+        i = i + 200
+    }
+    return out
+}
+
+// Bulk lookup of project objects by id, in batches of 200.
+method cfModsById(array modIds): map<string, object> {
+    var out = {}
+    var i = 0
+    while (i < modIds.length()) {
+        var batch = common.pageOf(modIds, i, 200)
+        for (mod in common.jarr(cfPost("/v1/mods", {"modIds": batch}), "data")) {
+            out[common.jstr(mod, "id")] = mod
+        }
+        i = i + 200
+    }
+    return out
+}
+
+// Batch lookup of CurseForge project icon URLs ({"<projectId>": "<iconUrl>"}).
+method cfProjectIcons(array projectIds): map<string, string> {
+    var numericIds = []
+    for (rawId in projectIds) {
+        var textId = "" + rawId
+        if (common.isDigits(textId)) {
+            numericIds.append(json.parse(textId))
+        }
+    }
+    var out = {}
+    if (numericIds.length() == 0) {
+        return out
+    }
+    var modsById = cfModsById(numericIds)
+    for (modId in modsById) {
+        var logo = common.jobj(modsById[modId], "logo")
+        var iconUrl = common.jstr(logo, "thumbnailUrl")
+        if (iconUrl == "") {
+            iconUrl = common.jstr(logo, "url")
+        }
+        out[modId] = iconUrl
+    }
+    return out
+}
+
+// The project ids CurseForge knows for these file fingerprints.
+method cfProjectsByFingerprint(array fingerprints): array {
+    var out = []
+    if (fingerprints.length() == 0) {
+        return out
+    }
+    var data = common.jobj(cfPost("/v1/fingerprints", {"fingerprints": fingerprints}), "data")
+    for (match in common.jarr(data, "exactMatches")) {
+        var pid = common.jstr(match, "id")
+        if (pid == "") {
+            pid = common.jstr(common.jobj(match, "file"), "modId")
+        }
+        if (pid != "" && out.contains(pid) == false) {
+            out.append(pid)
+        }
+    }
+    return out
+}
+
+// Full fingerprint matches: [{fingerprint, modId, file}].
+method cfFingerprintMatches(array fingerprints): array {
+    var out = []
+    if (fingerprints.length() == 0) {
+        return out
+    }
+    var data = common.jobj(cfPost("/v1/fingerprints", {"fingerprints": fingerprints}), "data")
+    for (match in common.jarr(data, "exactMatches")) {
+        var file = common.jobj(match, "file")
+        var modId = common.jstr(match, "id")
+        if (modId == "") {
+            modId = common.jstr(file, "modId")
+        }
+        var fp = common.jint(file, "fileFingerprint", 0)
+        if (modId != "" && file.length() > 0) {
+            out.append({"fingerprint": fp, "modId": modId, "file": file})
+        }
+    }
+    return out
+}
