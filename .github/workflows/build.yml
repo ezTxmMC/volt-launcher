@@ -1,7 +1,8 @@
-# Reusable build & bundle workflow for the unified native Novus VoltLauncher app.
+# Reusable core build & bundle workflow for the unified native Novus VoltLauncher app.
 # Uses `novusc bundle` (Novus v0.1.0-pre.alpha.11+) with project.nv metadata & app icon
-# to build and package installers/archives for Linux (x64, arm64), Windows (x64, arm64),
-# and macOS (arm64), uploading assets-* artifacts for release.yml and beta.yml.
+# to build and package installers/archives for Linux (x64, arm64) and Windows (x64, arm64),
+# uploading assets-* artifacts for release.yml and beta.yml.
+# macOS arm64 is built independently via build-macos.yml so releases are never blocked by macOS runner queues.
 
 name: Build
 
@@ -247,59 +248,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: assets-windows-x64
-          path: upload/*
-          if-no-files-found: error
-
-  macos-arm64:
-    name: Bundle macOS arm64
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Cache Novus compiler
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/novus-bin
-          key: novus-v2-${{ env.NOVUS_VERSION }}-${{ runner.os }}-${{ runner.arch }}
-
-      - name: Install novusc
-        env:
-          NOVUS_BIN_DIR: ${{ runner.temp }}/novus-bin
-        run: |
-          bash scripts/install-novus.sh
-          echo "$NOVUS_BIN_DIR" >> "$GITHUB_PATH"
-
-      - name: Cache Novus dependencies
-        uses: actions/cache@v4
-        with:
-          path: ~/.novus/deps
-          key: novus-deps-${{ hashFiles('project.nv') }}
-
-      - name: Fetch Novus dependencies
-        run: novusc deps
-
-      - name: Resolve and apply build version
-        id: ver
-        run: |
-          if [ -n "${{ inputs.version }}" ]; then
-            python3 scripts/set-version.py --set "${{ inputs.version }}"
-          fi
-          VERSION="$(python3 scripts/set-version.py --get)"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
-      - name: Smoke test macOS arm64 binary
-        run: |
-          novusc build --offline -o volt-launcher
-          VOLT_BIN=./volt-launcher VOLT_EXPECT_VERSION="${{ steps.ver.outputs.version }}" novusc test --timeout 120000 tests/integration/smoke_test.nv
-
-      - name: Bundle macOS arm64 (pkg, dmg, zip)
-        run: |
-          novusc bundle -f macos --arch arm64 --offline --quiet -o upload
-          find upload -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} +
-          ls -lh upload
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: assets-macos-arm64
           path: upload/*
           if-no-files-found: error

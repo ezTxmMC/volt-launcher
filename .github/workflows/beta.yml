@@ -1,6 +1,6 @@
-# Beta workflow: every commit pushed to master builds all native installers with the next version
+# Beta workflow: every commit pushed to master builds native installers with the next version
 # and a -dev.<first 10 characters of the commit> suffix, then replaces the rolling "dev" pre-release.
-# The launcher's updater (beta updates on) reads its latest.json to fetch the newest successful commit.
+# Linux & Windows publish immediately; macOS arm64 runs in parallel as an optional follow-up.
 
 name: Beta
 
@@ -15,7 +15,7 @@ permissions:
 
 concurrency:
   group: beta
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 defaults:
   run:
@@ -96,3 +96,45 @@ jobs:
             --target "$GITHUB_SHA" --prerelease \
             --title "Dev build $VERSION" \
             --notes "Automatic build of master (commit ${GITHUB_SHA:0:10}). Version $VERSION. Not for production use."
+
+  macos-followup:
+    needs: version
+    uses: ./.github/workflows/build-macos.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+
+  attach-macos:
+    name: Attach macOS arm64 follow-up to dev
+    needs: [version, publish, macos-followup]
+    if: ${{ always() && needs.publish.result == 'success' && needs.macos-followup.outputs.built == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: assets-macos-arm64
+          path: macos-assets
+
+      - name: Upload macOS assets to dev release if still current
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          CURRENT_TITLE="$(gh release view dev --json name -q .name 2>/dev/null || true)"
+          if [ "$CURRENT_TITLE" != "Dev build $VERSION" ]; then
+            echo "dev release moved on ($CURRENT_TITLE != Dev build $VERSION); skipping stale macOS attach"
+            exit 0
+          fi
+          mkdir -p merged
+          gh release download dev --dir merged --clobber
+          rm -f merged/latest.json merged/SHA256SUMS.txt
+          cp macos-assets/* merged/
+          python3 scripts/make-manifest.py --dir merged --version "$VERSION" --out merged/latest.json \
+            --notes "Dev build of master, commit ${GITHUB_SHA:0:10}"
+          (cd merged && sha256sum $(ls | grep -v '^latest.json$') > SHA256SUMS.txt)
+          cat merged/SHA256SUMS.txt
+          gh release upload dev macos-assets/* merged/latest.json merged/SHA256SUMS.txt --clobber

@@ -1,10 +1,12 @@
-# Release workflow: runs on every tag push like v0.3.0 and publishes the native installers
+# Release workflow: runs on every tag push like 0.3.0 / v0.3.0 and publishes native installers
 # as a GitHub release together with latest.json and SHA256SUMS.txt.
 #
 # Jobs:
-#   check-version  verifies the tag matches project.nv
-#   build          build.yml: builds and packages all platforms
-#   release        generates latest.json + SHA256SUMS.txt and creates/updates the GitHub release
+#   check-version   verifies the tag matches project.nv
+#   build           build.yml: builds Linux (x64, arm64) & Windows (x64, arm64)
+#   release         publishes the GitHub release immediately with Linux & Windows assets
+#   macos-followup  build-macos.yml: runs in parallel as optional non-blocking macOS arm64 build
+#   attach-macos    appends macOS assets & refreshes latest.json / SHA256SUMS.txt once macOS finishes
 
 name: Release
 
@@ -81,3 +83,38 @@ jobs:
             gh release create "$GITHUB_REF_NAME" assets/* \
               --verify-tag --title "VoltLauncher $GITHUB_REF_NAME" --generate-notes "${PRERELEASE[@]}"
           fi
+
+  macos-followup:
+    needs: check-version
+    uses: ./.github/workflows/build-macos.yml
+    with:
+      version: ${{ github.ref_name }}
+
+  attach-macos:
+    name: Attach macOS arm64 follow-up
+    needs: [release, macos-followup]
+    if: ${{ always() && needs.release.result == 'success' && needs.macos-followup.outputs.built == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: assets-macos-arm64
+          path: macos-assets
+
+      - name: Upload macOS assets and refresh latest.json & SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p merged
+          gh release download "$GITHUB_REF_NAME" --dir merged --clobber
+          rm -f merged/latest.json merged/SHA256SUMS.txt
+          cp macos-assets/* merged/
+          VERSION="${GITHUB_REF_NAME#v}"
+          python3 scripts/make-manifest.py --dir merged --version "$VERSION" --out merged/latest.json
+          (cd merged && sha256sum $(ls | grep -v '^latest.json$') > SHA256SUMS.txt)
+          cat merged/SHA256SUMS.txt
+          gh release upload "$GITHUB_REF_NAME" macos-assets/* merged/latest.json merged/SHA256SUMS.txt --clobber
