@@ -1,7 +1,6 @@
-# Optional macOS arm64 build & follow-up delivery workflow.
+# Reusable optional macOS arm64 build workflow.
 # Runs independently of Linux/Windows so releases are never blocked when macOS
-# runners are queued or unavailable. Can also be dispatched manually to attach
-# macOS bundles to an existing GitHub release tag afterwards.
+# runners are queued or unavailable.
 
 name: Build macOS
 
@@ -13,22 +12,15 @@ on:
         type: string
         required: false
         default: ''
+      ref:
+        description: 'Git ref or tag to check out; empty uses the caller commit'
+        type: string
+        required: false
+        default: ''
     outputs:
       built:
         description: 'true when macOS arm64 bundles were built and uploaded'
         value: ${{ jobs.macos-arm64.outputs.built }}
-  workflow_dispatch:
-    inputs:
-      release_tag:
-        description: 'Existing GitHub release tag to attach macOS assets to (e.g. 0.3.0); leave empty to only build artifact'
-        type: string
-        required: false
-        default: ''
-      version:
-        description: 'Optional version override; defaults to release_tag or project.nv'
-        type: string
-        required: false
-        default: ''
 
 permissions:
   contents: read
@@ -48,11 +40,10 @@ jobs:
     timeout-minutes: 45
     outputs:
       built: ${{ steps.upload.outcome == 'success' }}
-      version: ${{ steps.ver.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.release_tag != '' && inputs.release_tag || github.sha }}
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Cache Novus compiler
         uses: actions/cache@v4
@@ -79,12 +70,8 @@ jobs:
       - name: Resolve and apply build version
         id: ver
         run: |
-          TARGET_VER="${{ inputs.version }}"
-          if [ -z "$TARGET_VER" ] && [ -n "${{ inputs.release_tag }}" ] && [ "${{ inputs.release_tag }}" != "dev" ]; then
-            TARGET_VER="${{ inputs.release_tag }}"
-          fi
-          if [ -n "$TARGET_VER" ]; then
-            python3 scripts/set-version.py --set "$TARGET_VER"
+          if [ -n "${{ inputs.version }}" ]; then
+            python3 scripts/set-version.py --set "${{ inputs.version }}"
           fi
           VERSION="$(python3 scripts/set-version.py --get)"
           echo "Building VoltLauncher macOS arm64 $VERSION"
@@ -108,33 +95,3 @@ jobs:
           name: assets-macos-arm64
           path: upload/*
           if-no-files-found: error
-
-  attach-dispatched:
-    name: Attach macOS arm64 to existing Release
-    needs: macos-arm64
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && needs.macos-arm64.outputs.built == 'true' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: assets-macos-arm64
-          path: macos-assets
-
-      - name: Merge macOS assets into release and refresh manifest
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.release_tag }}
-          VERSION: ${{ needs.macos-arm64.outputs.version }}
-        run: |
-          mkdir -p merged
-          gh release download "$TAG" --dir merged --clobber
-          rm -f merged/latest.json merged/SHA256SUMS.txt
-          cp macos-assets/* merged/
-          python3 scripts/make-manifest.py --dir merged --version "$VERSION" --out merged/latest.json
-          (cd merged && sha256sum $(ls | grep -v '^latest.json$') > SHA256SUMS.txt)
-          cat merged/SHA256SUMS.txt
-          gh release upload "$TAG" macos-assets/* merged/latest.json merged/SHA256SUMS.txt --clobber

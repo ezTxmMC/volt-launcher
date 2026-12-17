@@ -1,0 +1,57 @@
+# Manual macOS arm64 follow-up delivery for an existing GitHub release tag (e.g. 0.3.0).
+
+name: Deliver macOS Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Existing GitHub release tag to attach macOS arm64 bundles to (e.g. 0.3.0)'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  macos-build:
+    uses: ./.github/workflows/build-macos.yml
+    with:
+      version: ${{ inputs.release_tag }}
+      ref: ${{ inputs.release_tag }}
+
+  attach-macos:
+    name: Attach macOS arm64 to ${{ inputs.release_tag }}
+    needs: macos-build
+    if: ${{ needs.macos-build.outputs.built == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: assets-macos-arm64
+          path: macos-assets
+
+      - name: Upload macOS assets and refresh latest.json & SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          mkdir -p merged
+          gh release download "$TAG" --dir merged --clobber
+          rm -f merged/latest.json merged/SHA256SUMS.txt
+          cp macos-assets/* merged/
+          VERSION="${TAG#v}"
+          python3 scripts/make-manifest.py --dir merged --version "$VERSION" --out merged/latest.json
+          (cd merged && sha256sum $(ls | grep -v '^latest.json$') > SHA256SUMS.txt)
+          cat merged/SHA256SUMS.txt
+          gh release upload "$TAG" macos-assets/* merged/latest.json merged/SHA256SUMS.txt --clobber
