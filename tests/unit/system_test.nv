@@ -239,7 +239,39 @@ method testManifestParsingDevChannelAndVerify() {
     // Offline update routes
     var page2 = system.route("POST", ["updates", "open-release"], {}, {})
     test.assertTrue(page2["status"] == 200 && page2["body"]["url"] == RELEASE_PAGE, "POST open-release answers release page")
+    var kindResp = system.route("GET", ["updates", "kind"], {}, {})
+    test.assertTrue(kindResp["status"] == 200 && kindResp["body"].has("kind") && kindResp["body"].has("asset") && kindResp["body"].has("oneClick"), "GET updates/kind returns install metadata")
     test.assertEqual(codeOf(TrapSystemRoute{verb = "GET", segments = ["updates", "download"]}), "bad_request", "GET download -> bad_request")
+    test.assertEqual(codeOf(TrapSystemRoute{verb = "GET", segments = ["updates", "apply"]}), "bad_request", "GET apply -> bad_request")
+    test.assertEqual(codeOf(TrapSystemRoute{verb = "POST", segments = ["updates", "apply"]}), "bad_request", "POST apply with empty path -> bad_request")
+
+    // Install kind & path confinement checks
+    test.assertEqual(system.systemMacBundlePath("/Applications/VoltLauncher.app/Contents/MacOS/volt-launcher"), "/Applications/VoltLauncher.app", "macOS bundle extraction")
+    test.assertEqual(system.systemMacBundlePath("/usr/bin/volt-launcher"), "", "non-bundle path returns empty")
+    test.assertEqual(system.systemAssetKindFor("deb"), "deb", "deb asset kind")
+    test.assertEqual(system.systemAssetKindFor("rpm"), "rpm", "rpm asset kind")
+    test.assertEqual(system.systemAssetKindFor("appimage"), "installer", "appimage asset kind")
+    test.assertTrue(system.systemIsOneClickKind("appimage") && system.systemIsOneClickKind("deb") && system.systemIsOneClickKind("windows-installer") && system.systemIsOneClickKind("mac-app"), "one-click kinds recognized")
+    test.assertFalse(system.systemIsOneClickKind("manual") || system.systemIsOneClickKind("flatpak"), "manual and flatpak are download-only")
+
+    var updatesDir = core.ensureDir(path.join(dataDir, "updates"))
+    var insideUpdate = path.join(updatesDir, "voltlauncher-0.3.2.AppImage")
+    os.writeFile(insideUpdate, "update-bytes")
+    test.assertEqual(system.systemOwnedUpdateFile(insideUpdate), os.realpath(insideUpdate), "file inside updates dir accepted")
+    var outsideUpdate = path.join(work, "outside.AppImage")
+    os.writeFile(outsideUpdate, "outside-bytes")
+    var outsideApply = core.runTrapped(TrapSystemRoute{verb = "POST", segments = ["updates", "apply"]})
+    test.assertTrue(outsideApply.failed(), "empty apply path rejected")
+    var ownedOutside = core.runTrapped(TrapOwnedUpdate{requested = outsideUpdate})
+    test.assertTrue(ownedOutside.failed() && core.decodeFailure(ownedOutside.error())["code"] == "bad_request", "outside updates file rejected")
 
     os.removeAll(work)
+}
+
+define class TrapOwnedUpdate {
+    private string requested: get, set
+
+    method run(): object {
+        return system.systemOwnedUpdateFile(requested)
+    }
 }

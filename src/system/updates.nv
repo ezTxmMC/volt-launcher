@@ -12,13 +12,15 @@ import thread
 import time
 import src/launch/meta
 
-// Launcher updates from GitHub releases (a latest.json manifest in Lumen IDE's format, written by
-// app/scripts/make-manifest.mjs and uploaded with the installers). The installer for this
-// platform is downloaded into <dataDir>/updates and checked against the manifest; the app
-// applies it (app/src/main/updater.ts).
+// Launcher updates from GitHub releases (a latest.json manifest written by
+// scripts/make-manifest.py and uploaded with the installers). The installer for this
+// platform is downloaded into <dataDir>/updates, verified against size + SHA-512, and
+// applied in place via apply.nv (AppImage, .deb, .rpm, Windows installer, macOS .app).
 //
 //   GET  /api/updates[?force=1]        UpdateInfo, cached for 10 minutes unless forced
+//   GET  /api/updates/kind             {kind, asset, oneClick}
 //   POST /api/updates/download         [{kind: installer|deb|rpm}] Job (202) -> result {path, fileName, directory, verified}
+//   POST /api/updates/apply            {path} -> {ok, restarting, manual, kind, path, directory, message}
 //   POST /api/updates/open-release     {url} of the release page
 //
 // The manifest (SYSTEM_UPDATE_MANIFEST_URL, fixed) reads:
@@ -620,7 +622,22 @@ method systemUpdatePublic(map<string, object> info): map<string, object> {
         assets.append(copy)
     }
     out["assets"] = assets
+    var kindInfo = systemUpdateKindInfo()
+    out["installKind"] = kindInfo["kind"]
+    out["installAsset"] = kindInfo["asset"]
+    out["oneClick"] = kindInfo["oneClick"]
     return out
+}
+
+method systemCachedReleasePage(): string {
+    var page = ""
+    sync (systemUpdateLock) {
+        page = systemText(systemUpdateCache, "releaseUrl")
+    }
+    if (page != "") {
+        return page
+    }
+    return SYSTEM_UPDATE_RELEASE_PAGE
 }
 
 // --- download job -----------------------------------------------------------------
@@ -669,6 +686,10 @@ method systemDownloadUpdate(string jobId, string url, string assetName, string s
     var dir = core.ensureDir(path.join(core.dataDir(), "updates"))
     var fileName = systemSafeFileName(assetName)
     var target = path.join(dir, fileName)
+    if (os.isFile(target) && os.fileSize(target) == size && meta.launchFileDigest(target, "sha512") == sha512Hex) {
+        core.jobProgress(jobId, 1.0, "Geladen")
+        return {"path": target, "fileName": fileName, "directory": dir, "verified": true}
+    }
     var temp = target + ".part-" + crypto.hex(crypto.random(4))
     core.jobProgress(jobId, 0.0, "Lade " + fileName)
     var last = ""
@@ -788,17 +809,33 @@ method systemUpdatesRoute(string verb, array<string> segments, map<string, strin
         }
         return core.ok(systemUpdatePublic(systemUpdateCheck(force)))
     }
+    if (segments.length() == 2 && segments[1] == "kind") {
+        if (verb != "GET") {
+            return core.methodNotAllowed(verb, segments)
+        }
+        return core.ok(systemUpdateKindInfo())
+    }
     if (segments.length() == 2 && segments[1] == "download") {
         if (verb != "POST") {
             return core.methodNotAllowed(verb, segments)
         }
         return systemStartUpdateDownload(body)
     }
+    if (segments.length() == 2 && segments[1] == "apply") {
+        if (verb != "POST") {
+            return core.methodNotAllowed(verb, segments)
+        }
+        var requestedPath = ""
+        if (core.isMap(body)) {
+            requestedPath = systemText(body, "path")
+        }
+        return core.ok(systemApplyUpdate(requestedPath))
+    }
     if (segments.length() == 2 && segments[1] == "open-release") {
         if (verb != "POST") {
             return core.methodNotAllowed(verb, segments)
         }
-        return core.ok({"url": SYSTEM_UPDATE_RELEASE_PAGE})
+        return core.ok({"url": systemCachedReleasePage()})
     }
     core.notFound("no such endpoint")
     return {}

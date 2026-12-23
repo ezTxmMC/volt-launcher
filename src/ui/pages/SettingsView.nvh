@@ -73,6 +73,16 @@ ref map<string, object> discordStatus = {}
 ref map<string, object> updateInfo = {}
 ref bool updateChecking = false
 ref bool updateDownloading = false
+ref string updateJobId = ""
+ref integer updateProgress = 0
+ref string updateDownloadedPath = ""
+ref string updateDownloadedName = ""
+ref string updateDownloadedDir = ""
+ref bool updateApplying = false
+ref bool updateRestarting = false
+ref string updateError = ""
+ref bool updateManualNotice = false
+ref bool updateInstallAfter = false
 ref array directories = []
 ref bool confirmReset = false
 
@@ -84,6 +94,7 @@ method mount() {
 method onBridge(string event, object data) {
     if (event == "volt:live") {
         reconcileJavaInstalls()
+        reconcileUpdateDownload()
         return
     }
     if (event != "volt:async") {
@@ -104,6 +115,10 @@ method handleAsyncResult(string tag, map<string, object> response) {
     }
     if (tag == "cfg:updateDl") {
         handleUpdateDownloadResult(response)
+        return
+    }
+    if (tag == "cfg:updateApply") {
+        handleUpdateApplyResult(response)
         return
     }
     clearLoadingFlag(tag)
@@ -231,6 +246,7 @@ method setSection(string nextSection) {
     }
     if (nextSection == "updates") {
         updateChecking = true
+        syncRunningUpdateJob()
         shared.asyncGet("cfg:updates", "/api/updates")
         return
     }
@@ -869,26 +885,178 @@ method toggleBetaUpdates() {
     checkUpdatesForce()
 }
 
+method syncRunningUpdateJob() {
+    if (updateJobId != "") {
+        reconcileUpdateDownload()
+        return
+    }
+    for (job in shared.liveJobs()) {
+        if (shared.strOf(job, "kind", "") == "update-download" && shared.strOf(job, "state", "") == "running") {
+            updateJobId = shared.strOf(job, "id", "")
+            updateDownloading = true
+            updateProgress = shared.percentInt(shared.floatOf(job, "progress", 0.0))
+            return
+        }
+    }
+}
+
+method updateOneClick(): bool {
+    return shared.boolOf(updateInfo, "oneClick", false)
+}
+
+method updateBusy(): bool {
+    return updateDownloading || updateApplying || updateRestarting
+}
+
+method updateBarWidth(): integer {
+    if (updateProgress < 12) {
+        return 12
+    }
+    return updateProgress
+}
+
+method updateActionLabel(): string {
+    if (updateRestarting) {
+        return shared.tr("settings.upd.restarting")
+    }
+    if (updateApplying) {
+        return shared.tr("settings.upd.installing")
+    }
+    if (updateDownloading) {
+        return shared.tr("settings.upd.downloading")
+    }
+    var baseLabel = shared.tr("settings.upd.download")
+    if (updateOneClick()) {
+        baseLabel = shared.tr("settings.upd.installNow")
+    }
+    var assetSize = shared.intOf(updateInfo, "assetSize", 0)
+    if (assetSize > 0) {
+        return baseLabel + " (" + shared.formatBytes(assetSize) + ")"
+    }
+    return baseLabel
+}
+
 method checkUpdatesForce() {
     updateChecking = true
+    updateError = ""
     shared.asyncGetQ("cfg:updatesForce", "/api/updates", {"force": "1"})
 }
 
 method startUpdateDownload() {
-    if (updateDownloading) {
+    if (updateBusy()) {
         return
     }
     updateDownloading = true
-    shared.asyncPost("cfg:updateDl", "/api/updates/download", {})
+    updateProgress = 0
+    updateError = ""
+    updateManualNotice = false
+    updateDownloadedPath = ""
+    updateDownloadedName = ""
+    updateDownloadedDir = ""
+    updateInstallAfter = updateOneClick()
+    var assetKind = shared.strOf(updateInfo, "installAsset", "installer")
+    shared.asyncPost("cfg:updateDl", "/api/updates/download", {"kind": assetKind})
 }
 
 method handleUpdateDownloadResult(map<string, object> response) {
-    updateDownloading = false
     if (shared.boolOf(response, "ok", false) == false) {
-        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("settings.upd.downloadFailed")))
+        updateDownloading = false
+        updateInstallAfter = false
+        var errMsg = shared.strOf(response, "error", shared.tr("settings.upd.downloadFailed"))
+        updateError = errMsg
+        shared.toastAdd("error", errMsg)
         return
     }
+    var job = shared.mapOf(response, "body")
+    updateJobId = shared.strOf(job, "id", "")
     shared.toastAdd("info", shared.tr("settings.upd.downloading"))
+    reconcileUpdateDownload()
+}
+
+method reconcileUpdateDownload() {
+    if (updateJobId == "") {
+        return
+    }
+    var job = shared.liveJobById(updateJobId)
+    if (job.has("state") == false) {
+        return
+    }
+    var state = shared.strOf(job, "state", "")
+    if (state == "running") {
+        updateProgress = shared.percentInt(shared.floatOf(job, "progress", 0.0))
+        return
+    }
+    updateJobId = ""
+    updateDownloading = false
+    if (state == "done") {
+        finishUpdateDownload(shared.mapOf(job, "result"))
+        return
+    }
+    updateInstallAfter = false
+    var errMsg = shared.strOf(job, "error", shared.tr("settings.upd.downloadFailed"))
+    updateError = errMsg
+    shared.toastAdd("error", errMsg)
+}
+
+method finishUpdateDownload(map<string, object> result) {
+    updateProgress = 100
+    updateDownloadedPath = shared.strOf(result, "path", "")
+    updateDownloadedName = shared.strOf(result, "fileName", "")
+    updateDownloadedDir = shared.strOf(result, "directory", "")
+    if (updateInstallAfter && updateDownloadedPath != "") {
+        updateInstallAfter = false
+        applyDownloadedUpdate()
+        return
+    }
+    updateInstallAfter = false
+    updateManualNotice = updateOneClick() == false
+    shared.toastAdd("success", shared.tr("settings.upd.downloaded") + " " + updateDownloadedName)
+}
+
+method applyDownloadedUpdate() {
+    if (updateDownloadedPath == "" || updateApplying || updateRestarting) {
+        return
+    }
+    updateApplying = true
+    updateError = ""
+    updateManualNotice = false
+    shared.saveWindowStateNow()
+    shared.asyncPost("cfg:updateApply", "/api/updates/apply", {"path": updateDownloadedPath})
+}
+
+method handleUpdateApplyResult(map<string, object> response) {
+    if (shared.boolOf(response, "ok", false) == false) {
+        updateApplying = false
+        var errMsg = shared.strOf(response, "error", shared.tr("settings.upd.installFailed"))
+        updateError = errMsg
+        shared.toastAdd("error", errMsg)
+        return
+    }
+    var body = shared.mapOf(response, "body")
+    if (shared.boolOf(body, "ok", false)) {
+        updateApplying = false
+        updateRestarting = true
+        shared.toastAdd("success", shared.tr("settings.upd.restarting"))
+        return
+    }
+    updateApplying = false
+    if (shared.boolOf(body, "manual", false)) {
+        updateManualNotice = true
+        var dirPath = shared.strOf(body, "directory", updateDownloadedDir)
+        if (dirPath != "") {
+            shared.openFolderPath(dirPath)
+        }
+        return
+    }
+    var detail = shared.strOf(body, "message", shared.tr("settings.upd.installFailed"))
+    updateError = detail
+    shared.toastAdd("error", detail)
+}
+
+method openUpdateFolder() {
+    if (updateDownloadedDir != "") {
+        shared.openFolderPath(updateDownloadedDir)
+    }
 }
 
 method openReleasePage() {
@@ -1616,43 +1784,112 @@ method resetAllSettings() {
                 </div>
 
             {:else if section == "updates"}
+                <?nv var updateAvail = shared.boolOf(updateInfo, "available", false) ?>
+                <?nv var updateCanDl = shared.boolOf(updateInfo, "downloadable", false) ?>
+                <?nv var updateReason = shared.strOf(updateInfo, "reason", "") ?>
+                <?nv var updateChannel = shared.strOf(updateInfo, "channel", "stable") ?>
                 <div class="volt-card flex min-w-0 flex-col gap-4">
-                    <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface-2 p-4">
-                        <div class="min-w-0">
-                            <div class="flex flex-wrap items-center gap-2">
-                                <span class="text-[15.5px] font-bold">VoltLauncher v{shared.strOf(updateInfo, "currentVersion", core.version())}</span>
-                                {#if shared.boolOf(updateInfo, "available", false)}
-                                    <span class="rounded-md border border-success/35 bg-success-soft px-2 py-0.5 text-[11px] font-semibold text-success">v{shared.strOf(updateInfo, "latestVersion", "")}</span>
-                                {/if}
+                    <div class="flex flex-col gap-3 rounded-xl border border-line bg-surface-2 p-4">
+                        <div class="flex flex-wrap items-center justify-between gap-3">
+                            <div class="min-w-0">
+                                <div class="flex flex-wrap items-center gap-2">
+                                    <span class="text-[15.5px] font-bold">VoltLauncher v{shared.strOf(updateInfo, "currentVersion", core.version())}</span>
+                                    {#if updateAvail}
+                                        <span class="rounded-md border border-success/35 bg-success-soft px-2 py-0.5 text-[11px] font-semibold text-success">v{shared.strOf(updateInfo, "latestVersion", "")}</span>
+                                        {#if updateChannel == "dev"}
+                                            <span class="rounded-md border border-[var(--accent-border)] bg-accent-soft px-2 py-0.5 text-[10.5px] font-semibold text-accent">{shared.tr("settings.upd.devBuild")}</span>
+                                        {:else if shared.boolOf(updateInfo, "prerelease", false)}
+                                            <span class="rounded-md border border-warning/40 bg-warning-soft px-2 py-0.5 text-[10.5px] font-semibold text-warning">{shared.tr("settings.upd.prerelease")}</span>
+                                        {/if}
+                                    {/if}
+                                </div>
+                                <div class="mt-1 text-[12.5px] text-muted">
+                                    {#if updateAvail}
+                                        {shared.tr("settings.upd.available")}: v{shared.strOf(updateInfo, "latestVersion", "")}
+                                    {:else if updateReason != ""}
+                                        {updateReason}
+                                    {:else}
+                                        {shared.tr("settings.upd.upToDate")}
+                                    {/if}
+                                </div>
                             </div>
-                            <div class="mt-1 text-[12.5px] text-muted">
-                                {#if shared.boolOf(updateInfo, "available", false)}
-                                    {shared.tr("settings.upd.available")}: v{shared.strOf(updateInfo, "latestVersion", "")}
-                                {:else}
-                                    {shared.tr("settings.upd.upToDate")}
-                                {/if}
-                            </div>
-                        </div>
-                        <div class="flex flex-wrap gap-2">
-                            <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" disabled={updateChecking} @click="checkUpdatesForce">
-                                {#if updateChecking}
-                                    {@html shared.iconSvg("loader", "size-3.5 animate-spin")}
-                                {:else}
-                                    {@html shared.iconSvg("refresh", "size-3.5")}
-                                {/if}
-                                <span>{shared.tr("settings.upd.checkNow")}</span>
-                            </button>
-                            {#if shared.boolOf(updateInfo, "available", false) && shared.boolOf(updateInfo, "downloadable", false)}
-                                <button type="button" class="volt-btn volt-btn-primary volt-btn-sm" disabled={updateDownloading} @click="startUpdateDownload">
-                                    {@html shared.iconSvg("download", "size-3.5")}
-                                    <span>{shared.tr("settings.upd.download")}</span>
+                            <div class="flex flex-wrap gap-2">
+                                <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" disabled={updateChecking || updateBusy()} @click="checkUpdatesForce">
+                                    {#if updateChecking}
+                                        {@html shared.iconSvg("loader", "size-3.5 animate-spin")}
+                                    {:else}
+                                        {@html shared.iconSvg("refresh", "size-3.5")}
+                                    {/if}
+                                    <span>{shared.tr("settings.upd.checkNow")}</span>
                                 </button>
-                            {/if}
-                            <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm" @click="openReleasePage">
-                                {@html shared.iconSvg("external", "size-3.5")}
-                                <span>{shared.tr("settings.upd.openRelease")}</span>
-                            </button>
+                                {#if updateAvail && updateCanDl}
+                                    <button type="button" class="volt-btn volt-btn-launch volt-btn-sm" disabled={updateBusy()} @click="startUpdateDownload">
+                                        {#if updateBusy()}
+                                            {@html shared.iconSvg("loader", "size-3.5 animate-spin")}
+                                        {:else}
+                                            {@html shared.iconSvg("download", "size-3.5")}
+                                        {/if}
+                                        <span>{updateActionLabel()}</span>
+                                    </button>
+                                {/if}
+                                <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm" @click="openReleasePage">
+                                    {@html shared.iconSvg("external", "size-3.5")}
+                                    <span>{shared.tr("settings.upd.openRelease")}</span>
+                                </button>
+                            </div>
                         </div>
+
+                        {#if updateDownloading}
+                            <div class="grid gap-1.5">
+                                <div class="flex items-center justify-between text-[12px] text-muted">
+                                    <span>{shared.tr("settings.upd.downloading")}</span>
+                                    <span class="font-mono tabular-nums">{updateProgress}%</span>
+                                </div>
+                                <div class="h-1.5 w-full overflow-hidden rounded-full bg-surface-3">
+                                    <div class="volt-progress-fill h-full rounded-full" style="width: {updateBarWidth()}%"></div>
+                                </div>
+                            </div>
+                        {/if}
+
+                        {#if updateRestarting}
+                            <div class="flex items-center gap-2 rounded-lg border border-success/35 bg-success-soft px-3 py-2 text-[12.5px] font-medium text-success">
+                                {@html shared.iconSvg("loader", "size-3.5 animate-spin")}
+                                <span>{shared.tr("settings.upd.restarting")}</span>
+                            </div>
+                        {/if}
+
+                        {#if updateError != ""}
+                            <div class="flex items-center gap-2 rounded-lg border border-danger/40 bg-danger-soft px-3 py-2 text-[12.5px] text-danger-text">
+                                {@html shared.iconSvg("alert-triangle", "size-4 shrink-0")}
+                                <span class="min-w-0 flex-1">{updateError}</span>
+                            </div>
+                        {/if}
+
+                        {#if updateDownloadedPath != "" && updateRestarting == false}
+                            <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-surface-3 px-3 py-2 text-[12.5px]">
+                                <span class="min-w-0 truncate text-muted">{shared.tr("settings.upd.downloaded")} <strong class="text-fg">{updateDownloadedName}</strong></span>
+                                <div class="flex shrink-0 items-center gap-1.5">
+                                    {#if updateOneClick()}
+                                        <button type="button" class="volt-btn volt-btn-primary volt-btn-sm" disabled={updateBusy()} @click="applyDownloadedUpdate">
+                                            {@html shared.iconSvg("refresh", "size-3.5")}
+                                            <span>{shared.tr("settings.upd.retryInstall")}</span>
+                                        </button>
+                                    {/if}
+                                    <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="openUpdateFolder">
+                                        {@html shared.iconSvg("folder", "size-3.5")}
+                                        <span>{shared.tr("common.openFolder")}</span>
+                                    </button>
+                                </div>
+                            </div>
+                        {/if}
+
+                        {#if updateManualNotice}
+                            <p class="text-[12px] text-subtle">{shared.tr("settings.upd.manualInstall")}</p>
+                        {/if}
+
+                        {#if updateAvail && updateCanDl == false}
+                            <p class="text-[12px] text-subtle">{shared.tr("settings.upd.noAsset")}</p>
+                        {/if}
                     </div>
 
                     <div class="flex min-w-0 flex-col gap-2.5">

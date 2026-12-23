@@ -6,7 +6,7 @@ import path
 
 // Process wide configuration, fixed once at startup by main.
 
-private final VERSION = "0.3.1"
+private final VERSION = "0.3.2"
 
 var appVersion = ""
 var dataDirectory = ""

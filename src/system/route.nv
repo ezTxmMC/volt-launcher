@@ -10,7 +10,9 @@ import strings
 //   GET  /api/settings/directories                  [{id, label, path}]
 //   POST /api/settings/directories/:id/open         {path}  (the renderer opens it, window.volt.openPath)
 //   GET  /api/updates[?force=1]                     UpdateInfo (cached 10 min unless forced)
+//   GET  /api/updates/kind                          {kind, asset, oneClick}
 //   POST /api/updates/download                      Job -> result {path, fileName, directory, verified}
+//   POST /api/updates/apply                         {path} -> {ok, restarting, manual, kind, message}
 //   POST /api/updates/open-release                  {url}   (the renderer opens it)
 //   GET  /api/integrations/discord                  {state, message, transport, configured, enabled}
 //   GET  /api/java/runtimes                         {detected, managed, installable, configured, installing}

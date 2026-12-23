@@ -13,6 +13,7 @@ import src/core
 
 var uiToastsList = []
 var uiNextToastId = 1
+var uiStartupUpdateToasted = false
 var uiSelectedProfile = ""
 var uiDiscoverTarget = ""
 var uiProfileLogoCache = {}
@@ -178,6 +179,14 @@ method toastPrune() {
         }
     }
     uiToastsList = kept
+}
+
+method claimStartupUpdateToast(): bool {
+    if (uiStartupUpdateToasted) {
+        return false
+    }
+    uiStartupUpdateToasted = true
+    return true
 }
 
 method allToasts(): array {

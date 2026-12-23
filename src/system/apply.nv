@@ -1,0 +1,336 @@
+package system
+
+import src/core
+import crypto
+import os
+import path
+import thread
+
+// Native launcher update installer (replaces the old Electron app/src/main/updater.ts).
+//
+// Detects how this copy of VoltLauncher was installed (Linux AppImage / .deb / .rpm /
+// Flatpak, Windows installer, macOS .app bundle, or manual portable binary), verifies that
+// the requested file lives strictly inside <dataDir>/updates, applies it safely, and
+// relaunches the updated binary before exiting.
+
+private final UPDATE_RESTART_DELAY_MS = 350
+
+method systemSelfExePath(): string {
+    var exe = os.exePath()
+    if (exe != "") {
+        return exe
+    }
+    if (os.platform() == "linux") {
+        return os.realpath("/proc/self/exe")
+    }
+    return ""
+}
+
+// Extracts the enclosing ".app" bundle path on macOS, or "" when not inside one.
+method systemMacBundlePath(string exePath): string {
+    var marker = ".app/Contents/MacOS/"
+    var idx = exePath.indexOf(marker)
+    if (idx <= 0) {
+        return ""
+    }
+    return exePath.substring(0, idx + 4)
+}
+
+method systemDirWritable(string dirPath): bool {
+    if (dirPath == "" || os.isDir(dirPath) == false) {
+        return false
+    }
+    return os.run("test -w " + os.shellQuote(dirPath))["code"] == 0
+}
+
+method systemHasWindowsUninstaller(string dirPath): bool {
+    if (dirPath == "" || os.isDir(dirPath) == false) {
+        return false
+    }
+    for (entry in os.listDir(dirPath)) {
+        var lower = entry.toLower()
+        if (lower.endsWith(".exe") && lower.contains("uninst")) {
+            return true
+        }
+    }
+    return false
+}
+
+method systemDetectLinuxInstallKind(): string {
+    if (os.env("APPIMAGE") != "") {
+        return "appimage"
+    }
+    if (os.env("FLATPAK_ID") != "") {
+        return "flatpak"
+    }
+    var exe = systemSelfExePath()
+    if (exe == "") {
+        return "manual"
+    }
+    if (os.hasCommand("dpkg-query") && os.run("dpkg-query -S " + os.shellQuote(exe) + " >/dev/null 2>&1")["code"] == 0) {
+        return "deb"
+    }
+    if (os.hasCommand("rpm") && os.run("rpm -qf " + os.shellQuote(exe) + " >/dev/null 2>&1")["code"] == 0) {
+        return "rpm"
+    }
+    return "manual"
+}
+
+method systemDetectWindowsInstallKind(): string {
+    var exe = systemSelfExePath()
+    if (exe == "") {
+        return "manual"
+    }
+    var dirPath = path.dirname(exe)
+    if (systemHasWindowsUninstaller(dirPath)) {
+        return "windows-installer"
+    }
+    var lower = dirPath.toLower().replace("/", "\\")
+    if (lower.contains("\\program files") || lower.contains("\\appdata\\local\\programs\\")) {
+        return "windows-installer"
+    }
+    return "manual"
+}
+
+method systemDetectMacInstallKind(): string {
+    var bundle = systemMacBundlePath(systemSelfExePath())
+    if (bundle != "" && systemDirWritable(path.dirname(bundle))) {
+        return "mac-app"
+    }
+    return "manual"
+}
+
+// How this copy of VoltLauncher was installed. Anything unrecognised falls back to "manual".
+method systemDetectInstallKind(): string {
+    var plat = os.platform()
+    if (plat == "linux") {
+        return systemDetectLinuxInstallKind()
+    }
+    if (plat == "windows") {
+        return systemDetectWindowsInstallKind()
+    }
+    if (plat == "macos") {
+        return systemDetectMacInstallKind()
+    }
+    return "manual"
+}
+
+// Which asset kind to request from POST /api/updates/download for an install kind.
+method systemAssetKindFor(string installKind): string {
+    if (installKind == "deb") {
+        return "deb"
+    }
+    if (installKind == "rpm") {
+        return "rpm"
+    }
+    return "installer"
+}
+
+method systemIsOneClickKind(string installKind): bool {
+    return installKind == "appimage"
+        || installKind == "deb"
+        || installKind == "rpm"
+        || installKind == "mac-app"
+        || installKind == "windows-installer"
+}
+
+method systemUpdateKindInfo(): map<string, object> {
+    var kind = systemDetectInstallKind()
+    return {
+        "kind": kind,
+        "asset": systemAssetKindFor(kind),
+        "oneClick": systemIsOneClickKind(kind)
+    }
+}
+
+// Resolves `requested` and verifies it is a regular file strictly inside <dataDir>/updates.
+method systemOwnedUpdateFile(string requested): string {
+    var trimmed = requested.trim()
+    if (trimmed == "") {
+        core.badRequest("missing update file path")
+    }
+    var updatesDir = path.join(core.dataDir(), "updates")
+    if (os.isDir(updatesDir) == false) {
+        core.badRequest("the updates folder does not exist")
+    }
+    var realUpdates = os.realpath(updatesDir)
+    var realFile = os.realpath(path.absolute(trimmed))
+    if (realUpdates == "" || realFile == "" || os.isFile(realFile) == false) {
+        core.badRequest("the update file does not exist")
+    }
+    var prefix = realUpdates + path.separator()
+    if (realFile.startsWith(prefix) == false) {
+        core.badRequest("the update file must lie inside the updates folder")
+    }
+    return realFile
+}
+
+method systemExitWorker() {
+    thread.sleep(UPDATE_RESTART_DELAY_MS)
+    os.exit(0)
+}
+
+method systemScheduleExit() {
+    if (os.env("VOLT_SKIP_UPDATE_EXIT") == "1") {
+        return
+    }
+    thread systemExitWorker()
+}
+
+// Spawns a detached POSIX shell that waits for the current PID to exit (max 5s), clears
+// inherited AppImage env vars so the new binary mounts cleanly, and starts `execTarget`.
+method systemSpawnPosixRelaunch(string execTarget, bool clearAppImageEnv) {
+    var envPrefix = ""
+    if (clearAppImageEnv) {
+        envPrefix = "env -u APPIMAGE -u APPDIR -u ARGV0 -u OWD "
+    }
+    var body = "pid=\"$1\"; target=\"$2\"; i=0; while [ \"$i\" -lt 25 ] && kill -0 \"$pid\" 2>/dev/null; do sleep 0.2; i=$((i+1)); done; " + envPrefix + "\"$target\" >/dev/null 2>&1 &"
+    var cmd = "nohup /bin/sh -c " + os.shellQuote(body) + " _ " + os.shellQuote("" + os.pid()) + " " + os.shellQuote(execTarget) + " >/dev/null 2>&1 &"
+    os.exec(cmd)
+}
+
+method systemApplyFail(string kind, string message, bool manual, string filePath): map<string, object> {
+    return {
+        "ok": false,
+        "restarting": false,
+        "manual": manual,
+        "kind": kind,
+        "path": filePath,
+        "directory": path.dirname(filePath),
+        "message": message
+    }
+}
+
+method systemApplyOk(string kind, string filePath): map<string, object> {
+    return {
+        "ok": true,
+        "restarting": true,
+        "manual": false,
+        "kind": kind,
+        "path": filePath,
+        "directory": path.dirname(filePath),
+        "message": ""
+    }
+}
+
+// Replaces the running AppImage atomically in place and relaunches it cleanly.
+method systemApplyAppImage(string filePath): map<string, object> {
+    var target = os.env("APPIMAGE")
+    if (target == "") {
+        return systemApplyFail("manual", "APPIMAGE environment variable is not set.", true, filePath)
+    }
+    var staged = target + ".new"
+    if (os.copy(filePath, staged) == false) {
+        os.remove(staged)
+        return systemApplyFail("appimage", "Could not write staged AppImage to " + staged, false, filePath)
+    }
+    var chmodRes = os.run("chmod 755 " + os.shellQuote(staged) + " 2>&1")
+    if (chmodRes["code"] != 0) {
+        os.remove(staged)
+        return systemApplyFail("appimage", "Could not mark AppImage executable: " + chmodRes["output"].trim(), false, filePath)
+    }
+    if (os.rename(staged, target) == false) {
+        os.remove(staged)
+        return systemApplyFail("appimage", "Could not replace AppImage at " + target, false, filePath)
+    }
+    systemSpawnPosixRelaunch(target, true)
+    systemScheduleExit()
+    return systemApplyOk("appimage", filePath)
+}
+
+// Installs a .deb or .rpm package through polkit (pkexec) and relaunches VoltLauncher.
+method systemApplyLinuxPackage(string kind, string filePath): map<string, object> {
+    var tool = "dpkg -i "
+    if (kind == "rpm") {
+        tool = "rpm -U --replacepkgs "
+    }
+    var res = os.run("pkexec " + tool + os.shellQuote(filePath) + " 2>&1")
+    if (res["code"] != 0) {
+        var detail = res["output"].trim()
+        if (detail == "") {
+            detail = "The package installation was cancelled or failed."
+        }
+        return systemApplyFail(kind, detail, false, filePath)
+    }
+    var exe = systemSelfExePath()
+    if (exe != "") {
+        systemSpawnPosixRelaunch(exe, false)
+    }
+    systemScheduleExit()
+    return systemApplyOk(kind, filePath)
+}
+
+// Launches the verified Windows setup installer detached and exits so files are unlocked.
+method systemApplyWindowsInstaller(string filePath): map<string, object> {
+    var cmd = "start \"\" " + os.shellQuoteFor("windows", filePath)
+    os.exec(cmd)
+    systemScheduleExit()
+    return systemApplyOk("windows-installer", filePath)
+}
+
+method systemFindAppInDir(string dirPath): string {
+    if (os.isDir(dirPath) == false) {
+        return ""
+    }
+    for (entry in os.listDir(dirPath)) {
+        if (entry.endsWith(".app")) {
+            return path.join(dirPath, entry)
+        }
+    }
+    return ""
+}
+
+// Extracts the macOS zip archive, swaps the .app bundle after this process exits, and reopens it.
+method systemApplyMacApp(string filePath): map<string, object> {
+    var bundle = systemMacBundlePath(systemSelfExePath())
+    if (bundle == "") {
+        return systemApplyFail("manual", "Not running inside a writable .app bundle.", true, filePath)
+    }
+    var work = path.join(os.temp(), "volt-update-" + crypto.hex(crypto.random(6)))
+    var extracted = path.join(work, "extracted")
+    os.mkdir(extracted)
+    var unzipRes = os.run("ditto -x -k " + os.shellQuote(filePath) + " " + os.shellQuote(extracted) + " 2>&1")
+    if (unzipRes["code"] != 0) {
+        os.removeAll(work)
+        return systemApplyFail("mac-app", "Could not extract update archive: " + unzipRes["output"].trim(), false, filePath)
+    }
+    var newBundle = systemFindAppInDir(extracted)
+    if (newBundle == "") {
+        os.removeAll(work)
+        return systemApplyFail("mac-app", "The downloaded archive contains no .app bundle.", false, filePath)
+    }
+    var script = "#!/bin/sh\n" +
+        "while kill -0 \"$1\" 2>/dev/null; do sleep 0.3; done\n" +
+        "rm -rf \"$3.old\"\n" +
+        "if mv \"$3\" \"$3.old\"; then\n" +
+        "  if mv \"$2\" \"$3\"; then rm -rf \"$3.old\"; else mv \"$3.old\" \"$3\"; fi\n" +
+        "fi\n" +
+        "open \"$3\"\n" +
+        "rm -rf \"$4\"\n"
+    var scriptPath = path.join(work, "replace.sh")
+    os.writeFile(scriptPath, script)
+    os.run("chmod 700 " + os.shellQuote(scriptPath))
+    var cmd = "nohup /bin/sh " + os.shellQuote(scriptPath) + " " + os.shellQuote("" + os.pid()) + " " + os.shellQuote(newBundle) + " " + os.shellQuote(bundle) + " " + os.shellQuote(work) + " >/dev/null 2>&1 &"
+    os.exec(cmd)
+    systemScheduleExit()
+    return systemApplyOk("mac-app", filePath)
+}
+
+// Applies a previously downloaded & SHA-512 verified file from <dataDir>/updates.
+method systemApplyUpdate(string requestedPath): map<string, object> {
+    var filePath = systemOwnedUpdateFile(requestedPath)
+    var kind = systemDetectInstallKind()
+    if (kind == "appimage") {
+        return systemApplyAppImage(filePath)
+    }
+    if (kind == "deb" || kind == "rpm") {
+        return systemApplyLinuxPackage(kind, filePath)
+    }
+    if (kind == "windows-installer") {
+        return systemApplyWindowsInstaller(filePath)
+    }
+    if (kind == "mac-app") {
+        return systemApplyMacApp(filePath)
+    }
+    return systemApplyFail(kind, "", true, filePath)
+}

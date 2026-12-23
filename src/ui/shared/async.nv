@@ -76,7 +76,13 @@ method asyncTakeResult(string tag): map<string, object> {
 }
 
 method asyncWorker(string tag, integer seq, string verb, string pathname, map<string, string> query, object body) {
+    var startedAt = os.clock()
     var res = apiCall(verb, pathname, query, body)
+    if (os.clock() - startedAt < 0.015) {
+        // Yield briefly so the triggering UI click handler finishes flushing its DOM patch
+        // before bridge.emit delivers the async completion back to onBridge.
+        thread.sleep(15)
+    }
     var emitWake = false
     sync (asyncLock) {
         if (asyncSeqs.has(tag) && asyncSeqs[tag] == seq) {

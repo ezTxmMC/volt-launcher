@@ -18,6 +18,7 @@ ref map<string, object> settings = {}
 ref map<string, object> session = {}
 ref array accounts = []
 ref bool isMaximized = false
+ref bool updateAvailable = false
 var prevRunningGames = 0
 
 method mount() {
@@ -31,6 +32,9 @@ method mount() {
     prevRunningGames = shared.liveGames().length()
     shared.startUiLiveWatcher()
     shared.triggerAsyncSkinRefresh()
+    if (shared.boolOf(settings, "autoUpdate", true)) {
+        shared.asyncGet("app:autoUpdate", "/api/updates")
+    }
 }
 
 method onBridge(string event, object data) {
@@ -52,6 +56,26 @@ method onBridge(string event, object data) {
     var tag = shared.strOf(data, "tag", "")
     if (tag == "app:switchAcc" || tag == "app:signOut") {
         refreshAccounts()
+        return
+    }
+    if (tag == "app:autoUpdate") {
+        handleStartupUpdateCheck(shared.asyncTakeResult(tag))
+    }
+}
+
+method handleStartupUpdateCheck(map<string, object> response) {
+    if (shared.boolOf(response, "ok", false) == false || typeOf(response["body"]) != "map") {
+        return
+    }
+    var info = response["body"]
+    if (shared.boolOf(info, "available", false) == false) {
+        updateAvailable = false
+        return
+    }
+    updateAvailable = true
+    var latest = shared.strOf(info, "latestVersion", "")
+    if (latest != "" && shared.claimStartupUpdateToast()) {
+        shared.toastAdd("info", shared.tr("settings.upd.availableToast") + " v" + latest)
     }
 }
 
@@ -256,9 +280,12 @@ method tailwindTag(): string {
                             <span class:text-accent={page == "news"}>{@html shared.iconSvg("newspaper", "size-5")}</span>
                             <span>{shared.tr("rail.news")}</span>
                         </button>
-                        <button type="button" @click='navigatePage("settings")' class="flex flex-col items-center gap-1.5 rounded-xl border px-1 py-3 text-[11.5px] font-semibold transition-all" class:border-[var(--accent-border)]={page == "settings"} class:bg-accent-soft={page == "settings"} class:text-fg={page == "settings"} class:border-transparent={page != "settings"} class:text-muted={page != "settings"}>
+                        <button type="button" @click='navigatePage("settings")' class="relative flex flex-col items-center gap-1.5 rounded-xl border px-1 py-3 text-[11.5px] font-semibold transition-all" class:border-[var(--accent-border)]={page == "settings"} class:bg-accent-soft={page == "settings"} class:text-fg={page == "settings"} class:border-transparent={page != "settings"} class:text-muted={page != "settings"}>
                             <span class:text-accent={page == "settings"}>{@html shared.iconSvg("settings", "size-5")}</span>
                             <span>{shared.tr("rail.settings")}</span>
+                            {#if updateAvailable}
+                                <span class="absolute top-2 right-2 size-2 rounded-full bg-accent"></span>
+                            {/if}
                         </button>
                     </div>
                 </nav>
