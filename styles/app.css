@@ -268,7 +268,27 @@
   }
 
   .volt-page {
-    animation: volt-fade-up var(--motion-base) var(--motion-ease) both;
+    animation: volt-fade-up var(--motion-base) var(--motion-ease) backwards;
+  }
+
+  .volt-scroll-thin {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+  }
+  .volt-scroll-thin::-webkit-scrollbar {
+    display: block;
+    width: 6px;
+    height: 6px;
+  }
+  .volt-scroll-thin::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  .volt-scroll-thin::-webkit-scrollbar-thumb {
+    border-radius: 9999px;
+    background: var(--border-strong);
+  }
+  .volt-scroll-thin::-webkit-scrollbar-thumb:hover {
+    background: var(--fg-subtle);
   }
 
   .volt-menu {
@@ -761,6 +781,11 @@
     opacity: 0;
     transition: opacity var(--motion-base) var(--motion-ease), transform var(--motion-base) var(--motion-ease);
   }
+  .volt-shot-spinner {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
   .volt-shot-frame[data-shot-state="ready"] .volt-shot-img {
     opacity: 1;
   }
@@ -770,6 +795,9 @@
   }
   .volt-shot-err {
     display: none;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
   }
   .volt-shot-frame[data-shot-state="error"] .volt-shot-err {
     display: flex;

@@ -1,0 +1,379 @@
+<?nv
+import src/ui/shared
+
+// Modal dialog for scanning other Minecraft launchers and importing compatible profiles.
+// Empty launchers are hidden and non-importable entries stay collapsed so the list stays
+// concise and immediately actionable.
+
+ref bool scanning = true
+ref array scannedLaunchers = []
+ref map<string, bool> selectedKeys = {}
+ref integer selectionGen = 0
+ref bool showSkipped = false
+ref bool submitting = false
+
+method mount() {
+    runScan()
+}
+
+method onBridge(string event, object data) {
+    if (event != "volt:async") {
+        return
+    }
+    var tag = shared.strOf(data, "tag", "")
+    if (tag != "prof:importScan") {
+        return
+    }
+    handleScanResult(shared.asyncTakeResult(tag))
+}
+
+method handleScanResult(map<string, object> response) {
+    scanning = false
+    if (shared.boolOf(response, "ok", false) == false || typeOf(response["body"]) != "map") {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("profiles.scanFailed")))
+        return
+    }
+    scannedLaunchers = shared.arrOf(response["body"], "launchers")
+}
+
+method runScan() {
+    scanning = true
+    selectedKeys = {}
+    selectionGen = selectionGen + 1
+    showSkipped = false
+    shared.asyncGet("prof:importScan", "/api/imports/scan")
+}
+
+method closeModal() {
+    emit("close")
+}
+
+method importKeyFor(string launcherId, map<string, object> entry): string {
+    return launcherId + "::" + shared.strOf(entry, "key", "")
+}
+
+method importableGroups(): array {
+    var groups = []
+    for (launcher in scannedLaunchers) {
+        var ready = []
+        for (entry in shared.arrOf(launcher, "profiles")) {
+            if (shared.boolOf(entry, "importable", false)) {
+                ready.append(entry)
+            }
+        }
+        if (ready.length() > 0) {
+            groups.append({
+                "id": shared.strOf(launcher, "id", ""),
+                "name": shared.strOf(launcher, "name", ""),
+                "profiles": ready
+            })
+        }
+    }
+    return groups
+}
+
+method skippedEntries(): array {
+    var skipped = []
+    for (launcher in scannedLaunchers) {
+        var launcherName = shared.strOf(launcher, "name", "")
+        var status = shared.strOf(launcher, "status", "")
+        if (status == "unavailable") {
+            skipped.append({
+                "launcher": launcherName,
+                "name": launcherName,
+                "reason": shared.strOf(launcher, "reason", "")
+            })
+            continue
+        }
+        for (entry in shared.arrOf(launcher, "profiles")) {
+            if (shared.boolOf(entry, "importable", false) == false) {
+                skipped.append({
+                    "launcher": launcherName,
+                    "name": shared.strOf(entry, "name", ""),
+                    "reason": shared.strOf(entry, "reason", "")
+                })
+            }
+        }
+    }
+    return skipped
+}
+
+method importableCount(array groups): integer {
+    var total = 0
+    for (group in groups) {
+        total = total + shared.arrOf(group, "profiles").length()
+    }
+    return total
+}
+
+method isSelected(string importKey): bool {
+    var unusedGen = selectionGen
+    return selectedKeys.has(importKey) && selectedKeys[importKey] == true
+}
+
+method selectedCount(array groups): integer {
+    var unusedGen = selectionGen
+    var count = 0
+    for (group in groups) {
+        var launcherId = shared.strOf(group, "id", "")
+        for (entry in shared.arrOf(group, "profiles")) {
+            if (isSelected(importKeyFor(launcherId, entry))) {
+                count = count + 1
+            }
+        }
+    }
+    return count
+}
+
+method toggleKey(string importKey) {
+    if (isSelected(importKey)) {
+        selectedKeys.remove(importKey)
+        selectionGen = selectionGen + 1
+        return
+    }
+    selectedKeys[importKey] = true
+    selectionGen = selectionGen + 1
+}
+
+method toggleSelectAll() {
+    var groups = importableGroups()
+    var total = importableCount(groups)
+    if (total == 0) {
+        return
+    }
+    if (selectedCount(groups) == total) {
+        selectedKeys = {}
+        selectionGen = selectionGen + 1
+        return
+    }
+    var nextSelected = {}
+    for (group in groups) {
+        var launcherId = shared.strOf(group, "id", "")
+        for (entry in shared.arrOf(group, "profiles")) {
+            nextSelected[importKeyFor(launcherId, entry)] = true
+        }
+    }
+    selectedKeys = nextSelected
+    selectionGen = selectionGen + 1
+}
+
+method toggleSkipped() {
+    showSkipped = showSkipped == false
+}
+
+method loaderBadgeStyle(string loader): string {
+    var color = shared.loaderColor(loader)
+    return "background: " + color + "22; color: " + color
+}
+
+method importActionLabel(integer count): string {
+    if (count <= 0) {
+        return shared.tr("profiles.import")
+    }
+    return shared.tr("profiles.import") + " (" + count + ")"
+}
+
+method collectSelectedItems(): array {
+    var items = []
+    for (group in importableGroups()) {
+        var launcherId = shared.strOf(group, "id", "")
+        for (entry in shared.arrOf(group, "profiles")) {
+            if (isSelected(importKeyFor(launcherId, entry))) {
+                items.append({"launcher": launcherId, "key": shared.strOf(entry, "key", "")})
+            }
+        }
+    }
+    return items
+}
+
+method submitImport() {
+    if (submitting) {
+        return
+    }
+    var items = collectSelectedItems()
+    if (items.length() == 0) {
+        return
+    }
+    submitting = true
+    var response = shared.apiPost("/api/imports", {"items": items})
+    submitting = false
+    if (response["ok"] == false) {
+        shared.toastAdd("error", shared.strOf(response, "error", shared.tr("profiles.importFailed")))
+        return
+    }
+    var jobId = ""
+    if (typeOf(response["body"]) == "map") {
+        jobId = shared.strOf(response["body"], "id", "")
+    }
+    shared.toastAdd("info", shared.tr("profiles.importStarted") + " (" + items.length() + " " + shared.tr("rail.profiles") + ")")
+    emit("started", jobId)
+}
+?>
+<?nv var groups = importableGroups() ?>
+<?nv var skippedList = skippedEntries() ?>
+<?nv var totalImportable = importableCount(groups) ?>
+<?nv var selectedTotal = selectedCount(groups) ?>
+<?nv var allSelected = totalImportable > 0 && selectedTotal == totalImportable ?>
+<div class="volt-modal-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/65 px-4 pt-16 pb-5 backdrop-blur-md">
+    <button
+        type="button"
+        aria-label={shared.tr("common.close")}
+        @click="closeModal"
+        class="absolute inset-0 cursor-default bg-transparent"
+    ></button>
+
+    <div class="volt-modal-box relative z-10 flex max-h-full w-full max-w-[540px] flex-col overflow-hidden rounded-2xl border border-line-strong bg-surface-strong shadow-pop">
+        <div class="flex shrink-0 items-center justify-between gap-3 border-b border-line px-5 py-4">
+            <div class="flex min-w-0 items-center gap-2.5">
+                <h2 class="truncate text-[16px] font-bold text-fg">{shared.tr("profiles.import.title")}</h2>
+                {#if scanning == false && totalImportable > 0}
+                    <span class="rounded-full bg-surface-3 px-2 py-0.5 text-[11.5px] font-semibold text-muted tabular-nums">{totalImportable}</span>
+                {/if}
+            </div>
+            <div class="flex shrink-0 items-center gap-1">
+                <button
+                    type="button"
+                    class="volt-btn volt-btn-ghost grid size-8 place-items-center p-0"
+                    disabled={scanning}
+                    title={shared.tr("common.refresh")}
+                    aria-label={shared.tr("common.refresh")}
+                    @click="runScan"
+                >
+                    <span class:animate-spin={scanning}>{@html shared.iconSvg("refresh", "size-4")}</span>
+                </button>
+                <button
+                    type="button"
+                    data-volt-modal-close="true"
+                    class="volt-btn volt-btn-ghost grid size-8 place-items-center p-0"
+                    title={shared.tr("common.close")}
+                    aria-label={shared.tr("common.close")}
+                    @click="closeModal"
+                >
+                    {@html shared.iconSvg("x", "size-4")}
+                </button>
+            </div>
+        </div>
+
+        <div class="volt-scroll-thin min-h-0 flex-1 overflow-y-auto px-5 py-4">
+            {#if scanning}
+                <div class="flex flex-col items-center justify-center gap-3 py-12 text-center">
+                    <span class="animate-spin text-accent">{@html shared.iconSvg("loader", "size-6")}</span>
+                    <p class="text-[13.5px] text-muted">{shared.tr("profiles.import.scanning")}</p>
+                </div>
+            {:else if groups.length() == 0}
+                <div class="flex flex-col items-center justify-center gap-2.5 py-10 text-center">
+                    <div class="grid size-11 place-items-center rounded-xl bg-surface-3 text-subtle">
+                        {@html shared.iconSvg("folder", "size-5")}
+                    </div>
+                    <p class="text-[14px] font-semibold text-fg">{shared.tr("profiles.import.none")}</p>
+                    <p class="max-w-sm text-[12.5px] text-subtle">{shared.tr("profiles.import.noneHint")}</p>
+                </div>
+            {:else}
+                <div class="grid gap-4">
+                    {#for group in groups}
+                        <?nv var groupId = shared.strOf(group, "id", "") ?>
+                        <?nv var groupProfiles = shared.arrOf(group, "profiles") ?>
+                        <section class="grid gap-1.5">
+                            <div class="flex items-center justify-between px-1">
+                                <span class="text-[11.5px] font-semibold tracking-[0.06em] text-subtle uppercase">{shared.strOf(group, "name", "")}</span>
+                                <span class="text-[11px] text-subtle tabular-nums">{groupProfiles.length()}</span>
+                            </div>
+                            <div class="divide-y divide-line overflow-hidden rounded-xl border border-line bg-surface-2">
+                                {#for importProfile in groupProfiles}
+                                    <?nv var importKey = importKeyFor(groupId, importProfile) ?>
+                                    <?nv var isChecked = isSelected(importKey) ?>
+                                    <?nv var mcVersion = shared.strOf(importProfile, "minecraftVersion", "") ?>
+                                    <?nv var loaderId = shared.strOf(importProfile, "loader", "") ?>
+                                    <?nv var sizeBytes = shared.intOf(importProfile, "sizeBytes", 0) ?>
+                                    <button
+                                        type="button"
+                                        @click="toggleKey(importKey)"
+                                        class="flex w-full items-center gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-surface-3"
+                                        class:bg-accent-soft={isChecked}
+                                    >
+                                        <span
+                                            class="grid size-[18px] shrink-0 place-items-center rounded-[5px] border transition-colors"
+                                            class:border-accent={isChecked}
+                                            class:bg-accent={isChecked}
+                                            class:text-accent-fg={isChecked}
+                                            class:border-line-strong={isChecked == false}
+                                            class:bg-surface-3={isChecked == false}
+                                        >
+                                            {#if isChecked}
+                                                {@html shared.iconSvg("check", "size-3")}
+                                            {/if}
+                                        </span>
+                                        <span class="min-w-0 flex-1 truncate text-[13.5px] font-semibold text-fg">{shared.strOf(importProfile, "name", "")}</span>
+                                        <span class="flex shrink-0 items-center gap-1.5 text-[11.5px]">
+                                            {#if mcVersion != ""}
+                                                <span class="rounded bg-surface-3 px-1.5 py-0.5 font-medium text-muted">{mcVersion}</span>
+                                            {/if}
+                                            {#if loaderId != ""}
+                                                <span class="rounded px-1.5 py-0.5 font-semibold" style={loaderBadgeStyle(loaderId)}>{shared.loaderName(loaderId)}</span>
+                                            {/if}
+                                            {#if sizeBytes > 0}
+                                                <span class="ml-0.5 text-subtle tabular-nums">{shared.formatBytes(sizeBytes)}</span>
+                                            {/if}
+                                        </span>
+                                    </button>
+                                {/for}
+                            </div>
+                        </section>
+                    {/for}
+                </div>
+            {/if}
+
+            {#if scanning == false && skippedList.length() > 0}
+                <div class="mt-4 border-t border-line pt-3">
+                    <button
+                        type="button"
+                        @click="toggleSkipped"
+                        class="flex w-full items-center justify-between rounded-lg px-1 py-1 text-left text-[12px] font-medium text-subtle transition-colors hover:text-muted"
+                    >
+                        <span>{shared.tr("profiles.import.skipped")} ({skippedList.length()})</span>
+                        <span class="transition-transform" class:rotate-180={showSkipped}>{@html shared.iconSvg("chevron-down", "size-3.5")}</span>
+                    </button>
+                    {#if showSkipped}
+                        <div class="mt-2 grid gap-1.5">
+                            {#for skippedItem in skippedList}
+                                <div class="rounded-lg border border-line bg-surface-2 px-3 py-2 text-[12px]">
+                                    <div class="flex items-center justify-between gap-2">
+                                        <span class="truncate font-medium text-muted">{shared.strOf(skippedItem, "name", "")}</span>
+                                        <span class="shrink-0 text-[11px] text-subtle">{shared.strOf(skippedItem, "launcher", "")}</span>
+                                    </div>
+                                    {#if shared.strOf(skippedItem, "reason", "") != ""}
+                                        <p class="mt-0.5 text-[11.5px] text-subtle">{shared.strOf(skippedItem, "reason", "")}</p>
+                                    {/if}
+                                </div>
+                            {/for}
+                        </div>
+                    {/if}
+                </div>
+            {/if}
+        </div>
+
+        <div class="flex shrink-0 items-center justify-between gap-3 border-t border-line bg-surface-2 px-5 py-3.5">
+            {#if scanning == false && totalImportable > 1}
+                <button
+                    type="button"
+                    @click="toggleSelectAll"
+                    class="text-[12.5px] font-medium text-muted transition-colors hover:text-fg"
+                >
+                    {shared.pickStr(allSelected, shared.tr("profiles.import.clearSelection"), shared.tr("profiles.import.selectAll"))}
+                </button>
+            {/if}
+            <div class="ml-auto flex items-center gap-2">
+                <button type="button" class="volt-btn volt-btn-ghost volt-btn-md" @click="closeModal">{shared.tr("common.cancel")}</button>
+                <button
+                    type="button"
+                    class="volt-btn volt-btn-launch volt-btn-md"
+                    disabled={selectedTotal == 0 || scanning || submitting}
+                    @click="submitImport"
+                >
+                    {@html shared.iconSvg("download", "size-3.5")}
+                    {importActionLabel(selectedTotal)}
+                </button>
+            </div>
+        </div>
+    </div>
+</div>

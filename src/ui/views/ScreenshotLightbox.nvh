@@ -1,0 +1,106 @@
+<?nv
+import src/ui/shared
+
+// Full-resolution screenshot lightbox shared by ProfileDetailView and SavesView.
+// Supports click-outside dismissal, Escape to close, and ArrowLeft/ArrowRight navigation.
+
+prop string profileId = ""
+prop string fileName = ""
+prop string metaText = ""
+prop string indexText = ""
+prop bool hasMultiple = false
+
+method closeModal() {
+    emit("close")
+}
+
+method prevItem() {
+    emit("prev")
+}
+
+method nextItem() {
+    emit("next")
+}
+
+method deleteItem() {
+    emit("delete", fileName)
+}
+?>
+<div class="volt-modal-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/80 px-5 pt-16 pb-5 backdrop-blur-md">
+    <button
+        type="button"
+        aria-label={shared.tr("common.close")}
+        @click="closeModal"
+        class="absolute inset-0 cursor-default bg-transparent"
+    ></button>
+
+    <div class="volt-modal-box relative z-10 flex max-h-full w-full max-w-[1120px] flex-col overflow-hidden rounded-2xl border border-line-strong bg-surface-strong shadow-pop">
+        <div class="flex shrink-0 items-center justify-between gap-3 border-b border-line px-4 py-3">
+            <div class="min-w-0">
+                <div class="flex items-center gap-2">
+                    <span class="truncate text-[14px] font-bold text-fg">{fileName}</span>
+                    {#if indexText != ""}
+                        <span class="shrink-0 rounded-full bg-surface-3 px-2 py-0.5 text-[11px] font-semibold text-muted tabular-nums">{indexText}</span>
+                    {/if}
+                </div>
+                {#if metaText != ""}
+                    <div class="text-[11.5px] text-subtle">{metaText}</div>
+                {/if}
+            </div>
+            <div class="flex shrink-0 items-center gap-1.5">
+                {#if hasMultiple}
+                    <button
+                        type="button"
+                        data-volt-shot-prev="true"
+                        class="volt-btn volt-btn-secondary volt-btn-sm"
+                        title={shared.tr("discover.prev")}
+                        aria-label={shared.tr("discover.prev")}
+                        @click="prevItem"
+                    >&larr;</button>
+                    <button
+                        type="button"
+                        data-volt-shot-next="true"
+                        class="volt-btn volt-btn-secondary volt-btn-sm"
+                        title={shared.tr("discover.next")}
+                        aria-label={shared.tr("discover.next")}
+                        @click="nextItem"
+                    >&rarr;</button>
+                {/if}
+                <button
+                    type="button"
+                    class="volt-btn volt-btn-ghost volt-btn-sm text-danger-text"
+                    @click="deleteItem"
+                    title={shared.tr("common.delete")}
+                    aria-label={shared.tr("common.delete")}
+                >{@html shared.iconSvg("trash", "size-4")}</button>
+                <button
+                    type="button"
+                    data-volt-modal-close="true"
+                    class="volt-btn volt-btn-ghost volt-btn-sm"
+                    @click="closeModal"
+                    title={shared.tr("common.close")}
+                    aria-label={shared.tr("common.close")}
+                >{@html shared.iconSvg("x", "size-4")}</button>
+            </div>
+        </div>
+
+        <div class="flex min-h-0 flex-1 items-center justify-center bg-black/45 p-3">
+            <div
+                class="volt-shot-frame relative flex min-h-[260px] w-full items-center justify-center rounded-xl"
+                data-shot-profile={profileId}
+                data-shot-file={fileName}
+                data-shot-mode="full"
+                data-shot-state="loading"
+            >
+                <img class="volt-shot-img max-h-[calc(100vh-180px)] max-w-full rounded-lg object-contain" alt={fileName} />
+                <div class="volt-shot-spinner absolute inset-0 text-accent">
+                    {@html shared.iconSvg("loader", "size-7 animate-spin")}
+                </div>
+                <div class="volt-shot-err absolute inset-0 gap-2 text-[13px] text-danger-text">
+                    {@html shared.iconSvg("alert-triangle", "size-6")}
+                    <span>{shared.tr("common.screenshotLoadFailed")}</span>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>

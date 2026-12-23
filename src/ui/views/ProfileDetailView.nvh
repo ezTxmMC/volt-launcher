@@ -433,7 +433,7 @@ method loadTabData() {
         return
     }
     if (tab == "screenshots") {
-        shared.asyncGet("pd:shots", basePath + "/screenshots")
+        reloadProfileShots()
         return
     }
     if (tab == "discover") {
@@ -517,12 +517,35 @@ method profileLightboxMeta(): string {
     return shared.formatShortDate(shared.strOf(shot, "takenAt", "")) + " · " + shared.formatBytes(shared.intOf(shot, "sizeBytes", 0))
 }
 
+method profileLightboxIndexText(): string {
+    if (profileShots.length() <= 1) {
+        return ""
+    }
+    var idx = profileShotIndex(shotLightboxName)
+    if (idx < 0) {
+        return ""
+    }
+    return "" + (idx + 1) + " / " + profileShots.length()
+}
+
+method reloadProfileShots() {
+    if (profileId == "") {
+        return
+    }
+    var response = shared.apiGet("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/screenshots")
+    if (shared.boolOf(response, "ok", false) && typeOf(response["body"]) == "map") {
+        profileShots = shared.arrOf(response["body"], "screenshots")
+        return
+    }
+    profileShots = []
+}
+
 method deleteProfileShot(string fileName) {
     shared.apiDelete("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/screenshots/" + shared.urlEncodeSeg(fileName))
     if (shotLightboxName == fileName) {
         shotLightboxName = ""
     }
-    shared.asyncGet("pd:shots", "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/screenshots")
+    reloadProfileShots()
 }
 
 method openProfileShotsFolder() {
@@ -1191,6 +1214,7 @@ method lastPlayedDisplay(): string {
     return shared.tr("profiles.neverPlayed")
 }
 ?>
+<div>
 <div class="volt-page grid gap-5 p-6">
     <div class="grid gap-4">
         <button type="button" @click="goBack" class="inline-flex w-fit items-center gap-1.5 text-[13px] font-medium text-muted hover:text-fg">
@@ -1659,10 +1683,10 @@ method lastPlayedDisplay(): string {
                                     data-shot-state="loading"
                                 >
                                     <img class="volt-shot-img h-full w-full object-cover group-hover:scale-105" alt={shotFile} />
-                                    <div class="volt-shot-spinner absolute inset-0 flex items-center justify-center text-accent">
+                                    <div class="volt-shot-spinner absolute inset-0 text-accent">
                                         {@html shared.iconSvg("loader", "size-5 animate-spin")}
                                     </div>
-                                    <div class="volt-shot-err absolute inset-0 flex-col items-center justify-center gap-1 text-[11.5px] text-subtle">
+                                    <div class="volt-shot-err absolute inset-0 gap-1 text-[11.5px] text-subtle">
                                         {@html shared.iconSvg("image", "size-5")}
                                         <span>{shared.tr("common.error")}</span>
                                     </div>
@@ -1818,51 +1842,29 @@ method lastPlayedDisplay(): string {
             </div>
         </div>
     {/if}
+</div>
 
     {#if shotLightboxName != ""}
-        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-6 backdrop-blur-md">
-            <div class="volt-modal-box grid max-h-[92vh] w-full max-w-[1100px] gap-3 rounded-2xl border border-line-strong bg-surface-strong p-4 shadow-pop">
-                <div class="flex items-center justify-between gap-3">
-                    <div class="min-w-0">
-                        <div class="truncate text-[14px] font-bold">{shotLightboxName}</div>
-                        <div class="text-[11.5px] text-subtle">{profileLightboxMeta()}</div>
-                    </div>
-                    <div class="flex items-center gap-1.5">
-                        {#if profileShots.length() > 1}
-                            <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="prevProfileShot">&larr;</button>
-                            <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="nextProfileShot">&rarr;</button>
-                        {/if}
-                        <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm text-danger-text" @click="deleteProfileShot(shotLightboxName)" title={shared.tr("common.delete")}>{@html shared.iconSvg("trash", "size-4")}</button>
-                        <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm" @click="closeProfileLightbox" title={shared.tr("common.close")}>{@html shared.iconSvg("x", "size-4")}</button>
-                    </div>
-                </div>
-                <div
-                    class="volt-shot-frame relative flex min-h-[280px] max-h-[76vh] w-full items-center justify-center rounded-xl bg-black/40"
-                    data-shot-profile={profileId}
-                    data-shot-file={shotLightboxName}
-                    data-shot-mode="full"
-                    data-shot-state="loading"
-                >
-                    <img class="volt-shot-img max-h-[76vh] max-w-full rounded-lg object-contain" alt={shotLightboxName} />
-                    <div class="volt-shot-spinner absolute inset-0 flex items-center justify-center text-accent">
-                        {@html shared.iconSvg("loader", "size-7 animate-spin")}
-                    </div>
-                    <div class="volt-shot-err absolute inset-0 flex-col items-center justify-center gap-2 text-[13px] text-danger-text">
-                        {@html shared.iconSvg("alert-triangle", "size-6")}
-                        <span>{shared.tr("common.screenshotLoadFailed")}</span>
-                    </div>
-                </div>
-            </div>
-        </div>
+        <ScreenshotLightbox
+            profileId={profileId}
+            fileName={shotLightboxName}
+            metaText={profileLightboxMeta()}
+            indexText={profileLightboxIndexText()}
+            hasMultiple={profileShots.length() > 1}
+            @close="closeProfileLightbox"
+            @prev="prevProfileShot"
+            @next="nextProfileShot"
+            @delete="deleteProfileShot($value)"
+        />
     {/if}
 
     {#if confirmDelete}
-        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-md">
+        <div class="volt-modal-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/65 px-4 pt-16 pb-5 backdrop-blur-md">
             <div class="volt-modal-box grid w-full max-w-[420px] gap-4 rounded-2xl border border-line-strong bg-surface-strong p-6 shadow-pop">
                 <h3 class="text-[16px] font-bold">{shared.tr("profile.delete")}</h3>
                 <p class="text-[13.5px] text-muted">{shared.tr("profile.deleteConfirm")}</p>
                 <div class="flex justify-end gap-2">
-                    <button type="button" class="volt-btn volt-btn-ghost volt-btn-md" @click={confirmDelete = false}>{shared.tr("common.cancel")}</button>
+                    <button type="button" data-volt-modal-close="true" class="volt-btn volt-btn-ghost volt-btn-md" @click={confirmDelete = false}>{shared.tr("common.cancel")}</button>
                     <button type="button" class="volt-btn volt-btn-danger volt-btn-md" @click="deleteThisProfile">{shared.tr("common.delete")}</button>
                 </div>
             </div>

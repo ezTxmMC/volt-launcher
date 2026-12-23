@@ -40,42 +40,6 @@ method tick() {
     }
 }
 
-method onBridge(string event, object data) {
-    if (event != "volt:async") {
-        return
-    }
-    var tag = shared.strOf(data, "tag", "")
-    var response = shared.asyncTakeResult(tag)
-    handleAsyncResult(tag, response)
-}
-
-method handleAsyncResult(string tag, map<string, object> response) {
-    if (tag == "saves:worlds") {
-        worlds = pickArray(response, "worlds")
-        return
-    }
-    if (tag == "saves:servers") {
-        servers = pickArray(response, "servers")
-        return
-    }
-    if (tag == "saves:shots") {
-        screenshots = pickArray(response, "screenshots")
-        return
-    }
-    if (tag == "saves:logs") {
-        handleLogsListResult(response)
-        return
-    }
-    if (tag == "saves:logText") {
-        handleLogTextResult(response)
-        return
-    }
-    if (tag == "saves:backups") {
-        backups = pickArray(response, "backups")
-        return
-    }
-}
-
 method handleLogsListResult(map<string, object> response) {
     logs = pickArray(response, "logs")
     if (activeLogId == "" && logs.length() > 0) {
@@ -113,23 +77,23 @@ method loadTab() {
     }
     var basePath = "/api/profiles/" + shared.urlEncodeSeg(profileId)
     if (tab == "worlds") {
-        shared.asyncGet("saves:worlds", basePath + "/worlds")
+        worlds = pickArray(shared.apiGet(basePath + "/worlds"), "worlds")
         return
     }
     if (tab == "servers") {
-        shared.asyncGet("saves:servers", basePath + "/servers")
+        servers = pickArray(shared.apiGet(basePath + "/servers"), "servers")
         return
     }
     if (tab == "screenshots") {
-        shared.asyncGet("saves:shots", basePath + "/screenshots")
+        screenshots = pickArray(shared.apiGet(basePath + "/screenshots"), "screenshots")
         return
     }
     if (tab == "logs") {
-        shared.asyncGet("saves:logs", basePath + "/logs")
+        handleLogsListResult(shared.apiGet(basePath + "/logs"))
         return
     }
     if (tab == "backups") {
-        shared.asyncGet("saves:backups", basePath + "/backups")
+        backups = pickArray(shared.apiGet(basePath + "/backups"), "backups")
         return
     }
 }
@@ -257,6 +221,17 @@ method lightboxMetaText(): string {
     return dateStr + " · " + sizeStr
 }
 
+method lightboxIndexText(): string {
+    if (screenshots.length() <= 1) {
+        return ""
+    }
+    var idx = shotIndexByName(lightboxName)
+    if (idx < 0) {
+        return ""
+    }
+    return "" + (idx + 1) + " / " + screenshots.length()
+}
+
 method deleteShot(string fileName) {
     shared.apiDelete("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/screenshots/" + shared.urlEncodeSeg(fileName))
     if (lightboxName == fileName) {
@@ -276,8 +251,8 @@ method openShotsFolder() {
 
 method openLog(string logId) {
     activeLogId = logId
-    activeLogText = shared.tr("saves.loadingLog")
-    shared.asyncGetQ("saves:logText", "/api/profiles/" + shared.urlEncodeSeg(profileId) + "/logs/" + shared.urlEncodeSeg(logId), {"offset": "0", "maxBytes": "65536"})
+    var response = shared.apiGetQ("/api/profiles/" + shared.urlEncodeSeg(profileId) + "/logs/" + shared.urlEncodeSeg(logId), {"offset": "0", "maxBytes": "65536"})
+    handleLogTextResult(response)
 }
 
 method clearActiveLog() {
@@ -337,6 +312,7 @@ method goBack() {
     emit("openprofile", profileId)
 }
 ?>
+<div>
 <div class="volt-page grid gap-5 p-6">
     <div class="grid gap-3">
         <button type="button" @click="goBack" class="inline-flex w-fit items-center gap-1.5 text-[13px] font-medium text-muted hover:text-fg">
@@ -449,10 +425,10 @@ method goBack() {
                                     data-shot-state="loading"
                                 >
                                     <img class="volt-shot-img h-full w-full object-cover group-hover:scale-105" alt={shotFile} />
-                                    <div class="volt-shot-spinner absolute inset-0 flex items-center justify-center text-accent">
+                                    <div class="volt-shot-spinner absolute inset-0 text-accent">
                                         {@html shared.iconSvg("loader", "size-5 animate-spin")}
                                     </div>
-                                    <div class="volt-shot-err absolute inset-0 flex-col items-center justify-center gap-1 text-[11.5px] text-subtle">
+                                    <div class="volt-shot-err absolute inset-0 gap-1 text-[11.5px] text-subtle">
                                         {@html shared.iconSvg("image", "size-5")}
                                         <span>{shared.tr("common.error")}</span>
                                     </div>
@@ -545,41 +521,19 @@ method goBack() {
             {/if}
         </div>
     {/if}
+</div>
 
     {#if lightboxName != ""}
-        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-6 backdrop-blur-md">
-            <div class="volt-modal-box grid max-h-[92vh] w-full max-w-[1100px] gap-3 rounded-2xl border border-line-strong bg-surface-strong p-4 shadow-pop">
-                <div class="flex items-center justify-between gap-3">
-                    <div class="min-w-0">
-                        <div class="truncate text-[14px] font-bold">{lightboxName}</div>
-                        <div class="text-[11.5px] text-subtle">{lightboxMetaText()}</div>
-                    </div>
-                    <div class="flex items-center gap-1.5">
-                        {#if screenshots.length() > 1}
-                            <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="prevShot">&larr;</button>
-                            <button type="button" class="volt-btn volt-btn-secondary volt-btn-sm" @click="nextShot">&rarr;</button>
-                        {/if}
-                        <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm text-danger-text" @click="deleteShot(lightboxName)" title={shared.tr("common.delete")}>{@html shared.iconSvg("trash", "size-4")}</button>
-                        <button type="button" class="volt-btn volt-btn-ghost volt-btn-sm" @click="closeLightbox" title={shared.tr("common.close")}>{@html shared.iconSvg("x", "size-4")}</button>
-                    </div>
-                </div>
-                <div
-                    class="volt-shot-frame relative flex min-h-[280px] max-h-[76vh] w-full items-center justify-center rounded-xl bg-black/40"
-                    data-shot-profile={profileId}
-                    data-shot-file={lightboxName}
-                    data-shot-mode="full"
-                    data-shot-state="loading"
-                >
-                    <img class="volt-shot-img max-h-[76vh] max-w-full rounded-lg object-contain" alt={lightboxName} />
-                    <div class="volt-shot-spinner absolute inset-0 flex items-center justify-center text-accent">
-                        {@html shared.iconSvg("loader", "size-7 animate-spin")}
-                    </div>
-                    <div class="volt-shot-err absolute inset-0 flex-col items-center justify-center gap-2 text-[13px] text-danger-text">
-                        {@html shared.iconSvg("alert-triangle", "size-6")}
-                        <span>{shared.tr("common.screenshotLoadFailed")}</span>
-                    </div>
-                </div>
-            </div>
-        </div>
+        <ScreenshotLightbox
+            profileId={profileId}
+            fileName={lightboxName}
+            metaText={lightboxMetaText()}
+            indexText={lightboxIndexText()}
+            hasMultiple={screenshots.length() > 1}
+            @close="closeLightbox"
+            @prev="prevShot"
+            @next="nextShot"
+            @delete="deleteShot($value)"
+        />
     {/if}
 </div>
